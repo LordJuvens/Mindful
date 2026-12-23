@@ -12,7 +12,7 @@ The core thesis: **a system with limited capability but deep accumulated memory 
 # 1. Install Python 3.10+
 # 2. Clone / copy the project
 # 3. Install Ollama (https://ollama.com) and get the local model
-ollama pull gemma3:4b
+ollama pull qwen3.5:4b
 
 # 4. Install dependencies
 pip install -r requirements.txt

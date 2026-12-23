@@ -121,11 +121,31 @@ def _fallback_available() -> bool:
     return bool(_fallback_ok)
 
 
+def _system_into_messages(payload: dict) -> None:
+    """/api/chat ignores a top-level "system" field (only /api/generate reads it).
+
+    Moves it into the message list, joined with any system notes already there,
+    so the model gets exactly one system message and it comes first.
+    """
+    system = payload.pop("system", None)
+    if not system:
+        return
+    messages = payload.get("messages") or []
+    notes = [m["content"] for m in messages if m.get("role") == "system"]
+    rest = [m for m in messages if m.get("role") != "system"]
+    payload["messages"] = [{"role": "system", "content": "\n\n".join([system, *notes])}, *rest]
+
+
 def llm_post(url: str, *, json: dict, foreground: bool = False, **kwargs):
     """Drop-in replacement for requests.post on Ollama endpoints."""
     global _inflight, _last_own_call_end
     payload = dict(json)
     payload.setdefault("keep_alive", KEEP_ALIVE)
+    # Thinking models (Qwen 3.5, Gemma 4) would spend the whole reply budget on
+    # hidden reasoning. Models without that ability accept the flag too.
+    payload.setdefault("think", False)
+    if url.endswith("/api/chat"):
+        _system_into_messages(payload)
     # A modest context keeps the model small in VRAM (Ollama may otherwise
     # allocate a huge default window and spill onto the CPU).
     base_opts = dict(payload.get("options") or {})

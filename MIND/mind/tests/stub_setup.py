@@ -50,9 +50,9 @@ def setup_env() -> None:
     # blow up; nothing in production code reads it any more.
     os.environ.setdefault("ANTHROPIC_API_KEY", "test-key-stub-do-not-use")
     os.environ.setdefault("MIND_DB_PATH", ":memory:")
-    os.environ.setdefault("MIND_MODEL", "gemma3:4b")
-    os.environ.setdefault("MIND_REFLECTION_MODEL", "gemma3:4b")
-    os.environ.setdefault("MIND_OLLAMA_URL", "http://localhost:11434")
+    os.environ.setdefault("MIND_MODEL", "qwen3.5:4b")
+    os.environ.setdefault("MIND_REFLECTION_MODEL", "qwen3.5:4b")
+    os.environ.setdefault("MIND_OLLAMA_URL", "http://127.0.0.1:11434")
     os.environ.setdefault("MIND_EMBED_MODEL", "all-MiniLM-L6-v2")
 
     # Reset the config singleton so it picks up the test env

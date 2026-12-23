@@ -292,7 +292,7 @@ async def chat_stream(request: ChatRequest):
     Stream a chat response as Server-Sent Events.
 
     Tokens arrive as they are generated so the UI can display them immediately
-    instead of waiting for the full response (typically 10-15s on llama3.1:8b).
+    instead of waiting for the full response (typically 10-15s on a cold start).
 
     Event shapes (each line: ``data: <json>``):
       {"t": "..."}              token chunk — append to the chat bubble

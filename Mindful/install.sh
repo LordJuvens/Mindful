@@ -163,7 +163,7 @@ pull_model () {
     fi
 }
 
-pull_model "gemma3:4b"                   "talking, seeing and remembering"
+pull_model "qwen3.5:4b"                  "talking, seeing and remembering"
 
 echo
 echo -e "${BOLD}============================================================${NC}"

@@ -64,6 +64,7 @@ def call_reflection_model(
         "model": use_model,
         "prompt": full_prompt,
         "stream": False,
+        "think": False,  # thinking models would spend max_tokens on hidden reasoning
         "options": {
             "num_predict": max_tokens,
             "temperature": temperature,

@@ -77,11 +77,11 @@ Nothing bad happens if you ignore it — needs never fall below a floor while th
 
 ### It stays off your GPU
 
-Mindful holds no graphics memory at rest. One small model (`gemma3:4b`) is loaded only when the pet actually thinks or you talk to it, and is released about 90 seconds later. While a fullscreen app is running or the GPU is busy, background thinking is postponed, and anything you say to it is answered on the CPU instead. Tune this with `MINDFUL_GPU_POLITE`, `MINDFUL_KEEP_ALIVE`, `MINDFUL_GPU_BUSY_PCT`, `MINDFUL_CONV_MODEL` and `MINDFUL_VISION_MODEL` (see `Mindful/mindful/core/gpu.py`).
+Mindful holds no graphics memory at rest. One small model (`qwen3.5:4b`) is loaded only when the pet actually thinks or you talk to it, and is released about 90 seconds later. While a fullscreen app is running or the GPU is busy, background thinking is postponed, and anything you say to it is answered on the CPU instead. Tune this with `MINDFUL_GPU_POLITE`, `MINDFUL_KEEP_ALIVE`, `MINDFUL_GPU_BUSY_PCT`, `MINDFUL_CONV_MODEL` and `MINDFUL_VISION_MODEL` (see `Mindful/mindful/core/gpu.py`).
 
 ## Everything stays on your computer
 
-Mindful uses one local language model, `gemma3:4b` (about 3.3 GB), served by Ollama on your own machine. It does the talking, the seeing and the remembering. A small text model for memory search (`all-MiniLM-L6-v2`, 90 MB) is fetched on first use.
+Mindful uses one local language model, `qwen3.5:4b` (about 3.3 GB), served by Ollama on your own machine. It does the talking, the seeing and the remembering. A small text model for memory search (`all-MiniLM-L6-v2`, 90 MB) is fetched on first use.
 
 There is no Anthropic API key, no OpenAI key, no cloud account of any kind. After the install and the first start you can unplug the internet, and Mindful will keep working.
 
@@ -119,7 +119,7 @@ MIND/                          ← the memory library (sibling folder)
 Make sure Ollama is running. On Windows it lives in the system tray; on macOS it's a menu-bar app; on Linux run `ollama serve` in a terminal.
 
 **"Model not found"**  
-Re-run the installer, or in a terminal run `ollama pull gemma3:4b`. Already-downloaded pieces are cached — it picks up where it left off.
+Re-run the installer, or in a terminal run `ollama pull qwen3.5:4b`. Already-downloaded pieces are cached — it picks up where it left off.
 
 **The first response takes forever**  
 The models have to load into memory on the first call. After that they stay warm.

@@ -223,7 +223,12 @@ class MINDBridge:
         """
         from mind.retrieval.retriever import retrieve
         try:
-            return retrieve(self._db_path, query, top_k=k, query_type="GENERAL")
+            # Mindful never shows conflict notes, and checking for them would put
+            # up to ten model calls per memory in front of every reply.
+            return retrieve(
+                self._db_path, query, top_k=k, query_type="GENERAL",
+                check_conflicts=False,
+            )
         except Exception as e:
             print(f"[bridge] Retrieve error: {e}")
             return []

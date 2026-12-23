@@ -83,7 +83,7 @@ echo  Build complete!
 echo  Executable: dist\MIND.exe
 echo.
 echo  Remember: MIND needs Ollama running on localhost:11434
-echo  with gemma3:4b (or your configured MIND_MODEL) pulled.
+echo  with qwen3.5:4b (or your configured MIND_MODEL) pulled.
 echo  If the exe fails silently, check dist\mind_error.log
 echo ============================================================
 pause

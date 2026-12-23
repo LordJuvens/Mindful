@@ -183,6 +183,7 @@ def retrieve(
     query: str,
     top_k: int = 5,
     query_type: str = "GENERAL",
+    check_conflicts: bool = True,
 ) -> list[dict]:
     """
     Retrieve the most relevant memories for a query.
@@ -261,8 +262,10 @@ def retrieve(
                     if len(results) >= top_k + 3:
                         break
 
-        # V2: annotate each result with any conflicting memories
-        _annotate_conflicts(db_path, results)
+        # V2: annotate each result with any conflicting memories. This can make
+        # many model calls, so callers that ignore the key may switch it off.
+        if check_conflicts:
+            _annotate_conflicts(db_path, results)
 
         return results
 

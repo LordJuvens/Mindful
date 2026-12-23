@@ -3,7 +3,7 @@
 ## Requirements
 
 - Python 3.10 or higher
-- [Ollama](https://ollama.com) with the model `gemma3:4b` (no API key, no cloud)
+- [Ollama](https://ollama.com) with the model `qwen3.5:4b` (no API key, no cloud)
 - ~200 MB disk space (embedding model + database)
 
 ## Installation
@@ -32,7 +32,7 @@ pip install -r requirements.txt
 ### 4. Get the local model
 
 ```bash
-ollama pull gemma3:4b
+ollama pull qwen3.5:4b
 ```
 
 Every setting has a default. To change one, copy `.env.example` to `.env`.
@@ -65,7 +65,7 @@ Subsequent runs load from cache instantly.
 | Variable | Default | Description |
 |---|---|---|
 | `MIND_DB_PATH` | `./data/mind.db` | SQLite database path |
-| `MIND_REFLECTION_MODEL` | `gemma3:4b` | Local Ollama model for all LLM calls |
+| `MIND_REFLECTION_MODEL` | `qwen3.5:4b` | Local Ollama model for all LLM calls |
 | `MIND_TOP_K` | `5` | Memories retrieved per query |
 | `MIND_DECAY_RATE_BASE` | `0.1` | Base decay rate (Ebbinghaus) |
 | `MIND_SESSION_LOG` | `true` | Whether to log each session |

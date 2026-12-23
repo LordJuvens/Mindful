@@ -172,9 +172,10 @@ echo       This is the slow step — about 3.3 GB.
 echo       You only need to do this once.
 echo.
 
-echo   Pulling gemma3:4b (talking, seeing and remembering)...
-ollama pull gemma3:4b
+echo   Pulling qwen3.5:4b (talking, seeing and remembering)...
+ollama pull qwen3.5:4b
 if errorlevel 1 goto :model_error
+
 
 echo.
 echo ============================================================

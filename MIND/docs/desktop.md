@@ -151,7 +151,7 @@ Both the desktop app and the CLI share the **same database** (`data/mind.db`). M
 Run `pip install pywebview` inside the venv, or re-run `pip install -r requirements.txt`.
 
 **No answer from the model**
-Make sure that Ollama is running and that `ollama pull gemma3:4b` has finished.
+Make sure that Ollama is running and that `ollama pull qwen3.5:4b` has finished.
 
 **Port 7432 already in use**
 MIND will automatically pick the next free port and print a message. If you see this repeatedly, check for stale MIND processes with Task Manager.

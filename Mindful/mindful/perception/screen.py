@@ -153,14 +153,12 @@ def describe_screen(image: Image.Image, active: bool = False) -> str:
                 "temperature": 0.7,
                 "top_p": 0.95,
                 "top_k": 64,
-                "num_predict": num_predict,
-                "think": False,   # disable chain-of-thought; vision budgets are tight
-                                  # (560 / 1120 tokens) and thinking would consume them entirely
+                "num_predict": num_predict,   # llm_post switches hidden thinking off
             },
         }
 
         mode_label = "active" if active else "passive"
-        print(f"[screen] Calling vision model (Gemma 4, {mode_label}, {num_predict} tokens): {VISION_MODEL}")
+        print(f"[screen] Calling vision model ({mode_label}, {num_predict} tokens): {VISION_MODEL}")
         response = llm_post(
             f"{OLLAMA_BASE_URL}/api/chat",
             json=payload,

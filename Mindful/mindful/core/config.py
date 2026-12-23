@@ -30,21 +30,23 @@ NEST_DIR = os.environ.get("MINDFUL_NEST_DIR", str(_HERE / "data" / "nest"))
 
 # ── Ollama ────────────────────────────────────────────────────────────────────
 
-OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 
-# Conversation model: Llama 3.1 8B Instruct (q4_K_M quantisation)
+# Conversation model
 #   Used for all text generation: responses, observations, monologue, reflection,
 #   curiosity questions, hatch naming, memory judgment, and context summarisation.
-#   Sampling: temperature 0.7 / top_p 0.9 / top_k 40 (Llama 3.1 recommended defaults).
-#   No chain-of-thought; "think": false is not needed and should not be passed.
+#   Sampling: temperature 0.7 / top_p 0.9 / top_k 40.
 #
-# Vision model: Qwen 2.5 VL 7B (q4_K_M, multimodal)
+# Vision model (must accept images)
 #   Used exclusively for screen capture description in screen.py.
 #
-# GPU-polite default (2026-11): ONE small multimodal model does both jobs, so
-# only ~3 GB is ever loaded and nothing has to be swapped in and out of VRAM.
+# GPU-polite default (2026-12): ONE small multimodal model, Qwen 3.5 4B, talks
+# and sees, so only ~3 GB is loaded for both jobs. It is a thinking model; the
+# hidden reasoning is switched off for every call in mindful/core/gpu.py,
+# otherwise it uses up the short reply budgets and returns empty text.
+# MIND uses the same model for reflection (MIND_REFLECTION_MODEL in its .env).
 # Override either variable to go back to separate, larger models.
-CONVERSATION_MODEL = os.environ.get("MINDFUL_CONV_MODEL", "gemma3:4b")
+CONVERSATION_MODEL = os.environ.get("MINDFUL_CONV_MODEL", "qwen3.5:4b")
 VISION_MODEL = os.environ.get("MINDFUL_VISION_MODEL", CONVERSATION_MODEL)
 
 # ── Perception timing ─────────────────────────────────────────────────────────

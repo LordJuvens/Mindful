@@ -29,8 +29,8 @@ load_dotenv()
 # `call_reflection_model()`. They are defined here so any module can import
 # them without pulling in the whole Config dataclass, and so tests can patch
 # them easily.
-REFLECTION_MODEL = os.getenv("MIND_REFLECTION_MODEL", "gemma3:4b")
-REFLECTION_OLLAMA_URL = os.getenv("MIND_OLLAMA_URL", "http://localhost:11434")
+REFLECTION_MODEL = os.getenv("MIND_REFLECTION_MODEL", "qwen3.5:4b")
+REFLECTION_OLLAMA_URL = os.getenv("MIND_OLLAMA_URL", "http://127.0.0.1:11434")
 
 
 @dataclass(frozen=True)
@@ -73,15 +73,15 @@ def load_config() -> Config:
     # expect a model string; it now names the local reflection model.
     model = os.environ.get(
         "MIND_MODEL",
-        os.environ.get("MIND_REFLECTION_MODEL", "gemma3:4b"),
+        os.environ.get("MIND_REFLECTION_MODEL", "qwen3.5:4b"),
     ).strip()
     top_k = int(os.environ.get("MIND_TOP_K", "5"))
     decay_rate_base = float(os.environ.get("MIND_DECAY_RATE_BASE", "0.1"))
     session_log = _parse_bool(os.environ.get("MIND_SESSION_LOG", "true"))
     embed_model = os.environ.get("MIND_EMBED_MODEL", "all-MiniLM-L6-v2").strip()
-    reflection_model = os.environ.get("MIND_REFLECTION_MODEL", "gemma3:4b").strip()
+    reflection_model = os.environ.get("MIND_REFLECTION_MODEL", "qwen3.5:4b").strip()
     reflection_ollama_url = os.environ.get(
-        "MIND_OLLAMA_URL", "http://localhost:11434"
+        "MIND_OLLAMA_URL", "http://127.0.0.1:11434"
     ).strip()
 
     # Ensure the data directory exists

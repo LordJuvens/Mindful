@@ -7,16 +7,15 @@ personality into every response.
 
 Quality over speed — responses can take 10-15 seconds. That is expected.
 
-Llama 3.1 sampling defaults applied throughout:
+Sampling defaults applied throughout:
   temperature 0.7 / top_p 0.9 / top_k 40
 
-Note on "think": false — NOT passed to Llama 3.1.
-  Llama 3.1 does not have chain-of-thought thinking; the flag is unnecessary.
-  It remains only in screen.py for the Gemma 4 vision calls where it is needed.
+Note on "think" and "system": llm_post (mindful/core/gpu.py) switches hidden
+  thinking off, and moves "system" into the messages for /api/chat calls.
 
 The <|think|> token exclusion guard in build_system_prompt() is retained as a
-belt-and-suspenders safety measure — harmless on Llama 3.1, still useful if
-the model is ever switched back to a thinking-capable one via the env var.
+belt-and-suspenders safety measure — useful because
+the default model can think.
 """
 
 from __future__ import annotations
