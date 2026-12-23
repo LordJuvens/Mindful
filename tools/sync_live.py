@@ -13,8 +13,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 LIVE = REPO.parent
-PARTS = ("Mindful/app.py", "Mindful/mindful/", "Mindful/frontend/", "Mindful/tests/", "Mindful/requirements.txt",
-         "Mindful/install.bat", "Mindful/install.sh", "MIND/mind/", "MIND/docs/", "MIND/build.bat")
+PARTS = ("Mindful/app.py", "Mindful/mindful/", "Mindful/frontend/", "Mindful/tests/",
+         "Mindful/install.bat", "Mindful/install.sh", "MIND/mind/")
 
 
 def git(*args, data=None) -> bytes:
