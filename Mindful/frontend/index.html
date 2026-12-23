@@ -1,0 +1,2098 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Mindful</title>
+  <style>
+    :root {
+      /* The window itself is small (pet-sized) when collapsed, so we
+         don't need any colour-key hack to hide it. Surfaces are fully
+         opaque because WebView2 won't reliably give us per-pixel alpha
+         anyway — solid backgrounds read cleanly against the visible
+         window rectangle. */
+      --bg: #0f1117;
+      --surface: #121621;
+      --surface-solid: #161b27;
+      --surface2: #1e2535;
+      --border: rgba(124, 106, 247, 0.28);
+      --text: #e2e8f0;
+      --text-dim: #98a2b5;
+      --text-muted: #4a5568;
+      --accent: #7c6af7;
+      --accent2: #5b8af0;
+      --green: #48bb78;
+      --amber: #f6ad55;
+      --red: #fc8181;
+      --glow: rgba(124, 106, 247, 0.35);
+      --bubble-bg: #161b27;
+      --bubble-border: rgba(124, 106, 247, 0.35);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    /* ── Root is fully transparent; only child widgets claim pointer events. ── */
+    html, body {
+      width: 100%; height: 100%;
+      background: transparent;
+      color: var(--text);
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      font-size: 13px;
+      overflow: hidden;
+      user-select: none;
+      -webkit-user-select: none;
+      pointer-events: none;
+    }
+
+    /* ── Overlay root — fills the pywebview window (bottom band). ── */
+    #overlay {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      overflow: visible;
+    }
+
+    /* ── Sprite layer — positioned absolutely along the bottom. ── */
+    #sprite-layer {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 12px;
+      height: 150px;
+      pointer-events: none;
+    }
+
+    /* The sprite host gets translated horizontally by the engine.
+       No drop-shadow here — shadow pixels would composite with the
+       magenta colour-key and leave an ugly purple halo on the desktop. */
+    #sprite-host {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      width: 96px;
+      height: 110px;
+      pointer-events: auto;  /* clicks on the sprite are active */
+      cursor: pointer;
+      transition: transform 0.25s ease;
+      will-change: transform;
+    }
+
+    #sprite-host:hover {
+      transform: scale(1.03);
+    }
+
+    .sprite-facing { display: block; transform-origin: 50% 100%; }
+    .sprite-bob    { transform-origin: 50% 100%; }
+    .sprite-svg-wrap svg { width: 100%; height: 100%; display: block; }
+
+    /* ── State animations (applied on .sprite-bob) ── */
+    @keyframes spriteIdleBreathe {
+      0%, 100% { transform: scale(1, 1); }
+      50%      { transform: scale(1.03, 0.97); }
+    }
+    @keyframes spriteWalkingPoise {
+      0%, 100% { transform: rotate(-1.2deg); }
+      50%      { transform: rotate(1.2deg); }
+    }
+    @keyframes spriteTalkingBob {
+      0%, 100% { transform: translateY(0); }
+      50%      { transform: translateY(-4px); }
+    }
+    @keyframes spriteSleepingDeep {
+      0%, 100% { transform: scale(1, 1); opacity: 0.85; }
+      50%      { transform: scale(1.05, 0.95); opacity: 0.95; }
+    }
+    @keyframes spriteExcitedPop {
+      0%   { transform: scale(1, 1); }
+      30%  { transform: scale(1.15, 0.9); }
+      60%  { transform: scale(0.92, 1.08); }
+      100% { transform: scale(1, 1); }
+    }
+
+    .sprite-state-idle     { animation: spriteIdleBreathe 3.2s ease-in-out infinite; }
+    .sprite-state-walking  { animation: spriteWalkingPoise 0.45s ease-in-out infinite; }
+    .sprite-state-talking  { animation: spriteTalkingBob 0.4s ease-in-out infinite; }
+    .sprite-state-sleeping { animation: spriteSleepingDeep 4.2s ease-in-out infinite; }
+    .sprite-state-excited  { animation: spriteExcitedPop 0.45s ease-in-out infinite; }
+
+    /* Flying species get an extra soft float glow */
+    /* drop-shadow left off — would leak colour-key fringes around a sprite flying over the desktop. */
+    .sprite-flying { }
+
+    /* ── State indicator dot (mood / activity) ── */
+    #state-dot {
+      position: absolute;
+      top: -6px;
+      right: -4px;
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 8px var(--glow);
+      pointer-events: none;
+      transition: background 0.3s ease;
+    }
+    #state-dot.mood-curious   { background: #7c6af7; }
+    #state-dot.mood-content   { background: #48bb78; }
+    #state-dot.mood-pensive   { background: #5b8af0; }
+    #state-dot.mood-restless  { background: #f6ad55; }
+    #state-dot.mood-tired     { background: #a78bfa; }
+    #state-dot.mood-dreaming  { background: #c4b5fd; }
+
+    /* ── Recording indicator ring ── */
+    #recording-ring {
+      position: absolute;
+      inset: -4px;
+      border-radius: 50%;
+      border: 2px solid rgba(252, 129, 129, 0);
+      pointer-events: none;
+      transition: border-color 0.2s ease;
+    }
+    #recording-ring.active {
+      border-color: rgba(252, 129, 129, 0.85);
+      animation: recordingPulse 1.2s ease-in-out infinite;
+    }
+    @keyframes recordingPulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(252, 129, 129, 0.55); }
+      50%      { box-shadow: 0 0 0 12px rgba(252, 129, 129, 0); }
+    }
+
+    /* ── XP bar under the sprite ── */
+    #xp-mini {
+      position: absolute;
+      left: 50%;
+      bottom: -14px;
+      width: 72px;
+      height: 4px;
+      background: rgba(22, 27, 39, 0.75);
+      border: 1px solid rgba(124, 106, 247, 0.3);
+      border-radius: 3px;
+      transform: translateX(-50%);
+      overflow: hidden;
+      pointer-events: none;
+    }
+    #xp-mini-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #7c6af7, #5b8af0);
+      box-shadow: 0 0 6px rgba(124, 106, 247, 0.6);
+      transition: width 0.6s cubic-bezier(.25,.8,.25,1);
+    }
+    #xp-mini-level {
+      position: absolute;
+      left: 50%;
+      bottom: -30px;
+      transform: translateX(-50%);
+      font-size: 10px;
+      color: var(--text-dim);
+      letter-spacing: 0.08em;
+      text-shadow: 0 1px 4px rgba(0,0,0,0.8);
+      pointer-events: none;
+      white-space: nowrap;
+    }
+
+    /* ── Speech bubble (above the sprite) ── */
+    #speech-bubble {
+      position: absolute;
+      bottom: 150px;
+      max-width: 320px;
+      padding: 12px 16px;
+      background: var(--bubble-bg);
+      border: 1px solid var(--bubble-border);
+      border-radius: 14px;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--text);
+      box-shadow: 0 6px 20px rgba(0,0,0,0.5),
+                  0 0 0 1px rgba(124, 106, 247, 0.12),
+                  0 0 30px rgba(124, 106, 247, 0.18);
+      opacity: 0;
+      transform: translateY(8px) translateX(-50%);
+      transition: opacity 0.28s ease, transform 0.28s ease;
+      pointer-events: none;           /* bubble itself is decorative */
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+    }
+    #speech-bubble.visible {
+      opacity: 1;
+      transform: translateY(0) translateX(-50%);
+    }
+    #speech-bubble::after {
+      content: '';
+      position: absolute;
+      left: 50%;
+      bottom: -8px;
+      width: 14px; height: 14px;
+      background: var(--bubble-bg);
+      border-right: 1px solid var(--bubble-border);
+      border-bottom: 1px solid var(--bubble-border);
+      transform: translateX(-50%) rotate(45deg);
+    }
+    #speech-bubble.level-up {
+      border-color: #fbbf24;
+      box-shadow: 0 6px 24px rgba(251, 191, 36, 0.4),
+                  0 0 40px rgba(251, 191, 36, 0.2);
+    }
+    #speech-bubble.level-up::after {
+      border-right-color: #fbbf24;
+      border-bottom-color: #fbbf24;
+    }
+
+    /* ── Chat panel (expanded) ──
+       Positioned absolutely by JS. Default to bottom-right when the chat
+       first opens, but the user can drag it anywhere from the header and
+       resize from the bottom-right corner. Surface is fully opaque so
+       the colour-key transparency doesn't tint it. */
+    #chat-panel {
+      position: absolute;
+      bottom: 8px;
+      width: 380px;
+      min-width: 280px;
+      min-height: 240px;
+      max-height: calc(100% - 16px);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      box-shadow: 0 18px 50px rgba(0,0,0,0.55),
+                  0 0 0 1px rgba(124, 106, 247, 0.1);
+      display: flex;
+      flex-direction: column;
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(12px);
+      transition: opacity 0.25s ease, transform 0.25s ease;
+      overflow: hidden;
+      resize: both;  /* native CSS resize grip in bottom-right */
+    }
+    #chat-panel.open {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateY(0);
+    }
+    #chat-panel.dragging {
+      transition: none;
+      user-select: none;
+    }
+    /* Header is the drag handle — cursor hint makes it discoverable */
+    .chat-header { cursor: grab; }
+    .chat-header.dragging { cursor: grabbing; }
+    .chat-header .chat-identity,
+    .chat-header .chat-btn { cursor: default; }
+    .chat-header .chat-btn { cursor: pointer; }
+
+    /* ── Chat header ── */
+    .chat-header {
+      padding: 10px 12px 8px 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      border-bottom: 1px solid rgba(124, 106, 247, 0.14);
+    }
+    .chat-identity {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .chat-name {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .chat-subline {
+      font-size: 11px;
+      color: var(--text-dim);
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .mood-badge {
+      font-size: 10px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      background: rgba(124, 106, 247, 0.15);
+      color: var(--accent);
+      padding: 2px 6px;
+      border-radius: 6px;
+      border: 1px solid rgba(124, 106, 247, 0.22);
+    }
+    .chat-btn {
+      width: 28px; height: 28px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: transparent;
+      border: 1px solid rgba(124, 106, 247, 0.22);
+      border-radius: 8px;
+      color: var(--text-dim);
+      cursor: pointer;
+      font-size: 14px;
+      transition: background 0.15s ease, color 0.15s ease;
+      flex-shrink: 0;
+    }
+    .chat-btn:hover { background: rgba(124, 106, 247, 0.12); color: var(--text); }
+
+    /* ── XP bar (expanded) ── */
+    .xp-row {
+      padding: 6px 14px 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 10px;
+      color: var(--text-dim);
+      letter-spacing: 0.05em;
+    }
+    .xp-row .xp-label { text-transform: uppercase; white-space: nowrap; }
+    .xp-track {
+      flex: 1;
+      height: 6px;
+      background: rgba(124, 106, 247, 0.12);
+      border-radius: 4px;
+      overflow: hidden;
+      position: relative;
+    }
+    .xp-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #7c6af7, #5b8af0);
+      width: 0%;
+      box-shadow: 0 0 8px rgba(124, 106, 247, 0.55);
+      transition: width 0.6s cubic-bezier(.25,.8,.25,1);
+    }
+    .xp-level { color: var(--text); font-weight: 600; font-size: 11px; letter-spacing: 0; }
+
+    /* ── Conversation scroll ── */
+    #conversation {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(124, 106, 247, 0.3) transparent;
+    }
+    #conversation::-webkit-scrollbar { width: 6px; }
+    #conversation::-webkit-scrollbar-thumb { background: rgba(124, 106, 247, 0.3); border-radius: 3px; }
+
+    .message { display: flex; flex-direction: column; max-width: 85%; font-size: 13px; line-height: 1.45; }
+    .message.user      { align-self: flex-end; }
+    .message.companion { align-self: flex-start; }
+    .message.system    { align-self: center; max-width: 100%; }
+    .bubble {
+      padding: 8px 12px;
+      border-radius: 12px;
+      word-wrap: break-word;
+      white-space: pre-wrap;
+    }
+    .message.user .bubble      { background: rgba(91, 138, 240, 0.25); border: 1px solid rgba(91, 138, 240, 0.35); color: #e4edff; }
+    .message.companion .bubble { background: rgba(30, 37, 53, 0.75); border: 1px solid rgba(124, 106, 247, 0.22); color: var(--text); }
+    .message.system .bubble    { background: transparent; color: var(--text-dim); font-style: italic; font-size: 11px; border: none; padding: 4px 8px; text-align: center; }
+
+    .stream-cursor { animation: stream-blink 1s step-end infinite; opacity: 1; }
+    @keyframes stream-blink { 50% { opacity: 0; } }
+    .typing-indicator { display: inline-flex; gap: 4px; padding: 10px 12px; background: rgba(30, 37, 53, 0.75); border: 1px solid rgba(124, 106, 247, 0.22); border-radius: 12px; }
+    .typing-dot {
+      width: 6px; height: 6px; border-radius: 50%;
+      background: var(--text-dim);
+      animation: typing-bounce 1.4s infinite ease-in-out both;
+    }
+    .typing-dot:nth-child(2) { animation-delay: 0.2s; }
+    .typing-dot:nth-child(3) { animation-delay: 0.4s; }
+    @keyframes typing-bounce {
+      0%, 80%, 100% { transform: scale(0.5); opacity: 0.5; }
+      40%           { transform: scale(1);   opacity: 1; }
+    }
+
+    /* ── Input area ── */
+    .input-area {
+      padding: 8px 10px 10px;
+      border-top: 1px solid rgba(124, 106, 247, 0.14);
+      display: flex;
+      gap: 8px;
+      align-items: flex-end;
+    }
+    #message-input {
+      flex: 1;
+      min-height: 34px;
+      max-height: 100px;
+      padding: 8px 10px;
+      background: rgba(22, 27, 39, 0.85);
+      border: 1px solid rgba(124, 106, 247, 0.22);
+      border-radius: 10px;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      resize: none;
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+    #message-input:focus { border-color: var(--accent); }
+
+    #send-btn {
+      min-width: 36px; height: 34px;
+      padding: 0 10px;
+      background: var(--accent);
+      color: white;
+      border: none;
+      border-radius: 10px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+      transition: background 0.15s ease;
+    }
+    #send-btn:hover:not(:disabled) { background: #8a7af8; }
+    #send-btn:disabled { background: rgba(124, 106, 247, 0.3); cursor: not-allowed; }
+
+    #mic-btn {
+      width: 34px; height: 34px;
+      padding: 0;
+      background: rgba(30, 37, 53, 0.8);
+      color: var(--text-dim);
+      border: 1px solid rgba(124, 106, 247, 0.22);
+      border-radius: 10px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #mic-btn:hover { background: rgba(124, 106, 247, 0.18); color: var(--text); }
+    #mic-btn.recording { background: rgba(252, 129, 129, 0.25); border-color: rgba(252, 129, 129, 0.6); color: #fecaca; }
+
+    /* ── Action row under input ── */
+    .action-row {
+      padding: 0 12px 10px;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    .action-btn {
+      padding: 4px 10px;
+      background: rgba(30, 37, 53, 0.6);
+      color: var(--text-dim);
+      border: 1px solid rgba(124, 106, 247, 0.18);
+      border-radius: 8px;
+      font-size: 11px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .action-btn:hover { background: rgba(124, 106, 247, 0.14); color: var(--text); }
+    .action-btn.primary {
+      background: rgba(246, 173, 85, 0.18);
+      border-color: rgba(246, 173, 85, 0.35);
+      color: #fbd38d;
+    }
+    .action-btn.primary:hover { background: rgba(246, 173, 85, 0.28); }
+    .action-btn.visible { display: inline-block; }
+    .action-btn.hidden  { display: none; }
+
+    /* ── Info / diagnostic panel ── */
+    .info-panel {
+      border-top: 1px solid rgba(124, 106, 247, 0.14);
+      padding: 6px 12px 10px;
+      max-height: 160px;
+      overflow-y: auto;
+      display: none;
+      font-size: 11px;
+      color: var(--text-dim);
+    }
+    .info-panel.open { display: block; }
+    .info-chip-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+    .info-chip { background: rgba(30, 37, 53, 0.6); padding: 2px 6px; border-radius: 5px; border: 1px solid rgba(124, 106, 247, 0.14); }
+    .info-chip strong { color: var(--text); }
+
+    /* ── Overlay modes (hatch, sleep) ── */
+    .modal-overlay {
+      position: fixed;
+      inset: 0;
+      background: radial-gradient(ellipse at center, rgba(18, 22, 33, 0.88), rgba(10, 13, 20, 0.96));
+      backdrop-filter: blur(10px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.3s ease;
+      z-index: 50;
+    }
+    .modal-overlay.active { opacity: 1; pointer-events: auto; }
+
+    .modal-card {
+      background: rgba(18, 22, 33, 0.95);
+      border: 1px solid rgba(124, 106, 247, 0.35);
+      border-radius: 16px;
+      padding: 24px;
+      max-width: 440px;
+      text-align: center;
+      box-shadow: 0 20px 60px rgba(0,0,0,0.6), 0 0 60px rgba(124, 106, 247, 0.25);
+    }
+    .modal-card h2 { font-size: 18px; margin-bottom: 4px; }
+    .modal-card .sub { color: var(--text-dim); font-size: 13px; margin-bottom: 12px; }
+    .modal-card p   { color: var(--text); font-size: 13px; line-height: 1.5; margin-bottom: 16px; }
+
+    #hatch-sprite, #sleep-sprite {
+      width: 140px; height: 140px;
+      margin: 0 auto 16px;
+      animation: spriteIdleBreathe 3s ease-in-out infinite;
+    }
+    #sleep-sprite { animation: spriteSleepingDeep 4s ease-in-out infinite; }
+    #hatch-sprite svg, #sleep-sprite svg { width: 100%; height: 100%; }
+
+    /* ── Monologue panel (dev) ── */
+    #monologue-panel {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      width: 300px;
+      max-height: 60vh;
+      background: rgba(18, 22, 33, 0.95);
+      border: 1px solid rgba(124, 106, 247, 0.3);
+      border-radius: 12px;
+      padding: 12px;
+      pointer-events: auto;
+      display: none;
+      font-size: 11px;
+      color: var(--text-dim);
+      overflow-y: auto;
+      z-index: 40;
+    }
+    #monologue-panel.visible { display: block; }
+    .monologue-thought {
+      padding: 6px 8px;
+      margin-bottom: 4px;
+      background: rgba(30, 37, 53, 0.5);
+      border-radius: 6px;
+      border-left: 2px solid var(--accent);
+    }
+
+    /* ── Embryo: the egg's quiet life ── */
+    .egg-core { transform-origin: 60px 64px; animation: eggHeartbeat 3.4s ease-in-out infinite; }
+    @keyframes eggHeartbeat {
+      0%, 100% { opacity: 0.35; transform: scale(0.9); }
+      50%      { opacity: 0.8;  transform: scale(1.08); }
+    }
+
+    /* ── Per-element sprite animations ───────────────────────────────────── */
+    /* Flame / energy tendrils: gentle opacity flicker */
+    @keyframes flamePulse {
+      0%, 100% { opacity: 1;    }
+      35%      { opacity: 0.78; }
+      65%      { opacity: 0.92; }
+    }
+    .flame { animation: flamePulse 1.9s ease-in-out infinite; }
+    /* stagger so sibling flames don't all pulse together */
+    .flame ~ .flame           { animation-delay: -0.62s; }
+    .flame ~ .flame ~ .flame  { animation-delay: -1.15s; }
+
+    /* Orbiting particles: slow drift up and back */
+    @keyframes particleDrift {
+      0%, 100% { opacity: 0.65; transform: translateY(0);    }
+      50%      { opacity: 0.88; transform: translateY(-4px); }
+    }
+    .particle                          { animation: particleDrift 3.5s ease-in-out infinite; }
+    .particle ~ .particle              { animation-delay: -1.1s;  animation-duration: 4.2s; }
+    .particle ~ .particle ~ .particle  { animation-delay: -2.3s;  animation-duration: 3.1s; }
+
+    /* Wraith tail wisps: subtle fade in/out */
+    @keyframes wispFade {
+      0%, 100% { opacity: 0.28; }
+      50%      { opacity: 0.44; }
+    }
+    .wisp              { animation: wispFade 2.9s ease-in-out infinite; }
+    .wisp ~ .wisp      { animation-delay: -0.97s; }
+    .wisp ~ .wisp ~ .wisp { animation-delay: -1.93s; }
+
+    /* Golem chest gem: slow power pulse */
+    @keyframes gemPulse {
+      0%, 100% { opacity: 1;    }
+      50%      { opacity: 0.72; }
+    }
+    .golem-gem            { animation: gemPulse 2.6s ease-in-out infinite; }
+    .golem-gem ~ .golem-gem { animation-delay: -1.3s; }
+
+    /* STIR gestures — applied briefly to #sprite-host on a STIR event. */
+    .stir-pulse   { animation: stirPulse 1.6s ease-in-out; }
+    .stir-shiver  { animation: stirShiver 0.9s ease-in-out; }
+    .stir-glow    { animation: stirGlow 1.8s ease-in-out; }
+    .stir-settle  { animation: stirSettle 2.0s ease-in-out; }
+    .stir-lean    { animation: stirLean 1.6s ease-in-out; }
+    .stir-breathe { animation: stirBreathe 2.4s ease-in-out; }
+    @keyframes stirPulse  { 0%,100%{transform:scale(1)} 45%{transform:scale(1.08)} }
+    @keyframes stirShiver { 0%,100%{transform:translateX(0)} 20%{transform:translateX(-2px)} 40%{transform:translateX(2px)} 60%{transform:translateX(-1.5px)} 80%{transform:translateX(1.5px)} }
+    @keyframes stirGlow   { 0%,100%{filter:brightness(1)} 50%{filter:brightness(1.5)} }
+    @keyframes stirSettle { 0%{transform:translateY(-3px)} 60%{transform:translateY(1px)} 100%{transform:translateY(0)} }
+    @keyframes stirLean   { 0%,100%{transform:rotate(0)} 50%{transform:rotate(5deg)} }
+    @keyframes stirBreathe{ 0%,100%{transform:scale(1,1)} 50%{transform:scale(1.05,0.96)} }
+
+    /* ── Stage chip in the header subline ── */
+    .stage-chip {
+      font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase;
+      background: rgba(124,106,247,0.15); color: var(--accent);
+      padding: 2px 6px; border-radius: 6px; border: 1px solid rgba(124,106,247,0.22);
+    }
+
+    /* ── Capability / growth toast ── */
+    #growth-toast {
+      position: fixed; left: 50%; bottom: 180px; transform: translateX(-50%) translateY(10px);
+      max-width: 320px; padding: 12px 18px; text-align: center;
+      background: linear-gradient(135deg, rgba(124,106,247,0.95), rgba(91,138,240,0.95));
+      color: #fff; border-radius: 14px; font-size: 13px; line-height: 1.4;
+      box-shadow: 0 10px 40px rgba(124,106,247,0.4); opacity: 0; pointer-events: none;
+      transition: opacity .4s ease, transform .4s ease; z-index: 60;
+    }
+    #growth-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+    #growth-toast .toast-title { font-weight: 700; font-size: 15px; margin-bottom: 2px; }
+
+    /* ── Slide-in side panel (growth / skills) ── */
+    .side-panel {
+      position: fixed; top: 12px; right: 12px; width: 320px; max-height: calc(100% - 24px);
+      background: rgba(16,20,30,0.97); border: 1px solid var(--border); border-radius: 14px;
+      padding: 14px; pointer-events: auto; display: none; overflow-y: auto; z-index: 45;
+      box-shadow: 0 18px 50px rgba(0,0,0,0.55);
+      scrollbar-width: thin; scrollbar-color: rgba(124,106,247,0.3) transparent;
+    }
+    .side-panel.open { display: block; }
+    .side-panel h3 { font-size: 13px; color: var(--text); margin-bottom: 8px; display:flex; align-items:center; gap:8px; }
+    .side-panel .panel-close { margin-left:auto; cursor:pointer; color:var(--text-dim); border:none; background:none; font-size:16px; }
+    .side-panel .sub-h { font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-muted); margin: 12px 0 6px; }
+
+    .stage-summary { background: rgba(30,37,53,0.6); border-radius: 10px; padding: 10px 12px; margin-bottom: 6px; }
+    .stage-summary .stage-name { font-size: 15px; font-weight: 700; color: var(--text); }
+    .stage-summary .stage-blurb { font-size: 11px; color: var(--text-dim); margin-top: 3px; line-height: 1.4; }
+    .stage-progress { height: 6px; background: rgba(124,106,247,0.12); border-radius: 4px; overflow: hidden; margin-top: 8px; }
+    .stage-progress > div { height: 100%; background: linear-gradient(90deg,#7c6af7,#5b8af0); width: 0%; transition: width .6s; }
+    .cap-list { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+    .cap-pill { font-size: 10px; padding: 2px 7px; border-radius: 6px; background: rgba(72,187,120,0.14); border: 1px solid rgba(72,187,120,0.3); color: #9ae6b4; }
+    .cap-pill.locked { background: rgba(74,85,104,0.15); border-color: rgba(74,85,104,0.3); color: var(--text-muted); }
+
+    /* skills */
+    .skill-card { background: rgba(30,37,53,0.55); border:1px solid rgba(124,106,247,0.14); border-radius: 10px; padding: 9px 11px; margin-bottom: 7px; }
+    .skill-card.locked { opacity: 0.5; }
+    .skill-head { display:flex; align-items:center; gap:6px; }
+    .skill-name { font-size: 12px; font-weight: 600; color: var(--text); }
+    .skill-badge { font-size: 9px; padding: 1px 5px; border-radius: 5px; margin-left:auto; }
+    .skill-badge.world { background: rgba(246,173,85,0.18); color: #fbd38d; border:1px solid rgba(246,173,85,0.3); }
+    .skill-desc { font-size: 10.5px; color: var(--text-dim); margin: 4px 0 6px; line-height: 1.35; }
+    .skill-prof { height: 5px; background: rgba(124,106,247,0.12); border-radius: 3px; overflow: hidden; }
+    .skill-prof > div { height: 100%; background: linear-gradient(90deg,#48bb78,#5b8af0); width: 0%; transition: width .5s; }
+    .skill-meta { display:flex; align-items:center; gap:8px; margin-top:6px; font-size:10px; color: var(--text-muted); }
+    .perm-row { display:flex; gap:5px; margin-top:7px; }
+    .perm-btn { flex:1; padding:4px 6px; font-size:10px; border-radius:7px; cursor:pointer; border:1px solid rgba(124,106,247,0.2); background: rgba(30,37,53,0.6); color: var(--text-dim); transition: all .15s; }
+    .perm-btn.active-grant { background: rgba(72,187,120,0.2); border-color: rgba(72,187,120,0.45); color:#9ae6b4; }
+    .perm-btn.active-deny  { background: rgba(252,129,129,0.18); border-color: rgba(252,129,129,0.4); color:#feb2b2; }
+    .panel-btn { width:100%; padding:7px; margin-top:8px; font-size:11px; border-radius:8px; cursor:pointer;
+      background: rgba(124,106,247,0.14); border:1px solid rgba(124,106,247,0.3); color: var(--text); }
+    .panel-btn:hover { background: rgba(124,106,247,0.24); }
+    .panel-btn.warn { background: rgba(246,173,85,0.14); border-color: rgba(246,173,85,0.3); color:#fbd38d; }
+
+    .selfmodel-block { background: rgba(30,37,53,0.5); border-radius: 9px; padding: 9px 11px; font-size: 11px; color: var(--text-dim); line-height: 1.45; margin-bottom:6px; }
+    .selfmodel-block b { color: var(--text); }
+    .log-line { font-size: 10.5px; color: var(--text-muted); padding: 3px 0; border-bottom: 1px solid rgba(124,106,247,0.08); }
+
+    /* small icon button in chat header for growth panel */
+    .chat-btn.growth-open { font-size: 13px; }
+
+    /* naming dialog */
+    #name-input {
+      width: 100%; padding: 9px 11px; margin: 6px 0 10px; border-radius: 10px;
+      background: rgba(22,27,39,0.9); border: 1px solid rgba(124,106,247,0.3);
+      color: var(--text); font-family: inherit; font-size: 14px; outline: none;
+    }
+    #name-input:focus { border-color: var(--accent); }
+    .name-choices { display: flex; flex-direction: column; gap: 8px; }
+    .name-or { text-align:center; font-size:10px; letter-spacing:0.1em; text-transform:uppercase; color: var(--text-muted); margin: 4px 0; }
+  </style>
+</head>
+<body>
+  <!-- ── Root overlay (transparent, full-width, full-height) ────────────────── -->
+  <div id="overlay">
+    <div id="sprite-layer">
+      <div id="sprite-host" role="button" aria-label="Companion" title="Stroke to pet · click to chat · right-click to pin care">
+        <div id="state-dot" class="mood-curious"></div>
+        <div id="recording-ring"></div>
+        <div id="xp-mini">
+          <div id="xp-mini-fill"></div>
+        </div>
+        <div id="xp-mini-level">Lv 1</div>
+      </div>
+    </div>
+
+    <!-- Speech bubble (positioned dynamically by JS above the sprite) -->
+    <div id="speech-bubble"></div>
+
+    <!-- Chat panel (expanded state) -->
+    <div id="chat-panel" aria-hidden="true">
+      <div class="chat-header">
+        <div class="chat-identity">
+          <div class="chat-name">
+            <span id="companion-name">…</span>
+            <span id="mood-badge" class="mood-badge">curious</span>
+          </div>
+          <div class="chat-subline">
+            <span id="stage-chip" class="stage-chip">egg</span>
+            <span id="memory-count">0 memories</span>
+            <span>·</span>
+            <span id="session-line">session 0</span>
+          </div>
+        </div>
+        <button class="chat-btn growth-open" id="growth-toggle" title="Growth, skills &amp; self">✦</button>
+        <button class="chat-btn" id="info-toggle" title="Details" aria-expanded="false">ℹ</button>
+        <button class="chat-btn" id="chat-close" title="Close">×</button>
+      </div>
+
+      <div class="xp-row">
+        <span class="xp-label">XP</span>
+        <div class="xp-track"><div class="xp-fill" id="xp-fill"></div></div>
+        <span class="xp-level" id="xp-level">Lv 1</span>
+      </div>
+
+      <div id="conversation"></div>
+
+      <div class="info-panel" id="info-details">
+        <div><span>Identity:</span> <strong id="info-summary-identity">—</strong></div>
+        <div class="info-chip-row">
+          <div class="info-chip">Memories: <strong id="detail-memories">—</strong></div>
+          <div class="info-chip">Beliefs: <strong id="detail-beliefs">—</strong></div>
+          <div class="info-chip">Patterns: <strong id="detail-patterns">—</strong></div>
+          <div class="info-chip">Contradictions: <strong id="detail-contradictions">—</strong></div>
+        </div>
+      </div>
+
+      <div class="input-area">
+        <button id="mic-btn" title="Push-to-talk (Right Ctrl)" aria-label="Microphone">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+        </button>
+        <textarea id="message-input" placeholder="Say something…" rows="1"></textarea>
+        <button id="send-btn" title="Send">Send</button>
+      </div>
+
+      <div class="action-row">
+        <button class="action-btn" id="reflect-btn">Reflect</button>
+        <button class="action-btn primary hidden" id="sleep-btn">Rest</button>
+        <button class="action-btn" id="feed-btn" title="Share a document or text with your companion">Feed</button>
+      </div>
+    </div>
+
+    <!-- Hatch overlay -->
+    <div class="modal-overlay" id="hatch-overlay">
+      <div class="modal-card">
+        <div id="hatch-sprite"></div>
+        <h2 id="hatch-title">Something is emerging…</h2>
+        <div class="sub" id="hatch-subtitle">—</div>
+        <p id="hatch-message"></p>
+        <button class="action-btn primary" onclick="dismissHatch()">Continue</button>
+      </div>
+    </div>
+
+    <!-- Sleep overlay -->
+    <div class="modal-overlay" id="sleep-overlay">
+      <div class="modal-card">
+        <div id="sleep-sprite"></div>
+        <h2>Deep Sleep</h2>
+        <p id="sleep-text" style="white-space: pre-line;">Resting, consolidating memories…</p>
+      </div>
+    </div>
+
+    <!-- Document feed dialog -->
+    <div class="modal-overlay" id="feed-overlay">
+      <div class="modal-card" style="max-width:420px;">
+        <h2>Feed a document</h2>
+        <p class="sub" style="margin-bottom:12px;">Share something for your companion to remember. Paste text, or drop a .txt file.</p>
+        <input id="feed-title" type="text" maxlength="120" placeholder="Optional title (e.g. Article: Why Sleep Matters)" style="width:100%;box-sizing:border-box;margin-bottom:8px;padding:7px 10px;background:rgba(255,255,255,0.05);border:1px solid rgba(124,106,247,0.3);border-radius:8px;color:var(--text);font-size:13px;" />
+        <textarea id="feed-content" rows="7" placeholder="Paste text here, or drop a .txt file onto this box…" style="width:100%;box-sizing:border-box;resize:vertical;padding:7px 10px;background:rgba(255,255,255,0.05);border:1px solid rgba(124,106,247,0.3);border-radius:8px;color:var(--text);font-size:13px;font-family:inherit;"></textarea>
+        <p id="feed-status" style="font-size:12px;color:var(--text-dim);min-height:18px;margin:6px 0 0;"></p>
+        <div style="display:flex;gap:8px;margin-top:12px;justify-content:flex-end;">
+          <button class="action-btn" onclick="closeFeedOverlay()">Cancel</button>
+          <button class="action-btn primary" id="feed-submit-btn" onclick="submitFeed()">Feed</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Emergence naming dialog -->
+    <div class="modal-overlay" id="name-overlay">
+      <div class="modal-card">
+        <div id="name-sprite" style="width:120px;height:120px;margin:0 auto 12px;"></div>
+        <h2 id="name-title">Something has emerged.</h2>
+        <div class="sub" id="name-subtitle">It is waiting for a name.</div>
+        <p id="name-firstwords" style="font-style:italic;"></p>
+        <div class="name-choices">
+          <input id="name-input" type="text" maxlength="64" placeholder="Name it yourself…" />
+          <button class="action-btn primary" id="name-user-btn">Give it this name</button>
+          <div class="name-or">— or —</div>
+          <button class="action-btn" id="name-self-btn">Let it keep the name it chose: <b id="name-proposed">…</b></button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Growth / skills / self side panel -->
+    <div class="side-panel" id="growth-panel">
+      <h3>✦ Growth <button class="panel-close" id="growth-panel-close">×</button></h3>
+      <div id="growth-summary"></div>
+
+      <div class="sub-h">Skills</div>
+      <div id="skills-list"></div>
+      <button class="panel-btn warn" id="undo-skills-btn">Put everything back</button>
+
+      <div class="sub-h">Its sense of self</div>
+      <div id="selfmodel-view"><div class="log-line">Forms once it grows up a little.</div></div>
+
+      <div class="sub-h">What it has changed about itself</div>
+      <div id="autonomy-view"><div class="log-line">Nothing yet.</div></div>
+    </div>
+
+    <!-- Growth / capability toast -->
+    <div id="growth-toast"></div>
+
+    <!-- Monologue debug panel (Ctrl+Shift+M) -->
+    <div id="monologue-panel">
+      <div style="font-weight:600;color:var(--text);margin-bottom:6px;">Inner monologue</div>
+      <div id="monologue-thoughts">
+        <div id="monologue-empty">No inner thoughts yet.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Sprite assets + engine -->
+  <script src="/static/sprites/species.js"></script>
+  <script src="/static/sprites/creatures.js"></script>
+  <script src="/static/sprites/sprite_engine.js"></script>
+  <script src="/static/sprites/body.js"></script>
+
+  <script>
+  // ── Constants ────────────────────────────────────────────────────────────────
+  const SPEECH_BUBBLE_DURATION = 8000;
+  const SPEECH_MAX_CHARS = 240;  // ~2 sentences
+
+  // ── App state ────────────────────────────────────────────────────────────────
+  let currentState = {
+    species: null,
+    name: '…',
+    fatigue: 0,
+    mood: 'curious',
+    is_hatched: false,
+    session_count: 0
+  };
+  let currentXp = { xp: 0, level: 1, xp_to_next: 100 };
+
+  let spriteEngine = null;
+  let speechBubbleTimer = null;
+  let sseSource = null;
+  let isWaitingForResponse = false;
+  let isSleeping = false;
+  let chatPanelOpen = false;
+  let infoPanelOpen = false;
+  let positionReportTimer = null;
+  let micRecording = false;
+  let clickthroughEnabled = true;
+  let nameDialogShown = false;
+  let growthPanelOpen = false;
+
+  // ── Click-through bridge ────────────────────────────────────────────────────
+  // The frontend decides, using the DOM, whether the cursor is over anything
+  // clickable. When it enters/leaves a claimable region it flips the native
+  // window's click-through flag via pywebview's JS bridge.
+  const clickableRegions = new Set();
+
+  function setClickthrough(enabled) {
+    if (enabled === clickthroughEnabled) return;
+    clickthroughEnabled = enabled;
+    try {
+      if (window.pywebview && window.pywebview.api && window.pywebview.api.set_clickthrough) {
+        window.pywebview.api.set_clickthrough(!!enabled);
+      }
+    } catch (_) { /* ignore — safe to fail */ }
+  }
+
+  function registerInteractive(el) {
+    if (!el) return;
+    clickableRegions.add(el);
+    el.addEventListener('mouseenter', () => setClickthrough(false));
+    el.addEventListener('mouseleave', () => {
+      // Only re-enable click-through if no other interactive region has the cursor.
+      // A short delay avoids flicker during fast mouse transitions between sibling regions.
+      setTimeout(() => {
+        const stillHovered = Array.from(clickableRegions).some(
+          node => node.matches && node.matches(':hover')
+        );
+        if (!stillHovered) setClickthrough(true);
+      }, 40);
+    });
+  }
+
+  // ── Sprite bounds — the sprite never walks off-screen or into the chat panel
+  function getSpriteBounds() {
+    const layer = document.getElementById('sprite-layer');
+    const r = layer.getBoundingClientRect();
+    let left = r.left;
+    let right = r.right;
+    if (chatPanelOpen) {
+      const panel = document.getElementById('chat-panel');
+      const pr = panel.getBoundingClientRect();
+      // Keep the sprite out of the panel's horizontal range.
+      if (pr.right < window.innerWidth / 2) {
+        left = Math.max(left, pr.right + 16);
+      } else {
+        right = Math.min(right, pr.left - 16);
+      }
+    }
+    return { left, right };
+  }
+
+  // ── Init ─────────────────────────────────────────────────────────────────────
+  document.addEventListener('DOMContentLoaded', () => {
+    initSpriteEngine();
+    registerInteractive(document.getElementById('sprite-host'));
+    registerInteractive(document.getElementById('chat-panel'));
+    registerInteractive(document.getElementById('hatch-overlay'));
+    registerInteractive(document.getElementById('sleep-overlay'));
+    registerInteractive(document.getElementById('monologue-panel'));
+
+    document.getElementById('sprite-host').addEventListener('click', (e) => {
+      // The body layer swallows clicks that were really drags or care-bar presses.
+      if (window.MindfulBody && window.MindfulBody.consumeClick(e)) return;
+      toggleChatPanel();
+    });
+    document.getElementById('chat-close').addEventListener('click', closeChatPanel);
+    document.getElementById('info-toggle').addEventListener('click', toggleInfoPanel);
+    document.getElementById('reflect-btn').addEventListener('click', triggerQuickReflect);
+    document.getElementById('sleep-btn').addEventListener('click', triggerSleep);
+    document.getElementById('feed-btn').addEventListener('click', openFeedOverlay);
+    document.getElementById('mic-btn').addEventListener('click', toggleMic);
+
+    // Growth panel + naming dialog wiring
+    registerInteractive(document.getElementById('growth-panel'));
+    registerInteractive(document.getElementById('name-overlay'));
+    document.getElementById('growth-toggle').addEventListener('click', toggleGrowthPanel);
+    document.getElementById('growth-panel-close').addEventListener('click', toggleGrowthPanel);
+    document.getElementById('undo-skills-btn').addEventListener('click', undoSkills);
+    document.getElementById('name-user-btn').addEventListener('click', () => submitName('user'));
+    document.getElementById('name-self-btn').addEventListener('click', () => submitName('self'));
+
+    installChatPanelDrag();
+
+    setupInput();
+    connectSSE();
+    pollState();
+    pollXp();
+    setInterval(pollState, 8000);
+    setInterval(pollXp, 12000);
+
+    startPositionReporting();
+
+    // Ctrl+Shift+M toggles inner-monologue panel (dev aid)
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey && e.shiftKey && (e.key === 'M' || e.key === 'm')) {
+        e.preventDefault();
+        toggleMonologuePanel();
+      }
+      if (e.key === 'Escape' && chatPanelOpen) {
+        closeChatPanel();
+      }
+    });
+
+    // Wait for pywebview JS bridge to be ready, then sync click-through state.
+    window.addEventListener('pywebviewready', () => {
+      setClickthrough(true);
+    });
+  });
+
+  // ── Sprite engine bootstrap ─────────────────────────────────────────────────
+  function initSpriteEngine() {
+    const host = document.getElementById('sprite-host');
+    // Default spawn: right-ish third of the band so it enters stage-right
+    const initialX = Math.max(0, (window.innerWidth - 96) / 2);
+    spriteEngine = new MindfulSpriteEngine({
+      host,
+      spriteSize: 96,
+      species: 'egg',
+      initialX,
+      boundsFn: getSpriteBounds,
+      onWalkDecision: null
+    });
+    spriteEngine.setState(window.MINDFUL_SPRITE_STATES.IDLE);
+    if (window.MindfulBody) window.MindfulBody.init({ engine: spriteEngine, host });
+  }
+
+  // ── State polling ───────────────────────────────────────────────────────────
+  async function pollState() {
+    try {
+      const [stateRes, statusRes] = await Promise.all([
+        fetch('/api/state'),
+        fetch('/api/status')
+      ]);
+      if (stateRes.ok) {
+        const state = await stateRes.json();
+        updateState(state);
+      }
+      if (statusRes.ok) {
+        const status = await statusRes.json();
+        updateStatus(status);
+      }
+      refreshInfoSummary();
+    } catch (_) {
+      // backend not ready yet — silent
+    }
+  }
+
+  function updateState(state) {
+    currentState = state;
+    document.getElementById('companion-name').textContent =
+      (state.is_hatched && state.name) ? state.name : (state.is_egg === false ? '?' : 'egg');
+    document.getElementById('session-line').textContent =
+      `session ${state.session_count || 0}`;
+
+    // Stage chip
+    const chip = document.getElementById('stage-chip');
+    if (chip && state.stage_label) chip.textContent = state.stage_label;
+
+    const mood = state.mood || 'curious';
+    document.getElementById('mood-badge').textContent = mood;
+    document.getElementById('state-dot').className = 'mood-' + mood;
+
+    // Sprite form depends on (species, stage). Pre-emergence → egg; hatchling →
+    // a small young form; juvenile+ → the full adult silhouette.
+    const stageIdx = (typeof state.stage_index === 'number') ? state.stage_index : 0;
+    const spriteKey = (window.spriteKeyFor)
+      ? window.spriteKeyFor(state.species, stageIdx)
+      : (state.is_hatched ? (state.species || 'egg') : 'egg');
+    if (spriteEngine && spriteKey !== spriteEngine.species) {
+      spriteEngine.setSpecies(spriteKey);
+    }
+
+    // If the being has emerged and is waiting to be named, open the dialog.
+    if (state.awaiting_name && !nameDialogShown) {
+      showNameDialog(state);
+    }
+
+    // Sleep rest button visibility (legacy fatigue path)
+    const sleepBtn = document.getElementById('sleep-btn');
+    const fatigue = parseInt(state.fatigue) || 0;
+    sleepBtn.classList.toggle('hidden', fatigue < 40);
+    sleepBtn.classList.toggle('visible', fatigue >= 40);
+  }
+
+  function updateStatus(status) {
+    document.getElementById('memory-count').textContent = `${status.memory_count || 0} memories`;
+  }
+
+  // ── XP polling ──────────────────────────────────────────────────────────────
+  async function pollXp() {
+    try {
+      const res = await fetch('/api/xp');
+      if (!res.ok) return;
+      const data = await res.json();
+      updateXp(data);
+    } catch (_) {}
+  }
+
+  function updateXp(data) {
+    if (!data) return;
+    const prevLevel = currentXp.level;
+    currentXp = {
+      xp: Math.max(0, data.xp || 0),
+      level: Math.max(1, data.level || 1),
+      xp_to_next: Math.max(1, data.xp_to_next || 100)
+    };
+    const pct = Math.min(100, Math.max(0, (currentXp.xp / currentXp.xp_to_next) * 100));
+    document.getElementById('xp-fill').style.width = pct + '%';
+    document.getElementById('xp-mini-fill').style.width = pct + '%';
+    document.getElementById('xp-level').textContent = `Lv ${currentXp.level}`;
+    document.getElementById('xp-mini-level').textContent = `Lv ${currentXp.level}`;
+    if (prevLevel && currentXp.level > prevLevel) {
+      celebrateLevelUp(currentXp.level);
+    }
+  }
+
+  function celebrateLevelUp(level) {
+    if (spriteEngine) spriteEngine.pulse();
+    showSpeechBubble(`Level ${level}! I'm growing.`, 6000, { levelUp: true });
+  }
+
+  // ── Speech bubble ───────────────────────────────────────────────────────────
+  function showSpeechBubble(text, duration, opts) {
+    if (!text) return;
+    opts = opts || {};
+    let content = ('' + text).trim();
+    if (content.length > SPEECH_MAX_CHARS) {
+      content = content.slice(0, SPEECH_MAX_CHARS - 1).trimEnd() + '…';
+    }
+
+    const bubble = document.getElementById('speech-bubble');
+    bubble.textContent = content;
+    bubble.classList.toggle('level-up', !!opts.levelUp);
+    positionBubbleAboveSprite();
+    bubble.classList.add('visible');
+
+    if (spriteEngine && !isSleeping) {
+      spriteEngine.setState(window.MINDFUL_SPRITE_STATES.TALKING);
+    }
+
+    clearTimeout(speechBubbleTimer);
+    speechBubbleTimer = setTimeout(() => {
+      bubble.classList.remove('visible');
+      if (spriteEngine && !isWaitingForResponse && !isSleeping) {
+        spriteEngine.setState(window.MINDFUL_SPRITE_STATES.IDLE);
+      }
+    }, duration || SPEECH_BUBBLE_DURATION);
+  }
+
+  function positionBubbleAboveSprite() {
+    if (!spriteEngine) return;
+    const host = document.getElementById('sprite-host');
+    const bubble = document.getElementById('speech-bubble');
+    const r = host.getBoundingClientRect();
+    // Anchor the bubble's transform-x:-50% to the sprite centre.
+    const cx = r.left + r.width / 2;
+    const bw = bubble.offsetWidth || 260;
+    // Keep it on-screen
+    const clamped = Math.max(bw / 2 + 12, Math.min(window.innerWidth - bw / 2 - 12, cx));
+    bubble.style.left = clamped + 'px';
+    bubble.style.bottom = (window.innerHeight - r.top + 12) + 'px';
+  }
+
+  // Reposition bubble continuously while visible (sprite walks)
+  setInterval(() => {
+    const bubble = document.getElementById('speech-bubble');
+    if (bubble && bubble.classList.contains('visible')) positionBubbleAboveSprite();
+  }, 80);
+
+  // ── Chat panel ──────────────────────────────────────────────────────────────
+  function toggleChatPanel() {
+    if (chatPanelOpen) closeChatPanel();
+    else openChatPanel();
+  }
+
+  async function resizeOsWindow(mode) {
+    // Ask Python to grow/shrink the native pywebview window. Fires and
+    // forgets — if the endpoint fails or the handle isn't attached (e.g.
+    // headless mode), the UI still works, it just doesn't resize.
+    try {
+      await fetch('/api/window/resize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode, recenter: true }),
+      });
+    } catch (_) { /* ignore */ }
+  }
+
+  function openChatPanel() {
+    chatPanelOpen = true;
+    const panel = document.getElementById('chat-panel');
+    panel.classList.add('open');
+    panel.setAttribute('aria-hidden', 'false');
+    // Grow the OS window so the chat has room to breathe. The resize
+    // endpoint also recentres the window on the bottom edge of the screen.
+    resizeOsWindow('expanded');
+    // Only auto-place on first open — respect any user-dragged position afterwards.
+    if (!panel.dataset.userPlaced) {
+      // Defer so the window's innerWidth/innerHeight reflect the grown size.
+      setTimeout(positionChatPanel, 60);
+    }
+    // Click-through must be off while panel is open
+    setClickthrough(false);
+    // Focus the input for quick reply
+    setTimeout(() => {
+      const input = document.getElementById('message-input');
+      if (input) input.focus();
+    }, 160);
+  }
+
+  function closeChatPanel() {
+    chatPanelOpen = false;
+    const panel = document.getElementById('chat-panel');
+    panel.classList.remove('open');
+    panel.setAttribute('aria-hidden', 'true');
+    // Shrink the OS window back to pet size.
+    resizeOsWindow('pet');
+    // Re-check click-through — if nothing is being hovered, it should come back on.
+    setTimeout(() => {
+      const stillHovered = Array.from(clickableRegions).some(
+        node => node.matches && node.matches(':hover')
+      );
+      if (!stillHovered) setClickthrough(true);
+    }, 80);
+  }
+
+  function positionChatPanel() {
+    const panel = document.getElementById('chat-panel');
+    const pad = 8;
+
+    // The expanded OS window is sized to fit the chat panel plus a
+    // narrow margin. If the window is small (< 520px wide), just fill
+    // it — any other layout would crop the panel. Otherwise (fullscreen
+    // / band mode) fall back to "next to the sprite" positioning.
+    if (window.innerWidth < 520) {
+      panel.style.left = pad + 'px';
+      panel.style.top = pad + 'px';
+      panel.style.right = 'auto';
+      panel.style.bottom = 'auto';
+      panel.style.width = (window.innerWidth - 2 * pad) + 'px';
+      panel.style.height = (window.innerHeight - 2 * pad) + 'px';
+      return;
+    }
+
+    const host = document.getElementById('sprite-host');
+    const r = host.getBoundingClientRect();
+    const panelW = 380;
+    const spaceLeft = r.left;
+    const spaceRight = window.innerWidth - r.right;
+    let x;
+    if (spaceRight >= spaceLeft) {
+      x = Math.min(window.innerWidth - panelW - 12, r.right + 16);
+    } else {
+      x = Math.max(12, r.left - panelW - 16);
+    }
+    panel.style.left = x + 'px';
+  }
+
+  // ── Drag the chat panel by its header ───────────────────────────────────────
+  // Resizing is handled natively via CSS `resize: both`. Dragging is custom so
+  // we can pin the panel by top/left once the user starts moving it.
+  function installChatPanelDrag() {
+    const panel = document.getElementById('chat-panel');
+    const header = panel.querySelector('.chat-header');
+    if (!panel || !header) return;
+
+    let dragState = null;
+
+    header.addEventListener('mousedown', (ev) => {
+      // Ignore drags that start on buttons inside the header.
+      if (ev.target.closest('.chat-btn')) return;
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      const rect = panel.getBoundingClientRect();
+      // Pin the panel by top/left for the duration of the session — clear the
+      // default `bottom: 8px` anchor so the panel actually follows the cursor.
+      panel.style.left = rect.left + 'px';
+      panel.style.top = rect.top + 'px';
+      panel.style.bottom = 'auto';
+      panel.style.right = 'auto';
+      panel.classList.add('dragging');
+      header.classList.add('dragging');
+      dragState = {
+        startX: ev.clientX,
+        startY: ev.clientY,
+        originLeft: rect.left,
+        originTop: rect.top,
+      };
+      panel.dataset.userPlaced = '1';
+    });
+
+    window.addEventListener('mousemove', (ev) => {
+      if (!dragState) return;
+      const dx = ev.clientX - dragState.startX;
+      const dy = ev.clientY - dragState.startY;
+      const rect = panel.getBoundingClientRect();
+      // Clamp to window bounds, leaving a small margin so the header is
+      // always grabbable.
+      const maxLeft = window.innerWidth - rect.width + 40;
+      const maxTop = window.innerHeight - 40;  // keep at least the header visible
+      let nextLeft = dragState.originLeft + dx;
+      let nextTop = dragState.originTop + dy;
+      nextLeft = Math.max(-rect.width + 60, Math.min(maxLeft, nextLeft));
+      nextTop = Math.max(0, Math.min(maxTop, nextTop));
+      panel.style.left = nextLeft + 'px';
+      panel.style.top = nextTop + 'px';
+    });
+
+    const endDrag = () => {
+      if (!dragState) return;
+      dragState = null;
+      panel.classList.remove('dragging');
+      header.classList.remove('dragging');
+    };
+    window.addEventListener('mouseup', endDrag);
+    window.addEventListener('blur', endDrag);
+  }
+
+  // ── Info panel ──────────────────────────────────────────────────────────────
+  function toggleInfoPanel() {
+    infoPanelOpen = !infoPanelOpen;
+    const details = document.getElementById('info-details');
+    const btn = document.getElementById('info-toggle');
+    details.classList.toggle('open', infoPanelOpen);
+    btn.setAttribute('aria-expanded', String(infoPanelOpen));
+    if (infoPanelOpen) fetchMemorySummary();
+  }
+
+  async function fetchMemorySummary() {
+    try {
+      const res = await fetch('/api/memory/summary');
+      if (!res.ok) return;
+      updateInfoPanel(await res.json());
+    } catch (_) {}
+  }
+
+  function updateInfoPanel(data) {
+    const name = document.getElementById('companion-name').textContent || '—';
+    const species = currentState ? (currentState.species || '—') : '—';
+    const session = data.session_count ?? '—';
+    const speciesCap = typeof species === 'string' && species.length
+      ? species.charAt(0).toUpperCase() + species.slice(1) : '—';
+    document.getElementById('info-summary-identity').textContent =
+      `${name} · ${speciesCap} · Session ${session}`;
+    document.getElementById('detail-memories').textContent       = data.memory_count ?? '—';
+    document.getElementById('detail-beliefs').textContent        = data.belief_count ?? '—';
+    document.getElementById('detail-patterns').textContent       = data.pattern_count ?? '—';
+    document.getElementById('detail-contradictions').textContent = data.contradiction_count ?? '—';
+  }
+
+  async function refreshInfoSummary() {
+    try {
+      const res = await fetch('/api/memory/summary');
+      if (!res.ok) return;
+      updateInfoPanel(await res.json());
+    } catch (_) {}
+  }
+
+  // ── SSE ─────────────────────────────────────────────────────────────────────
+  function connectSSE() {
+    if (sseSource) try { sseSource.close(); } catch (_) {}
+    sseSource = new EventSource('/api/events');
+    sseSource.onmessage = (e) => {
+      try {
+        const event = JSON.parse(e.data);
+        handleCompanionEvent(event);
+      } catch (_) { /* heartbeat/bad payload */ }
+    };
+    sseSource.onerror = () => { setTimeout(connectSSE, 5000); };
+  }
+
+  function handleCompanionEvent(event) {
+    if (!event || !event.type) return;
+    switch (event.type) {
+      case 'CONNECTED':
+        pollState(); pollXp();
+        break;
+      case 'OBSERVE':
+      case 'MUSE':
+        showSpeechBubble(event.content, 8000);
+        addCompanionMessage(event.content);
+        break;
+      case 'TIRED':
+        showSpeechBubble(event.content, 9000);
+        addCompanionMessage(event.content);
+        break;
+      case 'SLEEP':
+      case 'REQUEST_SLEEP':
+        showSpeechBubble(event.content || 'I need to rest.', 9000);
+        addCompanionMessage(event.content || 'I need to rest.');
+        document.getElementById('sleep-btn').classList.remove('hidden');
+        document.getElementById('sleep-btn').classList.add('visible');
+        break;
+      case 'REFLECT':
+        addSystemMessage('Consolidating…');
+        triggerQuickReflect();
+        break;
+      case 'DEEP_REFLECT':
+        addSystemMessage('Entering deep sleep…');
+        triggerSleep();
+        break;
+      case 'HATCH':       // legacy one-shot hatch (kept for compatibility)
+        handleHatchEvent(event);
+        break;
+      case 'EMERGE':
+        handleEmergeEvent(event);
+        break;
+      case 'STIR':
+        animateStir(event.gesture);   // wordless embryo sign of life — no bubble
+        break;
+      case 'STAGE_UP':
+        handleStageUp(event);
+        break;
+      case 'SKILL_PRACTICE':
+        animateSkillPractice(event);
+        break;
+      case 'SKILL_LEARNED':
+        showGrowthToast('New skill', `It learned to ${(event.label||'do something').toLowerCase()}.`);
+        if (growthPanelOpen) refreshGrowthPanel();
+        break;
+      case 'SELF_REVISED':
+        addSystemMessage('✦ ' + (event.content || 'It reconsidered who it is.'));
+        if (growthPanelOpen) refreshGrowthPanel();
+        break;
+      case 'SELF_TUNED':
+        addSystemMessage('✦ ' + (event.content || 'It adjusted its own rhythms.'));
+        if (growthPanelOpen) refreshGrowthPanel();
+        break;
+      case 'PROPOSAL_DRAFTED':
+        addSystemMessage('✦ ' + (event.content || 'It drafted an idea for you.'));
+        if (growthPanelOpen) refreshGrowthPanel();
+        break;
+      case 'LEVEL_UP':
+        if (event.level) celebrateLevelUp(event.level);
+        pollXp();
+        break;
+      case 'XP_GAINED':
+        pollXp();
+        break;
+      case 'TRANSCRIPTION':
+        receiveTranscription(event.content || '');
+        break;
+      case 'RECORDING_START':
+        setMicRecording(true);
+        break;
+      case 'RECORDING_STOP':
+        setMicRecording(false);
+        break;
+    }
+  }
+
+  // ── Conversation ───────────────────────────────────────────────────────────
+  function addUserMessage(text) {
+    const div = document.createElement('div');
+    div.className = 'message user';
+    div.innerHTML = `<div class="bubble">${escapeHtml(text)}</div>`;
+    document.getElementById('conversation').appendChild(div);
+    scrollToBottom();
+  }
+  function addCompanionMessage(text) {
+    const div = document.createElement('div');
+    div.className = 'message companion';
+    div.innerHTML = `<div class="bubble">${escapeHtml(text)}</div>`;
+    document.getElementById('conversation').appendChild(div);
+    scrollToBottom();
+  }
+  function addSystemMessage(text) {
+    const div = document.createElement('div');
+    div.className = 'message system';
+    div.innerHTML = `<div class="bubble">${escapeHtml(text)}</div>`;
+    document.getElementById('conversation').appendChild(div);
+    scrollToBottom();
+  }
+  function addTypingIndicator() {
+    removeTypingIndicator();
+    const div = document.createElement('div');
+    div.className = 'message companion';
+    div.id = 'typing-indicator-wrap';
+    div.innerHTML = `<div class="typing-indicator">
+        <div class="typing-dot"></div>
+        <div class="typing-dot"></div>
+        <div class="typing-dot"></div>
+      </div>`;
+    document.getElementById('conversation').appendChild(div);
+    scrollToBottom();
+  }
+  function removeTypingIndicator() {
+    const el = document.getElementById('typing-indicator-wrap');
+    if (el) el.remove();
+  }
+  function scrollToBottom() {
+    const conv = document.getElementById('conversation');
+    conv.scrollTop = conv.scrollHeight;
+  }
+
+  // ── Input ──────────────────────────────────────────────────────────────────
+  function setupInput() {
+    const input = document.getElementById('message-input');
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+    input.addEventListener('input', () => {
+      input.style.height = 'auto';
+      input.style.height = Math.min(input.scrollHeight, 100) + 'px';
+    });
+    document.getElementById('send-btn').addEventListener('click', sendMessage);
+  }
+
+  async function sendMessage() {
+    const input = document.getElementById('message-input');
+    const text = input.value.trim();
+    if (!text || isWaitingForResponse) return;
+    input.value = '';
+    input.style.height = 'auto';
+
+    addUserMessage(text);
+    isWaitingForResponse = true;
+    if (spriteEngine) spriteEngine.setState(window.MINDFUL_SPRITE_STATES.TALKING);
+    document.getElementById('send-btn').disabled = true;
+
+    // Create a streaming bubble immediately so tokens appear as they arrive
+    const streamWrap = document.createElement('div');
+    streamWrap.className = 'message companion';
+    streamWrap.id = 'streaming-bubble-wrap';
+    const streamInner = document.createElement('div');
+    streamInner.className = 'bubble';
+    streamWrap.appendChild(streamInner);
+    document.getElementById('conversation').appendChild(streamWrap);
+    // Show a blinking cursor while waiting for first token
+    streamInner.innerHTML = '<span class="stream-cursor">▍</span>';
+    scrollToBottom();
+
+    try {
+      const response = await fetch('/api/chat/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: text })
+      });
+
+      if (!response.ok) {
+        streamWrap.remove();
+        addSystemMessage('Something went wrong. Try again.');
+        return;
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let accText = '';
+      let finalText = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop();
+
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue;
+          let evt;
+          try { evt = JSON.parse(line.slice(6)); } catch (_) { continue; }
+
+          if (evt.t !== undefined) {
+            // Token chunk — append and update bubble
+            accText += evt.t;
+            streamInner.textContent = accText;
+            scrollToBottom();
+          } else if (evt.retry) {
+            // Quality check failed — clear and wait for committed text
+            accText = '';
+            streamInner.innerHTML = '<span class="stream-cursor">▍</span>';
+          } else if (evt.done) {
+            // Committed final text
+            finalText = evt.text || accText;
+            streamInner.textContent = finalText;
+            scrollToBottom();
+            showSpeechBubble(finalText, 10000);
+            if (evt.mood) {
+              document.getElementById('mood-badge').textContent = evt.mood;
+              document.getElementById('state-dot').className = 'mood-' + evt.mood;
+            }
+          } else if (evt.error) {
+            streamInner.textContent = evt.error;
+            scrollToBottom();
+          }
+        }
+      }
+
+      // Remove the streaming id now that it's settled
+      streamWrap.removeAttribute('id');
+
+    } catch (_) {
+      const wrap = document.getElementById('streaming-bubble-wrap');
+      if (wrap) wrap.remove();
+      addSystemMessage("Couldn't reach Mindful.");
+    } finally {
+      isWaitingForResponse = false;
+      if (spriteEngine && !isSleeping) {
+        spriteEngine.setState(window.MINDFUL_SPRITE_STATES.IDLE);
+      }
+      document.getElementById('send-btn').disabled = false;
+      pollState();
+      pollXp();
+    }
+  }
+
+  // ── Microphone push-to-talk ────────────────────────────────────────────────
+  async function toggleMic() {
+    if (micRecording) await stopMic();
+    else await startMic();
+  }
+
+  async function startMic() {
+    try {
+      const res = await fetch('/api/mic/start', { method: 'POST' });
+      let data = {};
+      try { data = await res.json(); } catch (_) {}
+      if (res.ok && data && data.ok) {
+        setMicRecording(true);
+        return;
+      }
+      // Surface the specific reason so the user knows what to fix.
+      const caps = (data && data.capabilities) || {};
+      const why = (data && data.error)
+        || (!caps.sounddevice && 'sounddevice not installed (pip install sounddevice)')
+        || (!caps.whisper && 'faster-whisper not installed')
+        || 'Microphone could not start.';
+      addSystemMessage('Mic: ' + why);
+    } catch (e) {
+      addSystemMessage('Mic: request failed (' + e + ')');
+    }
+  }
+
+  async function stopMic() {
+    try {
+      const res = await fetch('/api/mic/stop', { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        setMicRecording(false);
+        if (data && data.transcript) receiveTranscription(data.transcript);
+      }
+    } catch (_) {
+      setMicRecording(false);
+    }
+  }
+
+  function setMicRecording(on) {
+    micRecording = !!on;
+    document.getElementById('mic-btn').classList.toggle('recording', micRecording);
+    document.getElementById('recording-ring').classList.toggle('active', micRecording);
+  }
+
+  function receiveTranscription(text) {
+    if (!text || !text.trim()) return;
+    const input = document.getElementById('message-input');
+    input.value = text.trim();
+    input.focus();
+    // Auto-send — the spec requires it
+    sendMessage();
+  }
+
+  // ── Reflect / sleep ────────────────────────────────────────────────────────
+  async function triggerQuickReflect() {
+    addSystemMessage('Quick reflect starting…');
+    try {
+      const res = await fetch('/api/reflect/quick', { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        addSystemMessage('Reflect complete: ' + (data.summary || 'done'));
+      }
+    } catch (_) { addSystemMessage('Reflect encountered an issue.'); }
+  }
+
+  async function triggerSleep() {
+    if (isSleeping) return;
+    isSleeping = true;
+    if (spriteEngine) spriteEngine.setState(window.MINDFUL_SPRITE_STATES.SLEEPING);
+
+    const overlay = document.getElementById('sleep-overlay');
+    const sleepSprite = document.getElementById('sleep-sprite');
+    const sleepText = document.getElementById('sleep-text');
+
+    const spriteKey = currentState.is_hatched ? (currentState.species || 'egg') : 'egg';
+    sleepSprite.innerHTML = (window.MINDFUL_SPRITES && window.MINDFUL_SPRITES[spriteKey])
+      || window.MINDFUL_SPRITES.egg;
+    overlay.classList.add('active');
+    sleepText.textContent = 'Entering deep sleep…\nThis will take a while.';
+
+    try {
+      const res = await fetch('/api/reflect/sleep', { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        sleepText.textContent = data.wake_message || 'Back now.';
+        await new Promise(r => setTimeout(r, 2500));
+        overlay.classList.remove('active');
+        if (data.wake_message) {
+          addCompanionMessage(data.wake_message);
+          showSpeechBubble(data.wake_message, 9000);
+        }
+        addSystemMessage('Deep sleep complete.');
+      }
+    } catch (_) {
+      sleepText.textContent = 'Something interrupted the sleep.';
+      setTimeout(() => overlay.classList.remove('active'), 2000);
+    } finally {
+      isSleeping = false;
+      if (spriteEngine) spriteEngine.setState(window.MINDFUL_SPRITE_STATES.IDLE);
+      pollState();
+      pollXp();
+    }
+  }
+
+  // ── Document feed ──────────────────────────────────────────────────────────
+  function openFeedOverlay() {
+    document.getElementById('feed-title').value = '';
+    document.getElementById('feed-content').value = '';
+    document.getElementById('feed-status').textContent = '';
+    document.getElementById('feed-submit-btn').disabled = false;
+    document.getElementById('feed-overlay').classList.add('active');
+
+    // File drag-and-drop onto the textarea
+    const ta = document.getElementById('feed-content');
+    ta.ondragover = e => { e.preventDefault(); ta.style.borderColor = 'var(--accent)'; };
+    ta.ondragleave = () => { ta.style.borderColor = ''; };
+    ta.ondrop = e => {
+      e.preventDefault();
+      ta.style.borderColor = '';
+      const file = e.dataTransfer.files[0];
+      if (!file) return;
+      if (!file.name.endsWith('.txt') && !file.type.startsWith('text/')) {
+        document.getElementById('feed-status').textContent = 'Only plain text files are supported.';
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = ev => {
+        ta.value = ev.target.result;
+        if (!document.getElementById('feed-title').value) {
+          document.getElementById('feed-title').value = file.name.replace(/\.txt$/i, '');
+        }
+      };
+      reader.readAsText(file);
+    };
+  }
+
+  function closeFeedOverlay() {
+    document.getElementById('feed-overlay').classList.remove('active');
+  }
+
+  async function submitFeed() {
+    const content = document.getElementById('feed-content').value.trim();
+    const title   = document.getElementById('feed-title').value.trim();
+    const status  = document.getElementById('feed-status');
+
+    if (!content) { status.textContent = 'Please add some text first.'; return; }
+
+    document.getElementById('feed-submit-btn').disabled = true;
+    status.textContent = 'Feeding…';
+
+    try {
+      const res = await fetch('/api/memory/feed', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content, title: title || null }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        const chunks = data.chunks_stored || '?';
+        const xp = data.xp_awarded || 0;
+        status.textContent = `Stored (${chunks} chunk${chunks !== 1 ? 's' : ''}) — +${xp} XP`;
+        addSystemMessage(`Document fed: ${chunks} chunk${chunks !== 1 ? 's' : ''} stored, +${xp} XP`);
+        pollXp();
+        setTimeout(closeFeedOverlay, 1400);
+      } else {
+        status.textContent = data.detail || 'Something went wrong.';
+        document.getElementById('feed-submit-btn').disabled = false;
+      }
+    } catch (_) {
+      status.textContent = "Couldn't reach Mindful.";
+      document.getElementById('feed-submit-btn').disabled = false;
+    }
+  }
+
+  // ── Hatch ──────────────────────────────────────────────────────────────────
+  function handleHatchEvent(event) {
+    const overlay = document.getElementById('hatch-overlay');
+    const sprite = document.getElementById('hatch-sprite');
+    const title = document.getElementById('hatch-title');
+    const sub = document.getElementById('hatch-subtitle');
+    const msg = document.getElementById('hatch-message');
+
+    const species = event.species || 'fennec';
+    const name = event.name || species;
+    sprite.innerHTML = (window.MINDFUL_SPRITES && window.MINDFUL_SPRITES[species])
+      || window.MINDFUL_SPRITES.fennec;
+    title.textContent = `${name} has emerged.`;
+    sub.textContent = species.charAt(0).toUpperCase() + species.slice(1);
+    msg.textContent = event.content || '';
+
+    overlay.classList.add('active');
+    currentState.is_hatched = true;
+    currentState.species = species;
+    currentState.name = name;
+    if (spriteEngine) spriteEngine.setSpecies(species);
+  }
+  window.dismissHatch = function () {
+    document.getElementById('hatch-overlay').classList.remove('active');
+    pollState(); pollXp();
+  };
+
+  // ── Emergence + naming ──────────────────────────────────────────────────────
+  function handleEmergeEvent(event) {
+    currentState.is_hatched = true;
+    currentState.species = event.species;
+    currentState.awaiting_name = true;
+    currentState.proposed_name = event.proposed_name;
+    if (spriteEngine && window.spriteKeyFor) {
+      spriteEngine.setSpecies(window.spriteKeyFor(event.species, 1)); // hatchling form
+    }
+    showNameDialog({
+      species: event.species,
+      proposed_name: event.proposed_name,
+      content: event.content,
+      stage_index: 1,
+    });
+  }
+
+  function showNameDialog(state) {
+    if (nameDialogShown) return;
+    nameDialogShown = true;
+    const overlay = document.getElementById('name-overlay');
+    const sprite = document.getElementById('name-sprite');
+    const species = state.species || 'fennec';
+    const key = (window.spriteKeyFor) ? window.spriteKeyFor(species, state.stage_index || 1) : species;
+    sprite.innerHTML = (window.MINDFUL_SPRITES && window.MINDFUL_SPRITES[key]) || window.MINDFUL_SPRITES.egg;
+    const meta = (window.MINDFUL_SPECIES_META && window.MINDFUL_SPECIES_META[species]) || {};
+    document.getElementById('name-title').textContent = `A ${meta.label || species} has emerged.`;
+    document.getElementById('name-firstwords').textContent = state.content || '';
+    document.getElementById('name-proposed').textContent = state.proposed_name || '—';
+    document.getElementById('name-input').value = '';
+    overlay.classList.add('active');
+    setClickthrough(false);
+    setTimeout(() => { const i = document.getElementById('name-input'); if (i) i.focus(); }, 200);
+  }
+
+  async function submitName(mode) {
+    const input = document.getElementById('name-input');
+    const name = (input.value || '').trim();
+    if (mode === 'user' && !name) { input.focus(); return; }
+    try {
+      const res = await fetch('/api/name', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode, name: mode === 'user' ? name : null })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        document.getElementById('name-overlay').classList.remove('active');
+        nameDialogShown = false;
+        currentState.name = data.name;
+        currentState.awaiting_name = false;
+        addSystemMessage(`It is named ${data.name}` + (mode === 'self' ? ' — a name it chose for itself.' : '.'));
+        showSpeechBubble(`${data.name}.`, 5000, { levelUp: true });
+        pollState();
+      }
+    } catch (_) { addSystemMessage('Could not set the name. Try again.'); }
+  }
+
+  // ── Stage up + capability unlocks ───────────────────────────────────────────
+  function handleStageUp(event) {
+    const labels = (event.unlocked_labels || []);
+    const detail = labels.length ? ('Now it can ' + labels.join(', ') + '.') : (event.stage_blurb || '');
+    showGrowthToast(`It grew: ${event.stage_label}`, detail);
+    if (spriteEngine) spriteEngine.pulse();
+    pollState();
+    if (growthPanelOpen) refreshGrowthPanel();
+  }
+
+  function showGrowthToast(title, body) {
+    const t = document.getElementById('growth-toast');
+    t.innerHTML = `<div class="toast-title">${escapeHtml(title)}</div><div>${escapeHtml(body || '')}</div>`;
+    t.classList.add('show');
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => t.classList.remove('show'), 6000);
+  }
+
+  // ── Embryo stir + skill practice animations ─────────────────────────────────
+  function animateStir(gesture) {
+    const host = document.getElementById('sprite-host');
+    if (!host) return;
+    const cls = 'stir-' + (gesture || 'pulse');
+    host.classList.remove('stir-pulse','stir-shiver','stir-glow','stir-settle','stir-lean','stir-breathe');
+    void host.offsetWidth; // restart animation
+    host.classList.add(cls);
+    setTimeout(() => host.classList.remove(cls), 2500);
+  }
+
+  function animateSkillPractice(event) {
+    if (!spriteEngine) return;
+    const skill = event.skill;
+    if (skill === 'wander') {
+      const b = getSpriteBounds();
+      const target = b.left + Math.random() * Math.max(40, (b.right - b.left));
+      spriteEngine.walkTo(target);
+    } else if (skill === 'doodle' || skill === 'gaze') {
+      spriteEngine.pulse();
+    } else {
+      // world-acting skills (icons / nest): a small acknowledging bob
+      spriteEngine.setState(window.MINDFUL_SPRITE_STATES.TALKING);
+      setTimeout(() => { if (spriteEngine && !isSleeping) spriteEngine.setState(window.MINDFUL_SPRITE_STATES.IDLE); }, 1200);
+    }
+  }
+
+  // ── Growth / skills / self panel ────────────────────────────────────────────
+  function toggleGrowthPanel() {
+    growthPanelOpen = !growthPanelOpen;
+    document.getElementById('growth-panel').classList.toggle('open', growthPanelOpen);
+    if (growthPanelOpen) {
+      setClickthrough(false);
+      refreshGrowthPanel();
+    }
+  }
+
+  async function refreshGrowthPanel() {
+    try {
+      const [g, s, sm, au] = await Promise.all([
+        fetch('/api/growth').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('/api/skills').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('/api/selfmodel').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('/api/autonomy').then(r => r.ok ? r.json() : null).catch(() => null),
+      ]);
+      if (g) renderGrowthSummary(g);
+      if (s) renderSkills(s);
+      if (sm) renderSelfModel(sm);
+      if (au) renderAutonomy(au);
+    } catch (_) {}
+  }
+
+  const CAP_LABELS = {
+    perceive:'perceive', stir:'stir', speak_simple:'first words', speak:'speak',
+    observe:'notice things', curiosity:'ask questions', inner_monologue:'think privately',
+    self_model:'shape its self', practise_skills:'learn skills', self_tune:'tune itself',
+    code_proposals:'propose changes', deep_autonomy:'full independence'
+  };
+  const ALL_CAPS = ['perceive','stir','speak_simple','speak','observe','curiosity','inner_monologue','self_model','practise_skills','self_tune','code_proposals','deep_autonomy'];
+
+  function renderGrowthSummary(g) {
+    const have = new Set(g.capabilities || []);
+    const caps = ALL_CAPS.map(c =>
+      `<span class="cap-pill ${have.has(c) ? '' : 'locked'}">${CAP_LABELS[c] || c}</span>`).join('');
+    const pct = Math.round((g.stage_fraction || 0) * 100);
+    const next = g.next_stage_label ? `${g.xp_to_next_stage} XP to ${g.next_stage_label}` : 'fully grown';
+    document.getElementById('growth-summary').innerHTML = `
+      <div class="stage-summary">
+        <div class="stage-name">${escapeHtml(g.stage_label || '—')} <span style="font-size:11px;color:var(--text-dim);font-weight:400;">· level ${g.level || 1}</span></div>
+        <div class="stage-blurb">${escapeHtml(g.stage_blurb || '')}</div>
+        <div class="stage-progress"><div style="width:${pct}%"></div></div>
+        <div style="font-size:10px;color:var(--text-muted);margin-top:4px;">${escapeHtml(next)}</div>
+        <div class="cap-list">${caps}</div>
+      </div>`;
+  }
+
+  function renderSkills(data) {
+    const list = document.getElementById('skills-list');
+    const skills = (data && data.skills) || [];
+    if (!skills.length) { list.innerHTML = '<div class="log-line">No skills yet.</div>'; return; }
+    list.innerHTML = skills.map(sk => {
+      const prof = Math.round((sk.proficiency || 0) * 100);
+      const locked = !sk.available;
+      const worldBadge = sk.needs_permission ? '<span class="skill-badge world">touches your world</span>' : '';
+      let perm = '';
+      if (sk.needs_permission && sk.available) {
+        const g = sk.permission === 'granted', d = sk.permission === 'denied';
+        perm = `<div class="perm-row">
+          <button class="perm-btn ${g?'active-grant':''}" onclick="setSkillPermission('${sk.key}','granted')">Allow</button>
+          <button class="perm-btn ${d?'active-deny':''}" onclick="setSkillPermission('${sk.key}','denied')">Don't</button>
+        </div>`;
+      }
+      const practiceBtn = sk.available ? `<span style="margin-left:auto;cursor:pointer;color:var(--accent);" onclick="practiceSkill('${sk.key}')">practise ▸</span>` : '';
+      return `<div class="skill-card ${locked?'locked':''}">
+        <div class="skill-head"><span class="skill-name">${escapeHtml(sk.label)}</span>${worldBadge}</div>
+        <div class="skill-desc">${escapeHtml(sk.description)}</div>
+        <div class="skill-prof"><div style="width:${prof}%"></div></div>
+        <div class="skill-meta"><span>${prof}% · ${sk.practice_count||0} reps</span>${locked?'<span>locked — grows into this</span>':practiceBtn}</div>
+        ${perm}
+      </div>`;
+    }).join('');
+  }
+
+  window.setSkillPermission = async function (key, value) {
+    try {
+      await fetch('/api/skills/permission', { method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ key, value }) });
+      refreshGrowthPanel();
+    } catch (_) {}
+  };
+  window.practiceSkill = async function (key) {
+    try { await fetch(`/api/skills/${key}/practice`, { method:'POST' }); refreshGrowthPanel(); } catch (_) {}
+  };
+  async function undoSkills() {
+    try {
+      const res = await fetch('/api/skills/undo', { method:'POST' });
+      if (res.ok) { const d = await res.json(); addSystemMessage(`Put back ${d.reversed} change(s).`); refreshGrowthPanel(); }
+    } catch (_) {}
+  }
+
+  function renderSelfModel(sm) {
+    const el = document.getElementById('selfmodel-view');
+    if (!sm || !sm.available || !sm.model || !sm.model.identity) {
+      el.innerHTML = '<div class="log-line">Forms once it grows up a little (the adolescent stage).</div>';
+      return;
+    }
+    const m = sm.model;
+    el.innerHTML = `<div class="selfmodel-block">
+      <b>“${escapeHtml(m.identity)}”</b><br>
+      ${m.values && m.values.length ? '<br><b>Values:</b> ' + escapeHtml(m.values.join(', ')) : ''}
+      ${m.goals && m.goals.length ? '<br><b>Working toward:</b> ' + escapeHtml(m.goals.join(', ')) : ''}
+      ${m.curiosities && m.curiosities.length ? '<br><b>Curious about:</b> ' + escapeHtml(m.curiosities.join(', ')) : ''}
+      <br><span style="font-size:9px;color:var(--text-muted);">revision ${m.revision || 0}</span>
+    </div>`;
+  }
+
+  function renderAutonomy(au) {
+    const el = document.getElementById('autonomy-view');
+    if (!au || !au.available) { el.innerHTML = '<div class="log-line">Nothing yet.</div>'; return; }
+    const tlog = (au.tuning_log || []).slice(0, 5);
+    const props = (au.proposals || []).slice(0, 5);
+    let html = '';
+    if (tlog.length) {
+      html += tlog.map(t => `<div class="log-line">tuned <b>${escapeHtml(t.param)}</b>: ${Number(t.before).toFixed(1)} → ${Number(t.after).toFixed(1)} <span style="color:var(--text-muted)">(${escapeHtml(t.rationale||'')})</span></div>`).join('');
+    }
+    if (props.length) {
+      html += '<div class="sub-h">Proposals for you</div>';
+      html += props.map(p => `<div class="log-line">📝 ${escapeHtml(p.title)} <span style="color:var(--text-muted)">(${escapeHtml(p.filename||'')})</span></div>`).join('');
+    }
+    el.innerHTML = html || '<div class="log-line">Nothing yet.</div>';
+  }
+
+  // ── Monologue dev panel ────────────────────────────────────────────────────
+  let monologueVisible = false;
+  function toggleMonologuePanel() {
+    monologueVisible = !monologueVisible;
+    const panel = document.getElementById('monologue-panel');
+    panel.classList.toggle('visible', monologueVisible);
+    if (monologueVisible) fetchInnerThoughts();
+  }
+  async function fetchInnerThoughts() {
+    const container = document.getElementById('monologue-thoughts');
+    try {
+      const res = await fetch('/api/monologue/recent');
+      if (!res.ok) return;
+      const data = await res.json();
+      const thoughts = data.thoughts || [];
+      container.innerHTML = '';
+      if (thoughts.length === 0) {
+        container.innerHTML = '<div id="monologue-empty">No inner thoughts yet.</div>';
+        return;
+      }
+      thoughts.forEach(t => {
+        const el = document.createElement('div');
+        el.className = 'monologue-thought';
+        el.textContent = t;
+        container.appendChild(el);
+      });
+    } catch (_) {
+      container.innerHTML = '<div id="monologue-empty">Could not reach server.</div>';
+    }
+  }
+
+  // ── Position reporting (optional — helps backend know where the sprite is) ──
+  function startPositionReporting() {
+    clearInterval(positionReportTimer);
+    positionReportTimer = setInterval(() => {
+      if (!spriteEngine) return;
+      const pos = spriteEngine.position();
+      // Best-effort — swallow errors so polling stays quiet.
+      fetch('/api/sprite/position', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ x: Math.round(pos.x), facing: pos.facing, screen_w: window.innerWidth })
+      }).catch(() => {});
+    }, 2000);
+  }
+
+  // ── Utilities ──────────────────────────────────────────────────────────────
+  function escapeHtml(str) {
+    return ('' + str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#039;');
+  }
+
+  // Reposition panels/bubbles on window resize
+  window.addEventListener('resize', () => {
+    if (chatPanelOpen) positionChatPanel();
+    positionBubbleAboveSprite();
+  });
+  </script>
+</body>
+</html>

@@ -1,0 +1,71 @@
+# ────────────────────────────────────────────────────────────
+#  Mindful — .gitignore
+#
+#  Keeps the repo clean of local state, secrets, caches, and
+#  virtual environments. Everything ignored here either:
+#    • contains personal user data (memories, DBs, screenshots)
+#    • is regenerated on demand by install.bat / install.sh
+#    • is an editor/OS artefact that doesn't belong in git
+# ────────────────────────────────────────────────────────────
+
+# ── Local runtime data (THIS IS THE IMPORTANT ONE) ──────────
+# Mindful's own SQLite DB, MIND's DB, generated session
+# summaries, any screenshots, and anything else the app writes.
+data/
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Generated error / diagnostic logs
+*.log
+mind_error.log
+mindful_error.log
+diagnose_ollama_output.txt
+
+# ── Secrets ─────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+
+# ── Virtual environments ────────────────────────────────────
+.venv/
+venv/
+env/
+ENV/
+
+# ── Python caches ───────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+pytest-cache-files-*
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+htmlcov/
+
+# ── PyInstaller / packaging ─────────────────────────────────
+build/
+dist/
+# (MIND.spec is kept)
+
+# ── Editor / IDE ────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── OS ──────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── Ollama / model caches (if user symlinks into project) ───
+models/
+*.gguf

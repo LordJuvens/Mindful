@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>Mindful art gallery</title>
+<style>body{margin:0;background:#2a2d3a;color:#cbd;font:11px sans-serif}
+#g{display:grid;grid-template-columns:repeat(6,1fr);gap:2px;padding:6px}
+.c{text-align:center}.c div{width:100px;height:100px;margin:auto}svg{width:100%;height:100%}</style>
+<div id="g"></div>
+<script src="sprites/species.js"></script><script src="sprites/creatures.js"></script>
+<script>
+const S=window.MINDFUL_SPRITES,g=document.getElementById('g');
+const keys=['egg'];for(let st=1;st<=5;st++)window.MINDFUL_CREATURES.species.forEach(s=>keys.push(s+'_s'+st));
+g.innerHTML='<div class="c" style="grid-column:1/-1"><div>'+S.egg+'</div>egg</div>'+keys.slice(1).map(k=>`<div class="c"><div>${S[k]}</div>${k}</div>`).join('');
+document.querySelectorAll('svg').forEach(v=>{const d=v.dataset;if(d.egg)return;const ex=+d.ex,ey=+d.ey,my=d.my===''?null:+d.my;
+const m=v.querySelector('.rig-mouth');if(m)m.setAttribute('d',`M${60-5} ${my-2} q5 5 10 0`);});
+</script>

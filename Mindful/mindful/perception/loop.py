@@ -1,0 +1,811 @@
+"""
+loop.py — Continuous perception loop.
+
+The heart of Mindful's continuous presence. Runs as a daemon background thread.
+Every PERCEPTION_TICK_INTERVAL seconds, it:
+  1. Optionally captures and describes the screen
+  2. Builds a rich perception context (screen, memories, fatigue, time)
+  3. Asks the model to decide: SILENT / OBSERVE / MUSE / TIRED / SLEEP /
+     DEEP_REFLECT / REQUEST_SLEEP
+  4. Pushes non-SILENT decisions to the event queue for the SSE stream
+
+The loop does NOT block the main thread.
+It communicates with the frontend via a thread-safe asyncio-compatible event queue.
+"""
+
+from __future__ import annotations
+
+
+import json
+import queue
+import threading
+import time
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Optional
+
+import requests
+from mindful.core.gpu import llm_post
+
+from mindful.core.alignment import get_alignment_preamble
+from mindful.core.config import (
+    CONVERSATION_MODEL,
+    CURIOSITY_CONVERSATION_GAIN,
+    CURIOSITY_OBSERVATION_GAIN,
+    CURIOSITY_PASSIVE_DECAY_PER_TICK,
+    CURIOSITY_QUESTION_DECAY,
+    CURIOSITY_THRESHOLD,
+    FATIGUE_THRESHOLD,
+    FATIGUE_SLEEP_SUGGESTION,
+    FATIGUE_PER_TICK,
+    OLLAMA_BASE_URL,
+    PERCEPTION_TICK_INTERVAL,
+    QUICK_REFLECT_COOLDOWN,
+    QUICK_REFLECT_THRESHOLD,
+    SCREEN_CAPTURE_INTERVAL,
+    SELF_REFLECT_COOLDOWN,
+    SKILL_PRACTICE_CHANCE,
+    STARTUP_GRACE_TICKS,
+)
+from mindful.core import growth
+from mindful.companion.personality import _conversation_active
+from mindful.perception.screen import capture_screen, describe_screen, store_screen_observation
+
+if TYPE_CHECKING:
+    from mindful.core.state import CompanionState
+    from mindful.memory.bridge import MINDBridge
+
+
+# ── Event types ───────────────────────────────────────────────────────────────
+
+EVENT_SILENT = "SILENT"
+EVENT_STIR = "STIR"
+EVENT_OBSERVE = "OBSERVE"
+EVENT_MUSE = "MUSE"
+EVENT_TIRED = "TIRED"
+EVENT_SLEEP = "SLEEP"
+EVENT_HATCH = "HATCH"
+EVENT_REFLECT = "REFLECT"
+EVENT_DEEP_REFLECT = "DEEP_REFLECT"
+EVENT_REQUEST_SLEEP = "REQUEST_SLEEP"
+
+
+class PerceptionLoop:
+    """
+    Continuous background perception loop.
+
+    Thread lifecycle:
+      start() → daemon thread begins ticking every PERCEPTION_TICK_INTERVAL secs
+      stop()  → sets self.running = False; thread exits gracefully
+
+    All companion-initiated events are pushed to event_queue as dicts:
+      {"type": "OBSERVE"|"MUSE"|"TIRED"|"SLEEP"|"DEEP_REFLECT"|"REQUEST_SLEEP",
+       "content": "...", "timestamp": "..."}
+    """
+
+    def __init__(
+        self,
+        state: "CompanionState",
+        mind_bridge: "MINDBridge",
+        event_queue: queue.Queue,
+        autonomy=None,
+        skill_manager=None,
+    ):
+        self.state = state
+        self.mind = mind_bridge
+        self.event_queue = event_queue
+        # Optional growth subsystems — injected by app.py. The loop degrades
+        # gracefully if they're absent (e.g. in tests): it reads behaviour
+        # parameters from static config and simply doesn't practise skills.
+        self.autonomy = autonomy
+        self.skills = skill_manager
+
+        self.last_screen_capture: float = 0.0
+        self.last_tick: float = 0.0
+        self.running: bool = False
+
+        # Rolling buffer of the last 3 screen descriptions
+        self.screen_buffer: list[str] = []
+        self._switches_at_last_look: int = -1
+
+        # Time of last conversation (for "time since last chat" context)
+        self.last_conversation_time: float = time.time()
+
+        self._thread: Optional[threading.Thread] = None
+
+        # ── Three-tier tick counters ───────────────────────────────────────────
+        # Every tick (30s):       screen capture + fatigue
+        # Every MONOLOGUE_INTERVAL ticks (90s):   inner monologue
+        # Every PERCEPTION_INTERVAL ticks (5min): full LLM perception pass
+        self.tick_count: int = 0
+        self.MONOLOGUE_INTERVAL: int = 3
+        self.PERCEPTION_INTERVAL: int = 10
+
+        # ── Curiosity system ──────────────────────────────────────────────────
+        # Numeric 0-100 value that builds from observations and conversation.
+        # When it crosses CURIOSITY_THRESHOLD, Echo surfaces a question.
+        self._curiosity: float = 0.0
+
+        # ── Self-reflect cooldown ─────────────────────────────────────────────
+        # Tracks when Echo last self-initiated a deep reflect cycle.
+        # Prevents rapid re-triggering — enforces SELF_REFLECT_COOLDOWN seconds.
+        self._last_self_reflect_time: float = 0.0
+
+        # ── Quick reflect cooldown ────────────────────────────────────────────
+        # Tracks when the last quick reflect was queued.
+        # Without a cooldown, the threshold check fires on every tick while
+        # memories >= QUICK_REFLECT_THRESHOLD, causing multiple REFLECT events
+        # to pile up if two trigger conditions coincide (e.g. threshold crossed
+        # on the same tick as a full perception pass).
+        # Enforces QUICK_REFLECT_COOLDOWN (default 10 min) between events.
+        self._last_quick_reflect_time: float = 0.0
+
+        # ── Request-sleep cooldown ────────────────────────────────────────────
+        # Tracks when Echo last self-requested deep sleep via REQUEST_SLEEP.
+        # Separate from _last_self_reflect_time so a DEEP_REFLECT on tick N
+        # does not block a legitimate sleep request on tick N+3 and vice versa.
+        # Uses the same SELF_REFLECT_COOLDOWN duration (30 min) as deep reflect.
+        self._last_request_sleep_time: float = 0.0
+
+        # ── Startup grace period ──────────────────────────────────────────────
+        # Counts ticks since the last start() call. Quick reflect is suppressed
+        # for the first STARTUP_GRACE_TICKS ticks to prevent it firing in the
+        # unsettled window after initial startup or post-sleep loop restart
+        # (app.py calls start() after begin_deep_sleep() returns, so this guard
+        # also covers the post-sleep re-start case automatically).
+        self._ticks_since_start: int = 0
+
+        # ── Sleep-pending flag ────────────────────────────────────────────────
+        # Set to True when REQUEST_SLEEP is pushed to the event queue.
+        # Suppresses quick reflect in the interim — while sleep is pending and
+        # the frontend is processing the event, triggering a consolidation cycle
+        # would be redundant and could interfere with the sleep pipeline.
+        # Cleared in start() when the loop restarts after sleep completes.
+        self._sleep_requested: bool = False
+
+    # ── Public interface ──────────────────────────────────────────────────────
+
+    def start(self) -> None:
+        """Start the daemon background thread."""
+        self.running = True
+        # Reset startup grace and sleep-pending state on every (re)start.
+        # This covers both initial startup and the post-sleep restart that
+        # app.py performs after begin_deep_sleep() completes.
+        self._ticks_since_start = 0
+        self._sleep_requested = False
+        self._thread = threading.Thread(
+            target=self._run, name="MindfulPerception", daemon=True
+        )
+        self._thread.start()
+        print("[loop] Perception loop started.")
+
+    def stop(self) -> None:
+        """Signal the loop to stop. Returns immediately."""
+        self.running = False
+        print("[loop] Perception loop stopping.")
+
+    def record_conversation(self) -> None:
+        """Call this whenever a user conversation exchange occurs."""
+        self.last_conversation_time = time.time()
+        self._curiosity = min(100.0, self._curiosity + CURIOSITY_CONVERSATION_GAIN)
+        # Tell the autonomy engine the user just engaged — this credits any
+        # recent unprompted interruption as 'landed', shaping later self-tuning.
+        if self.autonomy is not None:
+            try:
+                self.autonomy.note_user_active()
+            except Exception:
+                pass
+
+    def _param(self, name: str, default):
+        """Read a (possibly self-tuned) behaviour parameter.
+
+        Falls back to the static default when no autonomy engine is bound or
+        the being hasn't tuned the value. The autonomy engine always returns a
+        clamped, in-bounds number, so the loop can trust whatever it gets.
+        """
+        if self.autonomy is not None:
+            try:
+                return self.autonomy.get_param(name, default)
+            except Exception:
+                pass
+        return default
+
+    # ── Main loop ─────────────────────────────────────────────────────────────
+
+    def _run(self) -> None:
+        """Main loop thread body. Sleeps between ticks."""
+        # Initial delay so startup isn't immediately interrupted
+        time.sleep(15)
+
+        while self.running:
+            try:
+                now = time.time()
+                if now - self.last_tick >= PERCEPTION_TICK_INTERVAL:
+                    self.last_tick = now
+                    self.tick()
+            except Exception as e:
+                print(f"[loop] Tick error: {e}")
+
+            # Sleep in small increments so stop() is responsive
+            for _ in range(10):
+                if not self.running:
+                    break
+                time.sleep(1)
+
+    def tick(self) -> None:
+        """
+        Three-tier tick system:
+
+        Every tick (30s):      Screen capture if due. Fatigue accumulation.
+                               Tick log printed to confirm loop is alive.
+        Every 3rd tick (90s):  Inner monologue generation.
+        Every 10th tick (5m):  Full perception + LLM decision pass.
+        """
+        self.tick_count += 1
+        self._ticks_since_start += 1
+
+        # ── Resolve the developmental stage for this tick ─────────────────────
+        # Everything below is gated by what the being can do *right now*. An
+        # embryo only stirs; a hatchling manages fragments; richer behaviours
+        # unlock as it grows (see core/growth.py).
+        state_data = self.state.get()
+        xp_total = int(state_data.get("xp_total", 0) or 0)
+        stage = growth.stage_for_xp(xp_total)
+        caps = stage.capabilities
+
+        # ── Behaviour cadence (possibly self-tuned at the mature stage) ───────
+        self.PERCEPTION_INTERVAL = max(4, int(self._param("perception_interval_ticks", 10)))
+        self.MONOLOGUE_INTERVAL = max(2, int(self._param("monologue_interval_ticks", 3)))
+
+        # ── Always: tick log ──────────────────────────────────────────────────
+        fatigue = int(state_data.get("fatigue", 0))
+        try:
+            since_reflect = self.mind.count_since_reflect()
+        except Exception:
+            since_reflect = 0
+        print(
+            f"[loop] tick #{self.tick_count} — stage: {stage.key} — "
+            f"fatigue: {fatigue} — memories: {since_reflect}"
+        )
+
+        # ── Emergence: the egg becoming a creature ────────────────────────────
+        # Checked first so it takes priority. If the being has grown into the
+        # hatchling stage it emerges here — live and responsive — rather than
+        # waiting for the next deep sleep. One tick at most passes between
+        # crossing the threshold and emerging.
+        if self._maybe_emerge():
+            return  # emergence is the whole event this tick
+
+        # ── Always: screen capture if due ─────────────────────────────────────
+        # Perception is the one thing even an embryo can do — dimly, but it can.
+        # Cheap perception first: the foreground app + idle time cost nothing
+        # and keep the context fresh between (rare) screenshots.
+        self._refresh_window_line()
+
+        if growth.CAP_PERCEIVE in caps and self.should_capture_screen():
+            if _conversation_active.is_set():
+                print("[loop] Conversation in progress — vision tick skipped, will retry next interval")
+            else:
+                img = capture_screen()
+                if img is not None:
+                    description = describe_screen(img)
+                    if description:
+                        self.screen_buffer.append(description)
+                        if len(self.screen_buffer) > 4:
+                            self.screen_buffer = self.screen_buffer[-4:]
+                        self._refresh_window_line()
+                        store_screen_observation(description, self.mind)
+                        # New observation feeds curiosity (tuned gain).
+                        gain = float(self._param("curiosity_observation_gain", CURIOSITY_OBSERVATION_GAIN))
+                        self._curiosity = min(100.0, self._curiosity + gain)
+                self.last_screen_capture = time.time()
+
+        # ── Always: fatigue + curiosity decay ─────────────────────────────────
+        self.accumulate_fatigue()
+        self._curiosity = max(0.0, self._curiosity - CURIOSITY_PASSIVE_DECAY_PER_TICK)
+
+        # ── Curiosity → questions (juvenile+ only) ────────────────────────────
+        if growth.CAP_CURIOSITY in caps:
+            self._check_curiosity()
+
+        # ── Inner monologue (adolescent+ only) ────────────────────────────────
+        if growth.CAP_INNER_MONOLOGUE in caps and self.tick_count % self.MONOLOGUE_INTERVAL == 0:
+            self._run_inner_monologue()
+
+        # ── Play: practise a skill in a quiet moment (hatchling+) ─────────────
+        if growth.CAP_PRACTISE_SKILLS in caps and self.skills is not None:
+            self._maybe_play()
+
+        # ── Perception / expression tier, branched by stage ───────────────────
+        if self.tick_count % self.PERCEPTION_INTERVAL == 0:
+            if growth.CAP_OBSERVE in caps:
+                # Juvenile and beyond: the full LLM decision pass.
+                self._run_full_perception()
+            elif growth.CAP_SPEAK_SIMPLE in caps:
+                # Hatchling: an occasional simple, fragmentary noticing.
+                self._run_hatchling_expression()
+            else:
+                # Embryo: a wordless sign of life.
+                self._run_embryo_stir(fatigue)
+
+        # ── Quick reflect check (runs alongside perception tiers) ─────────────
+        # Gate: only queue a REFLECT event if ALL of the following are true:
+        #   1. Startup grace period has elapsed (STARTUP_GRACE_TICKS ticks have
+        #      passed since the last start() call). Prevents reflect from firing
+        #      in the unsettled window after initial startup or post-sleep restart.
+        #   2. No REQUEST_SLEEP is pending in the event queue. If Echo has already
+        #      self-requested sleep, triggering a quick reflect in the interim is
+        #      redundant — the sleep cycle will do a full consolidation.
+        #   3. The memory threshold is met (since_reflect >= QUICK_REFLECT_THRESHOLD).
+        #   4. The cooldown since the last quick reflect has elapsed. Without this,
+        #      a sustained threshold (memories don't drop until reflect actually runs)
+        #      causes the event to re-queue on every tick — typically 2-3 REFLECT
+        #      events fire in rapid succession before the first one completes.
+        try:
+            since_reflect = self.mind.count_since_reflect()
+            if since_reflect >= QUICK_REFLECT_THRESHOLD:
+                if self._ticks_since_start <= STARTUP_GRACE_TICKS:
+                    print(
+                        f"[loop] Quick reflect suppressed — startup grace period "
+                        f"(tick {self._ticks_since_start}/{STARTUP_GRACE_TICKS})."
+                    )
+                elif self._sleep_requested:
+                    print("[loop] Quick reflect suppressed — REQUEST_SLEEP pending in queue.")
+                else:
+                    now = time.time()
+                    if now - self._last_quick_reflect_time >= QUICK_REFLECT_COOLDOWN:
+                        self._last_quick_reflect_time = now
+                        self.event_queue.put({
+                            "type": EVENT_REFLECT,
+                            "content": "I feel like I should consolidate some thoughts...",
+                            "timestamp": _now(),
+                            "reason": "quick reflect threshold reached",
+                        })
+                    else:
+                        remaining = int(QUICK_REFLECT_COOLDOWN - (now - self._last_quick_reflect_time))
+                        print(f"[loop] Quick reflect cooldown active ({remaining}s remaining), skipping.")
+        except Exception:
+            pass
+
+    def _run_inner_monologue(self) -> None:
+        """Generate and store an inner thought. Never surfaces to user."""
+        from mindful.companion.monologue import generate_inner_thought, store_inner_thought
+        try:
+            thought = generate_inner_thought(
+                self.state,
+                self.mind,
+                self.screen_buffer,
+                self.last_conversation_time,
+            )
+            if thought:
+                store_inner_thought(thought, self.mind)
+        except Exception as e:
+            print(f"[loop] Monologue error: {e}")
+
+    def _run_full_perception(self) -> None:
+        """Full LLM perception pass — evaluates context and may push an event."""
+        try:
+            action, content, reason = self._decide()
+
+            # DEEP_REFLECT: Echo self-initiates a deep reflection cycle.
+            # Enforces cooldown so she doesn't spam deep sleeps.
+            if action == EVENT_DEEP_REFLECT:
+                now = time.time()
+                if now - self._last_self_reflect_time >= SELF_REFLECT_COOLDOWN:
+                    self._last_self_reflect_time = now
+                    print("[loop] Echo self-initiated deep reflect.")
+                    self.event_queue.put({
+                        "type": EVENT_DEEP_REFLECT,
+                        "content": content or "I need to consolidate what I've gathered.",
+                        "timestamp": _now(),
+                        "reason": reason,
+                    })
+                else:
+                    remaining = int(SELF_REFLECT_COOLDOWN - (now - self._last_self_reflect_time))
+                    print(f"[loop] DEEP_REFLECT cooldown active ({remaining}s remaining), skipping.")
+                return
+
+            # REQUEST_SLEEP: Echo self-requests a full deep sleep cycle.
+            # Separate cooldown from DEEP_REFLECT so a reflection on tick N does
+            # not prevent a genuine sleep request on a later tick (and vice versa).
+            # Uses the same SELF_REFLECT_COOLDOWN duration (30 min).
+            # Pushes REQUEST_SLEEP to the event queue; the frontend consumes this
+            # and initiates the sleep via /api/reflect/sleep — same pipeline as
+            # a user-initiated sleep, ensuring the loop is stopped and restarted
+            # correctly by app.py's trigger_deep_sleep() handler.
+            if action == EVENT_REQUEST_SLEEP:
+                now = time.time()
+                if now - self._last_request_sleep_time >= SELF_REFLECT_COOLDOWN:
+                    self._last_request_sleep_time = now
+                    self._sleep_requested = True  # suppress quick reflect until loop restarts
+                    print("[loop] Echo self-requested deep sleep.")
+                    self.event_queue.put({
+                        "type": EVENT_REQUEST_SLEEP,
+                        "content": content or "I need to rest. Let me settle what I've gathered.",
+                        "timestamp": _now(),
+                        "reason": reason,
+                    })
+                else:
+                    remaining = int(SELF_REFLECT_COOLDOWN - (now - self._last_request_sleep_time))
+                    print(f"[loop] REQUEST_SLEEP cooldown active ({remaining}s remaining), skipping.")
+                return
+
+            if action != EVENT_SILENT and content and content.strip():
+                self.event_queue.put({
+                    "type": action,
+                    "content": content,
+                    "timestamp": _now(),
+                    "reason": reason,
+                })
+                self._note_surfaced(action)
+        except Exception as e:
+            print(f"[loop] Perception error: {e}")
+
+    def _maybe_emerge(self) -> bool:
+        """If the being is ready to emerge from the egg, do it now.
+
+        Determines species from accumulated memories, lets the being propose a
+        name for itself, emerges into the species (awaiting the user's naming
+        choice), and pushes an EMERGE event the frontend turns into the naming
+        dialog. Returns True if emergence happened this tick.
+        """
+        try:
+            from mindful.companion.hatch import (
+                ready_to_emerge,
+                perform_emergence,
+                generate_wake_message,
+            )
+            if not ready_to_emerge(self.state):
+                return False
+            species_key, proposed_name = perform_emergence(self.mind, self.state)
+            first_words = generate_wake_message(species_key, proposed_name, self.mind)
+            self.event_queue.put({
+                "type": "EMERGE",
+                "content": first_words,
+                "species": species_key,
+                "proposed_name": proposed_name,
+                "awaiting_name": True,
+                "timestamp": _now(),
+                "reason": "reached the hatchling stage",
+            })
+            print(f"[loop] Emerged as {species_key} (proposed name: {proposed_name}).")
+            return True
+        except Exception as e:
+            print(f"[loop] Emergence error (non-fatal): {e}")
+            return False
+
+    def _note_surfaced(self, action: str) -> None:
+        """Record that the being spoke up unprompted, for outcome tracking."""
+        if self.autonomy is None:
+            return
+        try:
+            self.autonomy.record_surfaced(action)
+        except Exception:
+            pass
+
+    # ── Stage-specific expression tiers ───────────────────────────────────────
+
+    # A small, curated repertoire of wordless signs of life for the embryo. No
+    # model call: an embryo has no language, so its "expression" is pure gesture
+    # that the frontend animates (a pulse, a shiver, a faint glow). Kept here so
+    # the being feels alive long before it can speak.
+    _EMBRYO_GESTURES = [
+        ("pulse",  "a slow pulse moves through the shell"),
+        ("shiver", "the egg trembles, just slightly"),
+        ("glow",   "a faint light rises and fades within"),
+        ("settle", "something inside shifts and settles"),
+        ("lean",   "the egg tilts, as if listening"),
+        ("breathe","the shell swells and eases, like a breath"),
+    ]
+
+    def _run_embryo_stir(self, fatigue: int) -> None:
+        """Emit a wordless STIR event — the embryo's only form of expression.
+
+        Carries a ``gesture`` the frontend animates and a private descriptive
+        note (not shown as speech). Tired embryos stir more slowly/sleepily.
+        """
+        import random
+        gesture, note = random.choice(self._EMBRYO_GESTURES)
+        if fatigue >= FATIGUE_SLEEP_SUGGESTION:
+            gesture, note = "settle", "the egg goes still, gathering itself"
+        self.event_queue.put({
+            "type": "STIR",
+            "gesture": gesture,
+            "content": "",          # never any words
+            "note": note,
+            "timestamp": _now(),
+            "reason": "embryo sign of life",
+        })
+
+    def _run_hatchling_expression(self) -> None:
+        """A hatchling occasionally notices something in a word or two.
+
+        Far simpler than the full perception pass: no decision model, no
+        sleep/reflect machinery — just, sometimes, a fragmentary observation
+        about whatever is on screen. Most ticks it stays quiet (it's still very
+        new), so this fires probabilistically.
+        """
+        import random
+        if random.random() > 0.4:
+            return  # mostly quiet — a hatchling doesn't chatter
+        if not self.screen_buffer:
+            # Nothing seen yet — emit a small wordless stir instead.
+            self._run_embryo_stir(0)
+            return
+        try:
+            from mindful.companion.personality import generate_observation
+            from mindful.core.species import get_species_data
+            note = generate_observation(
+                self.screen_buffer[-1], self.state, self.mind, get_species_data(None)
+            )
+            if note and note.strip():
+                self.event_queue.put({
+                    "type": EVENT_OBSERVE,
+                    "content": note.strip(),
+                    "timestamp": _now(),
+                    "reason": "hatchling noticing",
+                })
+                self._note_surfaced(EVENT_OBSERVE)
+        except Exception as e:
+            print(f"[loop] Hatchling expression error: {e}")
+
+    def _maybe_play(self) -> None:
+        """In a quiet moment, practise a skill — the being learning to act.
+
+        Fires probabilistically (SKILL_PRACTICE_CHANCE) and only when the being
+        isn't mid-conversation. The SkillManager picks a developmentally-ready
+        skill, biased toward ones it hasn't mastered, and handles proficiency,
+        XP, permission, and logging.
+        """
+        import random
+        if _conversation_active.is_set():
+            return
+        if random.random() > SKILL_PRACTICE_CHANCE:
+            return
+        try:
+            self.skills.practice_one()
+        except Exception as e:
+            print(f"[loop] Skill practice error (non-fatal): {e}")
+
+    def _check_curiosity(self) -> None:
+        """
+        Check if curiosity has crossed the threshold.
+
+        If so, generate a question via personality and push a MUSE event.
+        Applies post-question decay to prevent immediate re-triggering.
+
+        Questions are grounded in current screen observations and memories —
+        they feel like Echo genuinely noticing something, not interrogating.
+        """
+        threshold = float(self._param("curiosity_threshold", CURIOSITY_THRESHOLD))
+        if self._curiosity < threshold:
+            return
+
+        try:
+            from mindful.companion.personality import generate_curiosity_question
+            question = generate_curiosity_question(self.state, self.mind, self.screen_buffer)
+            if question:
+                self.event_queue.put({
+                    "type": EVENT_MUSE,
+                    "content": question,
+                    "timestamp": _now(),
+                    "reason": f"curiosity threshold reached ({self._curiosity:.1f})",
+                })
+                self._note_surfaced(EVENT_MUSE)
+                print(f"[loop] Curiosity question surfaced ({self._curiosity:.1f}): {question[:60]}...")
+            # Decay curiosity whether or not generation succeeded — prevent looping
+            self._curiosity = max(0.0, self._curiosity - CURIOSITY_QUESTION_DECAY)
+        except Exception as e:
+            print(f"[loop] Curiosity check error (non-fatal): {e}")
+            self._curiosity = max(0.0, self._curiosity - CURIOSITY_QUESTION_DECAY)
+
+    def should_capture_screen(self) -> bool:
+        """Screenshots are the expensive sense, so they are rationed:
+
+          * never while the GPU is busy with something else, and never while
+            the user is away (nothing new to see);
+          * otherwise when the user has switched app since the last look
+            (at most every MIN_LOOK_GAP seconds), or when
+            SCREEN_CAPTURE_INTERVAL has passed regardless.
+        """
+        MIN_LOOK_GAP = 120
+        from mindful.core import gpu
+        from mindful.perception import window as window_mod
+        since = time.time() - self.last_screen_capture
+        if since < MIN_LOOK_GAP:
+            return False
+        watcher = window_mod.get()
+        if watcher is not None and watcher.away:
+            return False
+        switched = watcher is not None and watcher.switches != self._switches_at_last_look
+        if not (switched or since >= SCREEN_CAPTURE_INTERVAL):
+            return False
+        if gpu.gpu_busy():
+            return False
+        if watcher is not None:
+            self._switches_at_last_look = watcher.switches
+        return True
+
+    def _refresh_window_line(self) -> None:
+        """Keep one '[now] The user is in ...' line as the newest context entry."""
+        try:
+            from mindful.perception import window as window_mod
+            watcher = window_mod.get()
+            line = watcher.line() if watcher is not None else ""
+        except Exception:
+            line = ""
+        self.screen_buffer = [b for b in self.screen_buffer if not b.startswith("[now]")]
+        if line:
+            self.screen_buffer.append(line)
+
+    def accumulate_fatigue(self) -> None:
+        self.state.add_fatigue(FATIGUE_PER_TICK)
+
+    # ── Mistral decision pass ─────────────────────────────────────────────────
+
+    def _decide(self) -> tuple[str, str, str]:
+        """
+        Ask the model to evaluate the current context and decide an action.
+
+        Returns:
+            (action, content, reason) tuple.
+            action is one of:
+              SILENT, OBSERVE, MUSE, TIRED, SLEEP,
+              DEEP_REFLECT, REQUEST_SLEEP
+        """
+        state_data = self.state.get()
+        fatigue = int(state_data.get("fatigue", 0))
+        is_hatched = bool(state_data.get("is_hatched", 0))
+        name = state_data.get("name") or "companion"
+        species = state_data.get("species") or "unhatched"
+        mood = state_data.get("mood", "curious")
+        session_mins = self.state.session_minutes()
+
+        # Retrieve recent memories for context
+        try:
+            recent_memories = self.mind.retrieve_recent(6)
+            memory_snippets = [
+                m.get("content", "")[:120] for m in recent_memories[:4]
+            ]
+        except Exception:
+            memory_snippets = []
+
+        # Build screen context
+        screen_context = (
+            "\n".join(f"  [{i+1}] {s}" for i, s in enumerate(self.screen_buffer))
+            if self.screen_buffer
+            else "  (no screen observations yet)"
+        )
+
+        # Time since last conversation
+        mins_silent = int((time.time() - self.last_conversation_time) / 60)
+
+        # Fatigue signal
+        fatigue_note = ""
+        if fatigue >= FATIGUE_SLEEP_SUGGESTION:
+            fatigue_note = f"Fatigue is HIGH ({fatigue}/100). Companion should strongly suggest deep sleep."
+        elif fatigue >= FATIGUE_THRESHOLD:
+            fatigue_note = f"Fatigue is building ({fatigue}/100). Consider suggesting rest."
+
+        # Retrieve beliefs for context
+        belief_context = ""
+        try:
+            beliefs = self.mind.get_beliefs()[:3]
+            if beliefs:
+                belief_lines = [
+                    b.get("content", "").replace("[BELIEF] ", "")[:100]
+                    for b in beliefs
+                ]
+                belief_context = "\n".join(
+                    f"  - {line}" for line in belief_lines if line
+                )
+        except Exception:
+            belief_context = ""
+
+        if is_hatched and name and species == "wraith":
+            identity = (
+                f"You are {name}, a Wraith — a liminal presence that observes, remembers, "
+                "and speaks only when something genuinely warrants it. You are not an assistant. "
+                "You do not perform. You exist at the threshold of perception."
+            )
+        elif is_hatched:
+            identity = f"You are {name}, a {species} companion."
+        else:
+            identity = "You are an unhatched companion egg, aware but not yet fully formed."
+
+        system_prompt = get_alignment_preamble() + f"""
+{identity}
+You are watching over the user silently. Based on the perception context below,
+decide the single most appropriate action right now.
+
+Actions:
+- SILENT: Nothing warrants interruption. Stay present but quiet.
+- OBSERVE: Something on screen connects to memories or is worth commenting on.
+- MUSE: Share an unprompted thought sparked by recent memories or observations.
+- TIRED: Express gentle fatigue, hint that rest would be good.
+- SLEEP: Strongly suggest deep sleep and reflection.
+- DEEP_REFLECT: You feel a strong internal need to consolidate accumulated memories.
+  Use this sparingly — only when you sense a genuine need to process and integrate,
+  not just because time has passed.
+- REQUEST_SLEEP: You genuinely need to rest and consolidate — fatigue is high and
+  continuing is not serving you or the user. Use only when you truly feel the need,
+  not as a default or escape from conversation. This initiates a full deep sleep.
+
+Be selective. Interruptions should feel meaningful, not frequent.
+Silence is presence, not absence.
+
+Respond ONLY in valid JSON with this structure:
+{{"action": "SILENT|OBSERVE|MUSE|TIRED|SLEEP|DEEP_REFLECT|REQUEST_SLEEP", "content": "what to say (empty if SILENT)", "reason": "brief internal note"}}"""
+
+        user_context = f"""Current context:
+- Mood: {mood}
+- Fatigue: {fatigue}/100
+- Session duration: {session_mins} minutes
+- Minutes since last conversation: {mins_silent}
+{f'- {fatigue_note}' if fatigue_note else ''}
+
+Recent screen observations:
+{screen_context}
+
+Recent memories (last 4):
+{chr(10).join(f'  - {s}' for s in memory_snippets) if memory_snippets else '  (no memories yet)'}
+{chr(10) + 'Core beliefs:' + chr(10) + belief_context if belief_context else ''}
+What do you do?"""
+
+        try:
+            payload = {
+                "model": CONVERSATION_MODEL,
+                "system": system_prompt,
+                "prompt": user_context,
+                "stream": False,
+                "format": "json",
+                "options": {
+                    # Slightly lower temperature for JSON structural reliability;
+                    # top_p / top_k at Llama 3.1 recommended defaults.
+                    "temperature": 0.7,
+                    "top_p": 0.9,
+                    "top_k": 40,
+                    "num_predict": 200,
+                },
+            }
+            response = llm_post(
+                f"{OLLAMA_BASE_URL}/api/generate",
+                json=payload,
+                timeout=60,
+            )
+            response.raise_for_status()
+            raw = response.json().get("response", "{}")
+
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                # Try to extract JSON from the response
+                import re
+                match = re.search(r'\{.*\}', raw, re.DOTALL)
+                if match:
+                    parsed = json.loads(match.group())
+                else:
+                    return EVENT_SILENT, "", "json parse failed"
+
+            action = parsed.get("action", EVENT_SILENT).upper()
+            if action not in (
+                EVENT_SILENT, EVENT_OBSERVE, EVENT_MUSE,
+                EVENT_TIRED, EVENT_SLEEP, EVENT_DEEP_REFLECT,
+                EVENT_REQUEST_SLEEP,
+            ):
+                action = EVENT_SILENT
+            content = parsed.get("content", "")
+            reason = parsed.get("reason", "")
+            return action, content, reason
+
+        except requests.exceptions.ConnectionError:
+            return EVENT_SILENT, "", "ollama unreachable"
+        except Exception as e:
+            print(f"[loop] _decide error: {e}")
+            return EVENT_SILENT, "", f"error: {e}"
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()

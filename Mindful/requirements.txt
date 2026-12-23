@@ -1,0 +1,29 @@
+# ── Core runtime ──────────────────────────────────────────────────────────────
+pywebview
+fastapi
+uvicorn[standard]
+pillow
+ollama
+requests
+python-dotenv
+
+# Used by MIND, the memory library, which runs inside this environment
+sentence-transformers>=3.0.0
+
+# ── Desktop pet features (optional but recommended) ───────────────────────────
+# Mouse activity tracking + global push-to-talk hotkey
+pynput
+
+# Transparent overlay + click-through on Windows (harmless elsewhere)
+pywin32; sys_platform == "win32"
+
+# Voice input: microphone capture + local Whisper transcription.
+# faster-whisper's default backend is CPU; GPU users can swap compute_type
+# via MINDFUL_WHISPER_COMPUTE without changing this file.
+sounddevice
+faster-whisper
+numpy
+
+# macOS click-through helpers — only pulled in on Apple hardware.
+pyobjc-framework-Cocoa; sys_platform == "darwin"
+pyobjc-framework-Quartz; sys_platform == "darwin"
