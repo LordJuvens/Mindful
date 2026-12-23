@@ -614,7 +614,9 @@ _REPLY_RULES = {
 }
 _REPLY_ALWAYS = (
     "Speak to them directly, as yourself. Do not summarise, list or describe the "
-    "background notes or the screen unless they ask about them."
+    "background notes or the screen unless they ask about them. When they say "
+    "\"I\" or \"my\" they mean themselves: what they own, made or did is theirs, "
+    "so call it \"your\", never \"my\"."
 )
 
 

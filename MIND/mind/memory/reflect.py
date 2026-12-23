@@ -335,6 +335,33 @@ def run_reflection(
 # ── Stage 4: Belief extraction ────────────────────────────────────────────────
 
 
+def parse_json_objects(raw: str, key: str) -> list:
+    """
+    Collect every JSON object that has *key* from a model's answer.
+
+    Small models wrap JSON in code fences, write several arrays in a row, put
+    bare objects on separate lines, or get cut off at the token limit. All
+    complete objects are kept instead of losing the whole answer.
+    """
+    import json
+
+    decoder = json.JSONDecoder()
+    found: list = []
+    pos = 0
+    while True:
+        starts = [i for i in (raw.find("[", pos), raw.find("{", pos)) if i >= 0]
+        if not starts:
+            return found
+        pos = min(starts)
+        try:
+            value, pos = decoder.raw_decode(raw, pos)
+        except json.JSONDecodeError:
+            pos += 1
+            continue
+        items = value if isinstance(value, list) else [value]
+        found.extend(x for x in items if isinstance(x, dict) and key in x)
+
+
 def extract_beliefs(memories: list, existing_beliefs: list) -> list:
     """
     Send recent episodic memories to the local reflection model and extract
@@ -377,12 +404,7 @@ def extract_beliefs(memories: list, existing_beliefs: list) -> list:
     try:
         raw = call_reflection_model(prompt, max_tokens=512).strip()
         # Strip markdown fences if present
-        if raw.startswith("```"):
-            raw = raw.split("```")[1].lstrip("json").strip()
-        import json
-        result = json.loads(raw)
-        if isinstance(result, list):
-            return result
+        return parse_json_objects(raw, "belief")
     except Exception as exc:
         print(f"[reflect] Belief extraction error: {exc}", file=sys.stderr)
 
@@ -476,17 +498,22 @@ def detect_contradictions(new_beliefs: list, existing_beliefs: list) -> list:
 
     contradictions = []
 
+    # Embed each stored belief once, not once per new belief.
+    old_pairs = []
+    for old_b in existing_beliefs:
+        old_text = old_b.get("content", "").replace("[BELIEF] ", "")
+        if old_text:
+            old_pairs.append((old_text, embed(old_text)))
+
     for new_b in new_beliefs:
         new_text = new_b.get("content", "").replace("[BELIEF] ", "")
         if not new_text:
             continue
         new_vec = embed(new_text)
 
-        for old_b in existing_beliefs:
-            old_text = old_b.get("content", "").replace("[BELIEF] ", "")
-            if not old_text or old_text == new_text:
+        for old_text, old_vec in old_pairs:
+            if old_text == new_text:
                 continue
-            old_vec = embed(old_text)
             sim = cosine_similarity(new_vec, old_vec)
 
             # Only check semantically related beliefs
@@ -624,12 +651,7 @@ def extract_patterns(episodic_memories: list, existing_patterns: list) -> list:
 
     try:
         raw = call_reflection_model(prompt, max_tokens=640).strip()
-        if raw.startswith("```"):
-            raw = raw.split("```")[1].lstrip("json").strip()
-        import json
-        result = json.loads(raw)
-        if isinstance(result, list):
-            return result
+        return parse_json_objects(raw, "pattern")
     except Exception as exc:
         print(f"[reflect] Pattern extraction error: {exc}", file=sys.stderr)
 
