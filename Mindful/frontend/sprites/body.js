@@ -103,8 +103,34 @@
     if (t < eatUntil) return 'eating';
     if (t < happyUntil) return 'happy';
     if (needs && LOW[needs.feeling]) return 'sad';
+    if (soma && soma.now.live && HURTS.includes(soma.now.feeling)) return 'sad';
     return 'neutral';
   }
+
+  // The machine as a body: soma.js brings the signals, visuals/ decides the look.
+  const soma = window.MindfulSoma, visuals = window.MindfulVisuals || {};
+  const STILL = { sx: 1, sy: 1, dy: 0, tilt: 0 };
+  function safely(what, fn) {      // a fault in a visual must not stop the pet
+    try { return fn(); } catch (e) { if (!safely[what]) { safely[what] = true; console.error('[visuals]', what, e); } return null; }
+  }
+  const somaPose = () => Object.assign({}, STILL, soma && visuals.pose ? safely('pose', () => visuals.pose(soma.now)) : null);
+  function stepSoma(t, dt) {
+    if (!soma) return;
+    soma.sleeping(asleep || (typeof isSleeping !== 'undefined' && isSleeping));
+    soma.step(dt, t);
+    if (rig && visuals.frame) safely('frame', () => visuals.frame(t, dt, soma.now, { svg: rigSvg, body: rig.body, egg: !!rig.egg }));
+  }
+  function startSoma() {
+    if (!soma) return;
+    if (visuals.init) safely('init', () => visuals.init({ host, layer }));
+    soma.on('flinch', (m) => { startledUntil = now() + 900 + 1200 * m.strength; emote('!'); wobble(8); });
+    soma.on('relief', () => { happyUntil = now() + 4000; hop(6); });
+    soma.on('company', () => { happyUntil = now() + 3000; });
+    ['limb', 'stranger', 'surprise'].forEach((k) => soma.on(k, () => emote('?')));
+    soma.on('memory', () => emote('✦'));
+    soma.start();
+  }
+  const HURTS = ['feverish', 'hurt', 'lonely', 'weary', 'foggy', 'uneasy'];
 
   function applyRig(t, dt) {
     if (!rig) return;
@@ -116,8 +142,9 @@
     if (jy > 0 || jvy > 0) { jy += jvy * dt * 60; jvy -= 0.55 * dt * 60; if (jy <= 0) { jy = 0; jvy = 0; squashAt = t; } }
     const sq = (t - squashAt) / 260;
     const squash = sq < 1 ? Math.sin(sq * Math.PI) * 0.12 : 0;
+    const pose = somaPose();
     rig.body.setAttribute('transform',
-      `translate(0 ${-jy.toFixed(1)}) rotate(${tilt.toFixed(2)} 60 112) translate(60 112) scale(${(1 + squash).toFixed(3)} ${(1 - squash).toFixed(3)}) translate(-60 -112)`);
+      `translate(0 ${(pose.dy - jy).toFixed(1)}) rotate(${(tilt + pose.tilt).toFixed(2)} 60 112) translate(60 112) scale(${((1 + squash) * pose.sx).toFixed(4)} ${((1 - squash) * pose.sy).toFixed(4)}) translate(-60 -112)`);
 
     if (rig.egg) {
       const warmth = needs ? needs.affection / 100 : 0.4;
@@ -382,7 +409,7 @@
   const inApp = () => !!window.pywebview;
   const PAGE_BG = '#161b27';
   const RECT_UI = ['#speech-bubble.visible', '#care-bar', '#mf-notice', '#chat-panel', '.side-panel',
-    '#growth-toast', '#monologue-panel', '#xp-mini', '.modal-overlay', '#hatch-overlay', '#sleep-overlay', '#name-overlay'];
+    '#growth-toast', '.soma-solid', '#monologue-panel', '#xp-mini', '.modal-overlay', '#hatch-overlay', '#sleep-overlay', '#name-overlay'];
   const ROUND_UI = ['.mf-emote', '.mf-treat', '.mf-ball'];
   let mask = null, maskSvg = null, shapeBusy = false, lastShape = '', lastShapeAt = 0;
 
@@ -589,6 +616,7 @@
     const dt = clamp((t - last) / 1000, 0, 0.1); last = t;
     refreshRig();
     stepGaze(dt); stepRoam(t, dt); stepTreat(t, dt); stepBall(t, dt); stepMood(t);
+    stepSoma(t, dt);
     applyRig(t, dt);
     reportShape(t);
     requestAnimationFrame(frame);
@@ -603,7 +631,8 @@
       if (!anchor) return;
       anchor.insertAdjacentElement('afterend', box);
     }
-    Promise.all([fetch('/api/routines').then((r) => r.json()), fetch('/api/needs').then((r) => r.json())]).then(([r, n]) => {
+    const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    Promise.all(['/api/routines', '/api/needs', '/api/soma/story', '/api/soma'].map((u) => fetch(u).then((r) => r.json()))).then(([r, n, story, me]) => {
       const line = (s) => `<div class="log-line">${s}</div>`;
       const w = n.wish;
       let h = `<div class="sub-h">Together</div>` +
@@ -618,6 +647,17 @@
       h += `<div class="sub-h">GPU manners</div>` +
         line(g.busy ? `Staying off the GPU (${g.reason}).` : g.thinking ? `Thinking right now.` : `GPU is free; nothing loaded unless it is thinking.`) +
         line(`Thoughts put off so far: ${g.deferred} · on CPU: ${g.cpu_calls} · on GPU: ${g.gpu_calls}`);
+      if (me.live) {
+        const list = (a) => a.map((x) => line(esc(x))).join('');
+        h += `<div class="sub-h">Its body, this computer</div>` +
+          line(`Feels ${esc(me.feeling)}${me.because ? ': ' + esc(me.because) : ''}`) +
+          line(`Pulse ${Math.round(me.pulse)} · ${esc(story.temperament.join(', '))} · ${story.age_days} days old`) +
+          (story.knows_body ? '' : line('Still learning what is normal for this machine.')) + list(story.learned);
+        if (story.dream) h += `<div class="sub-h">Last dream</div>` + line(esc(story.dream.text));
+        const past = story.life.filter((e) => e.kind !== 'dream').slice(0, 8);
+        if (past.length) h += `<div class="sub-h">Its life so far</div>` +
+          list(past.map((e) => `${new Date(e.t * 1000).toLocaleDateString()} · ${e.text}`));
+      }
       box.innerHTML = h;
     }).catch(() => {});
   }
@@ -629,6 +669,7 @@
     bar = document.createElement('div'); bar.id = 'care-bar'; host.appendChild(bar);
     noticeEl = document.createElement('div'); noticeEl.id = 'mf-notice'; layer.appendChild(noticeEl);
     bindTouch();
+    startSoma();
     const paint = () => { if (inApp()) { document.documentElement.style.background = PAGE_BG; document.body.style.background = PAGE_BG; } };
     paint(); window.addEventListener('pywebviewready', paint);
     pollNeeds(); pollGrowth(); pollSense();

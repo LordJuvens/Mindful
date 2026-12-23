@@ -45,6 +45,7 @@ _last_own_call_end = 0.0
 _cache = {"at": 0.0, "busy": False, "reason": "", "util": None}
 _stats = {"deferred": 0, "cpu_calls": 0, "gpu_calls": 0}
 _fallback_ok: bool | None = None
+_maybe_on_cpu = True       # also at start: an earlier run may have left the model there
 
 
 class LLMDeferred(requests.exceptions.ConnectionError):
@@ -136,9 +137,24 @@ def _system_into_messages(payload: dict) -> None:
     payload["messages"] = [{"role": "system", "content": "\n\n".join([system, *notes])}, *rest]
 
 
+def _back_to_gpu(model: str) -> None:
+    """Ollama keeps reusing a copy it once loaded for the processor, even when the
+    card is free again. Unload that copy so that the next call loads it properly.
+    Tried once after each spell on the processor, so a PC without a usable card
+    does not reload for every call."""
+    global _maybe_on_cpu
+    _maybe_on_cpu = False
+    try:
+        loaded = requests.get(f"{OLLAMA_BASE_URL}/api/ps", timeout=2).json().get("models", [])
+        if any(m.get("name") == model and not m.get("size_vram") for m in loaded):
+            requests.post(f"{OLLAMA_BASE_URL}/api/generate", json={"model": model, "keep_alive": 0}, timeout=10)
+    except Exception:
+        pass
+
+
 def llm_post(url: str, *, json: dict, foreground: bool = False, **kwargs):
     """Drop-in replacement for requests.post on Ollama endpoints."""
-    global _inflight, _last_own_call_end
+    global _inflight, _last_own_call_end, _maybe_on_cpu
     payload = dict(json)
     payload.setdefault("keep_alive", KEEP_ALIVE)
     # Thinking models (Qwen 3.5, Gemma 4) would spend the whole reply budget on
@@ -162,7 +178,10 @@ def llm_post(url: str, *, json: dict, foreground: bool = False, **kwargs):
         if not payload.get("images") and _fallback_available():
             payload["model"] = CPU_FALLBACK_MODEL
         _stats["cpu_calls"] += 1
+        _maybe_on_cpu = True
     else:
+        if _maybe_on_cpu:
+            _back_to_gpu(payload.get("model", ""))
         _stats["gpu_calls"] += 1
     with _lock:
         _inflight += 1

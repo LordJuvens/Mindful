@@ -286,6 +286,9 @@ def main() -> None:
     needs_mod.init(state)
     window_mod.init()
     print("[startup] Needs + window watcher running (no GPU involved)")
+    from mindful.soma import being as being_mod
+    if being_mod.init(state, mind_bridge, event_queue) is not None:
+        print("[startup] Body sense running: this computer is its body")
 
     perception_loop = PerceptionLoop(
         state, mind_bridge, event_queue,
@@ -517,6 +520,12 @@ def _shutdown(perception_loop, mind_bridge, state,
             window_mod.get().stop()
     except Exception as e:
         print(f"[shutdown] Window watcher stop error: {e}")
+    try:
+        from mindful.soma import being as being_mod
+        if being_mod.get() is not None:
+            being_mod.get().stop()
+    except Exception as e:
+        print(f"[shutdown] Body sense stop error: {e}")
 
     if mouse_tracker is not None:
         try:

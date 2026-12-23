@@ -1,0 +1,83 @@
+<!doctype html><meta charset="utf-8"><title>Soma lab</title>
+<link rel="stylesheet" href="visuals/soma_fx.css">
+<style>
+body{margin:0;background:#2a2d3a;color:#ccd3e6;font:13px system-ui,sans-serif;display:flex;flex-wrap:wrap;gap:24px;padding:20px}
+#stage{display:grid;grid-template-columns:repeat(4,150px);gap:14px;align-content:start}
+.cell{position:relative;height:150px;text-align:center}
+.host{position:absolute;left:27px;bottom:18px;width:96px;height:96px}.host svg{width:100%;height:100%;overflow:visible}
+.cell b{position:absolute;left:0;right:0;bottom:0;font-weight:400;font-size:11px;color:#98a1bb}
+#panel{width:330px}label{display:grid;grid-template-columns:80px 1fr 42px;gap:8px;align-items:center;margin:5px 0}
+button,select{background:#3a3f58;color:inherit;border:1px solid #555d80;border-radius:6px;padding:5px 9px;margin:2px;font:inherit;cursor:pointer}
+#log{margin-top:10px;color:#98a1bb;min-height:18px}h2{font-size:14px;margin:14px 0 6px}
+</style>
+<div id="stage"></div>
+<div id="panel">
+  <h2>Presets</h2><div id="presets"></div>
+  <h2>Signals</h2><div id="sliders"></div>
+  <label>feeling <select id="feeling"></select><span></span></label>
+  <div><input type="checkbox" id="quiet"> quiet (a game is running) <input type="checkbox" id="sleep"> asleep</div>
+  <h2>Moments</h2><div id="moments"></div><div id="log"></div>
+  <h2>Stage of life</h2><div id="stages"></div>
+</div>
+<script src="sprites/species.js"></script><script src="sprites/creatures.js"></script>
+<script src="soma.js"></script><script src="visuals/soma_fx.js"></script>
+<script>
+// Every signal by hand, no computer attached. The visuals are drawn on the first
+// creature; the others show the pose only. Click a creature to make it the first.
+const S = MindfulSoma, $ = (id) => document.getElementById(id);
+const RANGE = { pulse: [44, 150], valence: [-1, 1] };
+const state = { live: true, quiet: false, feeling: 'calm', pulse: 62, effort: .1, heat: .3, fog: .4, crowding: .2, flow: .1, energy: .75, tension: .1, valence: .2, arousal: .25 };
+const PRESETS = {
+  peace: {},
+  gaming: { feeling: 'excited', pulse: 105, effort: .7, heat: .45, arousal: .75, valence: .5 },
+  fever: { feeling: 'feverish', pulse: 128, effort: .8, heat: .9, tension: .75, valence: -.5, arousal: .7, energy: .4 },
+  foggy: { feeling: 'foggy', fog: .97, tension: .5, valence: -.2, energy: .5 },
+  worn: { feeling: 'weary', energy: .15, arousal: .15, pulse: 50, valence: -.1 },
+  alone: { feeling: 'lonely', valence: -.6, arousal: .12, pulse: 52 },
+};
+const calm = Object.assign({}, state), inputs = {};
+let species = MINDFUL_CREATURES.species.slice(), stageNo = 4, cells = [], started = false;
+function push() { S.feed(state); }
+function show() { Object.keys(inputs).forEach((k) => { inputs[k].value = state[k]; inputs[k].nextElementSibling.textContent = (+state[k]).toFixed(2); }); $('feeling').value = state.feeling; push(); }
+Object.keys(state).filter((k) => typeof state[k] === 'number').forEach((k) => {
+  const [a, b] = RANGE[k] || [0, 1], l = document.createElement('label');
+  l.innerHTML = `${k}<input type="range" min="${a}" max="${b}" step="${(b - a) / 100}"><span></span>`;
+  $('sliders').appendChild(l); inputs[k] = l.querySelector('input');
+  inputs[k].oninput = () => { state[k] = +inputs[k].value; show(); };
+});
+$('feeling').innerHTML = S.FEELINGS.map((f) => `<option>${f}</option>`).join('');
+$('feeling').onchange = (e) => { state.feeling = e.target.value; push(); };
+$('quiet').onchange = (e) => { state.quiet = e.target.checked; push(); };
+$('sleep').onchange = (e) => S.sleeping(e.target.checked);
+const button = (box, text, fn) => { const b = document.createElement('button'); b.textContent = text; b.onclick = fn; $(box).appendChild(b); };
+Object.keys(PRESETS).forEach((p) => button('presets', p, () => { Object.assign(state, calm, PRESETS[p]); show(); }));
+S.KINDS.filter((k) => k !== 'beat').forEach((k) => button('moments', k, () => S.emit(k, 0.8, `a test ${k}`)));
+[1, 2, 3, 4, 5].forEach((n) => button('stages', n, () => { stageNo = n; build(); }));
+S.on('*', (m) => { $('log').textContent = `${m.kind} ${m.strength}: ${m.text}`; });
+function build() {
+  const old = cells[0] && cells[0].cell;
+  species.forEach((sp, i) => {
+    let c = cells[i];
+    if (!c) {
+      const cell = document.createElement('div'); cell.className = 'cell';
+      cell.innerHTML = '<div class="host"></div><b></b>'; $('stage').appendChild(cell);
+      c = cells[i] = { cell, host: cell.querySelector('.host') };
+      cell.onclick = () => { species.unshift(species.splice(i, 1)[0]); build(); };
+    }
+    c.host.innerHTML = MINDFUL_SPRITES[`${sp}_s${stageNo}`]; c.cell.querySelector('b').textContent = sp;
+    c.svg = c.host.querySelector('svg'); c.body = c.svg.querySelector('.rig-body');
+    const d = c.svg.dataset, m = c.svg.querySelector('.rig-mouth');
+    if (m && d.my) m.setAttribute('d', `M55 ${+d.my - 2} q5 5 10 0`);
+  });
+  if (!started) { started = true; if (window.MindfulVisuals && MindfulVisuals.init) MindfulVisuals.init({ host: cells[0].host, layer: cells[0].cell }); }
+}
+build(); show();
+let last = performance.now();
+(function frame(t) {
+  const dt = Math.min(0.1, Math.max(0, (t - last) / 1000)); last = t; S.step(dt, t);
+  const V = window.MindfulVisuals || {}, p = Object.assign({ sx: 1, sy: 1, dy: 0, tilt: 0 }, V.pose && V.pose(S.now));
+  cells.forEach((c) => c.body.setAttribute('transform', `translate(0 ${p.dy}) rotate(${p.tilt} 60 112) translate(60 112) scale(${p.sx} ${p.sy}) translate(-60 -112)`));
+  if (V.frame) V.frame(t, dt, S.now, { svg: cells[0].svg, body: cells[0].body, egg: false });
+  requestAnimationFrame(frame);
+})(last);
+</script>

@@ -1288,6 +1288,22 @@ async def pet_sense():
     })
 
 
+@app.get("/api/soma")
+def get_soma():
+    """The body's state for the screen (docs/coop/visual_contract.md). Cheap."""
+    from mindful.soma import being
+    b = being.get()
+    return JSONResponse(b.snapshot() if b else {"live": False, "moments": []})
+
+
+@app.get("/api/soma/story")
+def get_soma_story():
+    """Its life so far: events, wants, lessons, temperament, last dream."""
+    from mindful.soma import being
+    b = being.get()
+    return JSONResponse(b.story() if b else {"life": [], "learned": [], "wants": []})
+
+
 @app.get("/api/routines")
 async def get_routines():
     w = _window_mod.get()

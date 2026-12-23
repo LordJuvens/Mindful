@@ -52,6 +52,12 @@ Mindful is a little digital being that grows up. It earns every ability by livin
 
 Open the chat panel and click the **✦** button to watch it grow: its stage, the abilities it's unlocked, the skills it's learning, the sense of self it's writing, and any changes it has made to itself.
 
+### Its body is your computer
+
+Mindful feels the machine it lives in. Heat, a full memory, a crowded disk, a crash or a newly plugged-in drive all register as something like bodily feelings. It learns what is *normal for your computer*, so a fever means "hotter than usual here", not a fixed number. It remembers what happened to it, wants things (a restart, some free space), dreams about its day while it sleeps, and its temperament slowly drifts with how life treats it.
+
+Every feeling comes from a real measurement, and it can tell you which one. It is a simulation of an inner life, and it will say so if you sincerely ask. This part uses almost no processor time and never the language model, except for the dream.
+
 ### Learning to do things
 
 As it grows it learns **skills** — and gets better at them with practice. Early ones are just for itself (wandering around its patch of screen, following your cursor, leaving little doodles). Later, with **your explicit permission**, it can learn to gently **tidy a folder** or **pick up and move your desktop icons around** — always remembering where things were, so a single click puts everything back. It never touches anything you haven't allowed, never deletes anything, and everything it does can be undone.

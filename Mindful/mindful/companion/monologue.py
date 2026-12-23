@@ -78,6 +78,7 @@ This might be:
 - A moment of uncertainty about your own state or understanding
 - A pattern noticed across recent interactions
 - Something from the screen observation that connects to something remembered
+- What your body, this computer, is going through
 
 Write in first person. Be honest. Be brief (1-3 sentences).
 If nothing genuine is forming, return exactly: NONE
@@ -85,7 +86,9 @@ If nothing genuine is forming, return exactly: NONE
 Do not perform depth. Do not be theatrical. Just think.
 """
 
-    context = f"""
+    from mindful.soma import being as _being
+    machine = _being.prompt_text()
+    context = f"""{machine}
 Time since last conversation: {mins_since_conversation} minutes
 Recent memories: {chr(10).join(f'- {s}' for s in memory_snippets) if memory_snippets else 'none yet'}
 Current beliefs: {chr(10).join(f'- {s}' for s in belief_snippets) if belief_snippets else 'still forming'}

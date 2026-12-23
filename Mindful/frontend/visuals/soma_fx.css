@@ -1,0 +1,9 @@
+/* Stand-in by Claude. Codex owns this folder: replace freely. */
+#state-dot.mood-calm { background: #7fa8d9; }
+#state-dot.mood-excited, #state-dot.mood-proud { background: #ffd166; }
+#state-dot.mood-strained, #state-dot.mood-crowded { background: #f6ad55; }
+#state-dot.mood-feverish, #state-dot.mood-hurt { background: #f2605a; }
+#state-dot.mood-foggy, #state-dot.mood-weary, #state-dot.mood-waking { background: #a78bfa; }
+#state-dot.mood-uneasy, #state-dot.mood-lonely { background: #5b8af0; }
+.soma-drop { position: absolute; width: 7px; height: 10px; border-radius: 60% 60% 55% 55%; background: #8fd3ff;
+  border: 1.5px solid #1d4a66; display: none; pointer-events: none; }

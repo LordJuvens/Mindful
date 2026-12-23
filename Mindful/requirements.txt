@@ -6,6 +6,8 @@ pillow
 ollama
 requests
 python-dotenv
+# Body sense: processor, memory, disks, programs
+psutil
 
 # Used by MIND, the memory library, which runs inside this environment
 sentence-transformers>=3.0.0

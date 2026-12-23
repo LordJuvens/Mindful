@@ -1,0 +1,9 @@
+# Paths Codex may change. Everything else belongs to Claude.
+# One shell pattern per line (* also matches slashes). Read by tools/coop_check.sh.
+Mindful/frontend/visuals/*
+Mindful/frontend/assets/*
+Mindful/frontend/sprites/creatures.js
+Mindful/frontend/sprites/species.js
+Mindful/frontend/gallery.html
+docs/art/*
+docs/coop/from_codex.md

@@ -21,6 +21,7 @@ the default model can think.
 from __future__ import annotations
 
 import json
+import re
 import threading
 from typing import TYPE_CHECKING, Optional
 
@@ -187,6 +188,11 @@ def build_system_prompt(
             parts.append(f"How your body feels: {body_line}")
     except Exception:
         pass
+    if stage.index >= 2:
+        from mindful.soma import being as _being
+        machine = _being.prompt_text()
+        if machine:
+            parts += ["", machine]
     return "\n".join(parts)
 
 
@@ -259,6 +265,15 @@ def get_history() -> list[dict]:
 # ── Response quality checks ───────────────────────────────────────────────────
 
 
+def _copied_share(new: str, old: str) -> float:
+    """How much of `new` is taken over from `old`, counted in runs of four words."""
+    def runs(text: str) -> list[tuple]:
+        words = re.findall(r"[\w']+", text.lower())
+        return [tuple(words[i:i + 4]) for i in range(len(words) - 3)]
+    mine, theirs = runs(new), set(runs(old))
+    return sum(r in theirs for r in mine) / len(mine) if len(mine) >= 6 else 0.0
+
+
 def _check_response_similarity(
     new_response: str,
     recent_responses: list[str],
@@ -290,6 +305,8 @@ def _check_response_similarity(
         union = len(new_words | recent_words)
         similarity = intersection / union if union > 0 else 0
         if similarity > threshold:
+            return True
+        if _copied_share(new_response, recent) > 0.4:
             return True
 
     return False
@@ -780,11 +797,17 @@ def _build_response_context(
         "BACKGROUND NOTES (for your awareness only):\n" + context_prefix.strip() + "\n\n"
         if context_prefix else ""
     )
-    augmented_user = (
-        f"{background}THEY SAY TO YOU: {user_message}\n\n"
-        f"HOW TO REPLY: {_reply_rule(stage)}"
-    )
-    messages = _build_messages_with_context(augmented_user)
+    from mindful.soma import being as _being
+    body = _being.question_text() if stage.index >= 2 else ""
+    body_rule = (
+        " If they ask about your body or this computer, answer with the measured value that "
+        "fits the question. If they ask about something you have no sense for, say that you "
+        "cannot feel it. Otherwise leave the numbers out."
+    ) if body else ""
+    # Notes and rules go before the conversation, their words come last and bare. With
+    # the notes in between, the model answered the notes, or the question before.
+    system_prompt += f"\n\n{background}{body}HOW TO REPLY: {_reply_rule(stage)}{body_rule}"
+    messages = _build_messages_with_context(user_message)
     return {
         "system_prompt": system_prompt,
         "messages": messages,
@@ -837,6 +860,11 @@ def _ollama_generate_blocking(
             "'I appreciate', 'That's a great', or similar phrases. "
             "Be direct. Speak from your own perspective without hedging."
         )
+        said = " ".join(_recent_companion_responses[-2:])
+        if said and messages:
+            messages = [*messages[:-1], {**messages[-1], "content": messages[-1]["content"] + (
+                f"\nYou have ALREADY said this, so do not say any of it again: {said[:600]}\n"
+                "Answer only their newest message, with something new.")}]
     payload = {
         "model": CONVERSATION_MODEL,
         "system": system_prompt + extra_instruction,

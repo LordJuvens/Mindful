@@ -170,6 +170,16 @@ def begin_deep_sleep(
     # being has reached the stage that unlocks it. All best-effort.
     _run_growth_work(state, mind_bridge, self_model, autonomy, skill_manager, event_queue)
 
+    # Stage 4b: the body's night: temperament, lessons, a dream.
+    try:
+        from mindful.soma import being as _being
+        body = _being.get()
+        dream = body.sleep() if body is not None else ""
+        if dream:
+            print(f"[sleep] Dream: {dream[:80]}...")
+    except Exception as e:
+        print(f"[sleep] body sleep error (continuing): {e}")
+
     # Stage 5: Full fatigue reset — deep sleep earns this
     state.set_fatigue(0)
     state.increment_reflect_count()
