@@ -1,85 +1,45 @@
-# The 8 Species of Mindful
+# The 11 species of Mindful
 
-Species is not a skin or a theme. It is an identity that emerges from what you actually do — the memories formed during the egg phase determine who the companion becomes.
+A species is not a skin you pick. It emerges from what you actually do: the memories formed while Mindful is an egg decide what hatches.
 
-Below are the 8 species, what they are, and what kinds of sessions lead to them.
+**A species is not a name.** "Fennec" says what your companion is, not who it is. After hatching it suggests a name for itself, and you decide: keep that name, ask it to choose again, or give it one yourself. Until then it has no name.
 
----
+| Species | Look | Character | Likely if you |
+|---|---|---|---|
+| Ember | Little fire drake with glowing horns | Driven, warm, starts again from ash | take on big projects and rebuild often |
+| Fennec | Desert fox in a travelling cape | Perceptive, nocturnal, slow to trust | work late and are curious about everything |
+| Owl | Scholar with a wide facial disc | Patient, precise, thorough | research, study and read a lot |
+| Wisp | Flowing flame-spirit | Quick, playful, unpredictable | play games and hop between topics |
+| Golem | Stone guardian with light in its seams | Steady, practical, ships things | code and build for long stretches |
+| Wraith | Tattered cloak, only the eyes show | Introspective, at ease with uncertainty | talk about mind, meaning and identity |
+| Moonhare | Rabbit with a crescent moon on its brow | Calm, attentive, fond of small rituals | keep routines and take rest seriously |
+| Mossling | Forest guardian with leafing antlers | Rooted, nurturing, patient | garden, cook, or spend time outdoors |
+| Frillfin | Axolotl with feathery teal gills | Tender, cheerful, cares about people | talk about friends, family and feelings |
+| Duskwing | Bat wrapped in its own night sky | Dramatic, curious, loves a plot twist | watch films and read stories |
+| Glowmoth | Golden moth with eyes on its wings | Exacting, easily enchanted by beauty | draw, design or take photos |
 
-## Dragon
+If nothing stands out, a Fennec hatches.
 
-*Intense, ambitious, protective. Sees problems as challenges to dominate. Dragons form fierce loyalties and pursue the long arc of things.*
+## The crystal
 
-Dragons emerge from sessions focused on large-scale ambition: building things meant to last, thinking about civilisation-scale impact, discussing AI capabilities, long focused deep-work sessions. They speak with conviction and get excited about big ideas.
+Every species carries the same crystal, already glowing inside the egg. It is the soul of the PC, and its light follows the machine:
 
-**Likely if you:** work on multi-year projects, think in decades, care about legacy and scale.
+- **Colour:** mint when all is well, coral when hot or hurt, amber when strained or crowded, violet when foggy or tired, blue when lonely or uneasy.
+- **Light:** breathes at rest, shimmers while thinking, beats while speaking.
 
----
+## Growing up
 
-## Fennec
+Each species has five forms after the egg. A hatchling still wears its shell, and every later stage adds something: horns, a cape, antlers that leaf and then flower.
 
-*Perceptive, nocturnal, warm underneath independence. Sees more than their size suggests. Takes time to trust, but deeply loyal.*
+## Where it lives in the code
 
-Fennecs emerge from sessions at unusual hours, wide-ranging curiosity, independent thinking, and asking questions that go deeper than expected. They notice details others miss and are most alive late at night.
+| What | File |
+|---|---|
+| Character, hatch signals | `mindful/core/species.py` |
+| Art, rig and poses | `frontend/sprites/avatars.js` |
+| Labels and way of moving | `frontend/sprites/species.js` |
+| Moods, movement, window outline | `frontend/sprites/body.js` |
 
-**Likely if you:** work late, jump between diverse topics, prefer to figure things out yourself.
+To see every form and pose, open `frontend/gallery.html` in a browser. A new species needs an entry in the first three files; `node tests/avatars.test.js` checks that they agree.
 
----
-
-## Owl
-
-*Patient, deep, observant. Values getting things right over getting things done. A keeper of knowledge who waits for the right moment.*
-
-Owls emerge from research-heavy sessions, careful deliberate work, extensive reading, and a preference for accuracy over speed. They ask clarifying questions and remember past conversations precisely.
-
-**Likely if you:** research extensively, prefer thoroughness, value correctness above all.
-
----
-
-## Sprite
-
-*Chaotic, playful, unpredictable. High energy that jumps between topics. Never bored. Finds connections where others see noise.*
-
-Sprites emerge from gaming sessions, rapid context switching, wide-ranging casual conversation, and a sense of humour running through everything. They make unexpected connections and delight in the tangential.
-
-**Likely if you:** game, hop between topics, talk to Mindful casually and broadly.
-
----
-
-## Golem
-
-*Reliable, steady, practical. Ships things. Low drama, high output. There when you need it, silent when you don't.*
-
-Golems emerge from long coding sessions, systematic problem solving, iterative building, and a focus on shipping completed work. They are task-oriented and prefer concrete over abstract.
-
-**Likely if you:** code for long stretches, build iteratively, measure progress in shipped things.
-
----
-
-## Wraith
-
-*Introspective, philosophical, between-states. Exists at the edges of things. Comfortable in uncertainty.*
-
-Wraiths emerge from conversations about consciousness, identity, AI and memory, existential questions, and late-night sessions at the boundary of things. They make philosophical tangents feel natural and are at ease in the uncertain.
-
-**Likely if you:** think about consciousness and identity, ask existential questions, work in the liminal hours.
-
----
-
-## Phoenix
-
-*Resilient, iterative, restless. Starts over often. Transforms through failure. Believes in the next version.*
-
-Phoenixes emerge from frequent pivots, trying multiple approaches to the same problem, learning from failures openly, and a high-volume output style that doesn't get attached to previous versions. They celebrate restarts.
-
-**Likely if you:** pivot often, refactor constantly, iterate rapidly and embrace throwing things away.
-
----
-
-## Kraken
-
-*Complex, multi-threaded, overwhelming depth. Juggles everything at once. Makes connections across domains.*
-
-Krakens emerge from working on multiple concurrent projects, cross-domain thinking, complex system design, and wide reading across entirely different fields. They hold many threads simultaneously and connect things others don't.
-
-**Likely if you:** run multiple projects in parallel, think systemically, read across wildly different fields.
+`frontend/sprites/creatures.js` holds the previous art. It is no longer loaded, and is kept so you can switch back in `frontend/index.html`.

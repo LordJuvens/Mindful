@@ -8,6 +8,8 @@ Mindful is a small desktop companion that lives on your computer. It watches wha
 
 If you've never touched Python before, that's fine. This README is written for you.
 
+[What changed in the latest checkpoint](CHANGELOG.md)
+
 ## What you need
 
 - A computer running Windows, macOS, or Linux.
@@ -131,7 +133,7 @@ Re-run the installer, or in a terminal run `ollama pull qwen3.5:4b`. Already-dow
 The models have to load into memory on the first call. After that they stay warm.
 
 **I want to start over / I want my egg back**  
-Delete the `Mindful/data` and `MIND/data` folders. Next launch, Mindful will be a fresh egg with no memories.
+Close Mindful. Run `Fresh start.bat` in the `Mindful` folder on Windows, or run `python tools/fresh_start.py` from that folder using its installed Python environment. Read the file preview, choose whether to keep the companion or start a fresh egg, and type `ERASE` only if you really want to reset those memories. Custom paths and unknown schemas are refused. Older copies and backups are not erased by this utility.
 
 ## License
 
