@@ -1,0 +1,745 @@
+"""Explicit opt-in synthetic Ollama evaluation. No arbitrary prompt input.
+
+The offline builder remains the source of every evaluated prompt. Running this
+module requires the run subcommand, allow-model-calls, explicit exclusive-idle
+confirmation, two full model digest pins and watched game process basenames.
+Only mock tests have been executed for this adapter; a real run needs agreement.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import http.client
+import json
+import math
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import model_quality as q
+
+MAX_METADATA = 1_000_000
+MAX_REQUEST = 32_768
+MAX_STREAM_LINE = 64_000
+MAX_STREAM_BYTES = 2_000_000
+TURN_SECONDS = 120
+RUN_SECONDS = 1800
+CONNECT_SECONDS = 5
+READ_SECONDS = 30
+METADATA_SECONDS = 10
+POLL_SECONDS = 0.25
+JOIN_SECONDS = 6
+SAMPLE_SECONDS = 2
+GAME_SAMPLE_SECONDS = 0.5
+KEEP_ALIVE = "30s"
+EXPIRY_SECONDS = 90
+MAX_REQUESTS = 72
+# Conservative resource cutoffs. The benchmark's own GPU work is only
+# exempted when process-engine counters account for it; unknown means stop.
+CPU_IDLE_LIMIT = 65
+CPU_RUN_LIMIT = 80
+EXTERNAL_GPU_LIMIT = 25
+GPU_IDLE_LIMIT = 40
+RAM_FREE_MIB = 4096
+VRAM_IDLE_MIB = 3072
+VRAM_RUN_MIB = 256
+SAFE_FOREGROUND = frozenset(("explorer.exe","windowsterminal.exe","powershell.exe",
+                             "pwsh.exe","cmd.exe","openconsole.exe"))
+SHELL_CLASSES = frozenset(("Progman","WorkerW","Shell_TrayWnd"))
+OLLAMA_PROCESS_NAMES = frozenset(("ollama.exe","ollama_llama_server.exe","ollama_runner.exe"))
+
+
+class Stop(q.SafetyAbort):
+    pass
+
+
+def endpoint(value):
+    """Literal loopback only, no DNS, proxies, credentials, redirects or path."""
+    try:
+        if not isinstance(value,str) or any(c.isspace() or ord(c)<32 for c in value):raise ValueError
+        u=urlsplit(value)
+        if (u.scheme!="http" or u.hostname not in ("127.0.0.1","::1")
+                or u.username is not None or u.password is not None
+                or u.path not in ("","/") or u.query or u.fragment):
+            raise ValueError
+        port=11434 if u.port is None else u.port
+        if not 1<=port<=65535:
+            raise ValueError
+    except (ValueError,TypeError):
+        raise argparse.ArgumentTypeError("use only literal HTTP loopback with an optional port") from None
+    return u.hostname,port
+
+
+def digest(value):
+    value=str(value).lower().removeprefix("sha256:")
+    if not re.fullmatch(r"[a-f0-9]{64}",value):
+        raise argparse.ArgumentTypeError("a complete 64-hex SHA-256 model digest is required")
+    return value
+
+
+def game_process(value):
+    if not re.fullmatch(r"[A-Za-z0-9._ -]{1,120}\.exe",value,re.I):
+        raise argparse.ArgumentTypeError("use a game executable basename ending in .exe")
+    return value.casefold()
+
+
+def number(value, lower, upper):
+    if type(value) not in (int,float) or not math.isfinite(value) or not lower<=value<=upper:
+        raise Stop("resource sample unknown or malformed")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class Resources:
+    cpu: float
+    ram_free_mib: float
+    gpu_total: float
+    vram_free_mib: float
+    gpu_external: float
+    gpu_own: float
+
+
+def foreground_game_state(foreground, process_names, watched):
+    """Unknown foreground/process enumeration is not evidence that no game runs."""
+    if not isinstance(process_names,list) or any(not isinstance(n,str) or not n for n in process_names):
+        return None
+    if watched.intersection(n.casefold() for n in process_names):
+        return True
+    if not isinstance(foreground,tuple) or len(foreground)!=3:
+        return None
+    cls,name,fullscreen=foreground
+    if not isinstance(cls,str):return None
+    if cls in SHELL_CLASSES:
+        return False
+    if type(fullscreen) is not bool or not isinstance(name,str):
+        return None
+    if fullscreen or name.casefold() in watched:
+        return True
+    if name.casefold() not in SAFE_FOREGROUND:
+        return None
+    return False
+
+
+def parse_gpu(raw):
+    """Parse only numeric nvidia-smi output; no process/window information saved."""
+    if not isinstance(raw,str) or not raw.strip() or len(raw)>1024:
+        raise Stop("GPU sample unknown")
+    rows=[]
+    for line in raw.strip().splitlines():
+        try:
+            util,free=(float(v.strip()) for v in line.split(","))
+            rows.append((number(util,0,100),number(free,0,1e7)))
+        except (ValueError,Stop):
+            raise Stop("GPU sample unknown") from None
+    return max(r[0] for r in rows),min(r[1] for r in rows)
+
+
+def parse_engines(raw,pid_name,own):
+    """Conservative aggregate of Windows per-process GPU engine counters.
+
+    Exclude only identified Ollama process engines during this owned request,
+    not any GPU load simply because Ollama is running. Positive counters with
+    unresolved PIDs or malformed instances make attribution unknown.
+    """
+    try:
+        rows=json.loads(raw)
+    except (ValueError,TypeError):
+        raise Stop("GPU engine attribution unknown") from None
+    if isinstance(rows,dict):
+        rows=[rows]
+    if not isinstance(rows,list) or len(rows)>20_000:
+        raise Stop("GPU engine attribution unknown")
+    external=owned=0.0
+    for row in rows:
+        try:
+            value=number(row["UtilizationPercentage"],0,100)
+            instance=row["Name"]
+            if not isinstance(instance,str):
+                raise ValueError
+            if instance.casefold()=="_total" or value==0:
+                continue
+            match=re.match(r"^pid_(\d+)_",instance,re.I)
+            if not match:
+                raise ValueError
+            name=pid_name(int(match[1]))
+            if not isinstance(name,str) or not name:
+                raise ValueError
+        except (KeyError,ValueError,TypeError,Stop,OSError):
+            raise Stop("GPU engine attribution unknown") from None
+        if own and name.casefold() in OLLAMA_PROCESS_NAMES:
+            owned+=value
+        else:
+            external+=value
+    return min(external,100),min(owned,100)
+
+
+@dataclass
+class ProbeInputs:
+    foreground: object
+    process_names: object
+    cpu: object
+    ram: object
+    gpu: object
+    engines: object
+    pid_name: object
+
+
+class WindowsProbe:
+    """All actual input dependencies are injected; tests supply fake samples."""
+    def __init__(self,watched,inputs):
+        self.watched=frozenset(watched)
+        self.inputs=inputs
+        if not self.watched:
+            raise Stop("at least one watched game process is required")
+
+    def game_state(self):
+        try:return foreground_game_state(self.inputs.foreground(),self.inputs.process_names(),self.watched)
+        except Exception:return None
+
+    def resources(self,own):
+        try:
+            total,free=parse_gpu(self.inputs.gpu())
+            external,owned=parse_engines(self.inputs.engines(),self.inputs.pid_name,own)
+            return Resources(self.inputs.cpu(),self.inputs.ram(),total,free,external,owned)
+        except Exception:
+            raise Stop("resource attribution unavailable") from None
+
+
+def real_windows_inputs():
+    """Only invoked after explicit live-run flags. No imports/probes otherwise."""
+    if os.name!="nt":
+        raise Stop("Windows resource/game guard unavailable")
+    try:
+        import psutil
+        import win32gui
+        import win32api
+        import win32process
+        windows=Path(os.environ["SystemRoot"]).resolve(strict=True)
+        nvidia=windows/"System32"/"nvidia-smi.exe"
+        if not nvidia.is_file():
+            nvidia=Path(os.environ["ProgramFiles"])/"NVIDIA Corporation"/"NVSMI"/"nvidia-smi.exe"
+        powershell=windows/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
+        if not nvidia.is_file() or not powershell.is_file():
+            raise OSError
+    except (ImportError,OSError,KeyError):
+        raise Stop("required Windows GPU/game probe dependencies unavailable") from None
+
+    def foreground():
+        hwnd=win32gui.GetForegroundWindow()
+        if not hwnd:return None
+        cls=win32gui.GetClassName(hwnd)
+        if cls in SHELL_CLASSES:return cls,"explorer.exe",False
+        _,pid=win32process.GetWindowThreadProcessId(hwnd)
+        name=psutil.Process(pid).name()
+        left,top,right,bottom=win32gui.GetWindowRect(hwnd)
+        mon=win32api.GetMonitorInfo(win32api.MonitorFromWindow(hwnd))["Monitor"]
+        full=left<=mon[0] and top<=mon[1] and right>=mon[2] and bottom>=mon[3]
+        return cls,name,full
+
+    def names():
+        # Keep names in memory only, never store them in any report.
+        return [p.info.get("name") for p in psutil.process_iter(["name"],ad_value=None)]
+
+    def command(args):
+        result=subprocess.run(args,capture_output=True,text=True,timeout=3,
+                              creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+        if result.returncode or len(result.stdout)>2_000_000:
+            raise Stop("resource counter failed")
+        return result.stdout
+
+    return ProbeInputs(
+        foreground,names,lambda:psutil.cpu_percent(interval=0.15),
+        lambda:psutil.virtual_memory().available/(1024**2),
+        lambda:command([str(nvidia),"--query-gpu=utilization.gpu,memory.free","--format=csv,noheader,nounits"]),
+        lambda:command([str(powershell),"-NoProfile","-NonInteractive","-Command",
+             "$ErrorActionPreference='Stop'; @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine | "
+             "Select-Object Name,UtilizationPercentage) | ConvertTo-Json -Compress"]),
+        lambda pid:psutil.Process(pid).name(),
+    )
+
+
+class Gate:
+    """Cheap game check on each poll, resource samples at most 2 seconds apart."""
+    def __init__(self,probe,*,clock=time.monotonic,deadline=None):
+        self.probe,self.clock=probe,clock
+        self.deadline=deadline
+        self.last=None
+        self.last_game=None
+        self.resident=False
+        self.stats={}
+
+    def reset_stats(self):
+        self.stats={}
+        self.last=None
+        self.last_game=None
+
+    def check(self,own=False,force=False,force_game=False):
+        if self.deadline is not None and self.clock()>=self.deadline:
+            raise Stop("total evaluation time limit")
+        now=self.clock()
+        if (force or force_game or self.last_game is None
+                or not 0<=now-self.last_game<GAME_SAMPLE_SECONDS):
+            if self.probe.game_state() is not False:
+                raise Stop("gaming, fullscreen/unknown foreground or unknown game state")
+            self.last_game=self.clock()
+        if not force and self.last and self.last[:2]==(own,self.resident) and 0<=now-self.last[2]<SAMPLE_SECONDS:
+            return False
+        r=self.probe.resources(own)
+        if not isinstance(r,Resources):
+            raise Stop("resource sample unknown")
+        cpu=number(r.cpu,0,100);ram=number(r.ram_free_mib,0,1e8)
+        total=number(r.gpu_total,0,100);vram=number(r.vram_free_mib,0,1e7)
+        external=number(r.gpu_external,0,100);owned=number(r.gpu_own,0,100)
+        if cpu>=(CPU_RUN_LIMIT if own else CPU_IDLE_LIMIT) or ram<RAM_FREE_MIB:
+            raise Stop("CPU or available RAM outside safe limits")
+        if vram<(VRAM_RUN_MIB if own or self.resident else VRAM_IDLE_MIB):
+            raise Stop("available VRAM below safe limit")
+        if external>=EXTERNAL_GPU_LIMIT:
+            raise Stop("external GPU workload too high")
+        if not own and total>=GPU_IDLE_LIMIT:
+            raise Stop("GPU not idle before request")
+        # Whole GPU load is allowed during our inference only when the
+        # identified Ollama engine counters actually account for it.
+        if own and total>=GPU_IDLE_LIMIT and (owned<=0 or total>min(100,owned+external)+15):
+            raise Stop("cannot attribute active GPU load to the benchmark")
+        if self.probe.game_state() is not False:
+            raise Stop("game state changed or is unknown during resource sampling")
+        if self.deadline is not None and self.clock()>=self.deadline:
+            raise Stop("total evaluation time limit")
+        self.last_game=self.clock()
+        self.last=(own,self.resident,self.clock())
+        s=self.stats
+        s["samples"]=s.get("samples",0)+1
+        for key,value in (("peak_cpu_pct",cpu),("peak_gpu_pct",total),("peak_external_gpu_pct",external)):
+            s[key]=max(s.get(key,0),value)
+        for key,value in (("min_available_ram_mib",ram),("min_free_vram_mib",vram)):
+            s[key]=min(s.get(key,value),value)
+        return False
+
+
+def verify_model_rows(rows,pins,*,installed):
+    """Return candidate digest-verified records; refuse duplicate/malformed IDs."""
+    if not isinstance(rows,list) or len(rows)>2000:
+        raise Stop("model inventory unknown")
+    found={}
+    for row in rows:
+        if not isinstance(row,dict) or not isinstance(row.get("name"),str):
+            raise Stop("model inventory malformed")
+        name=row["name"]
+        if name in found:
+            raise Stop("duplicate model ID")
+        found[name]=row
+        if name not in pins:
+            if not installed:raise Stop("unrelated model is loaded")
+            continue
+        if row.get("remote_host") or row.get("remote_model") or name.lower().endswith((":cloud","-cloud")):
+            raise Stop("remote model not allowed")
+        try:actual=digest(row.get("digest",""))
+        except argparse.ArgumentTypeError:raise Stop("model digest unavailable") from None
+        if actual!=pins[name]:
+            raise Stop("local model digest differs from approved pin")
+        if installed and (type(row.get("size")) is not int or row["size"]<=0):
+            raise Stop("model is not confirmed installed locally")
+    if installed and any(name not in found for name in pins):
+        raise Stop("required model not installed")
+    return {name:row for name,row in found.items() if name in pins}
+
+
+class OllamaHTTP:
+    """Literal loopback HTTP transport; no redirects, proxies, downloads or unloads."""
+    def __init__(self,address,gate,allowed_payload_hashes,*,factory=http.client.HTTPConnection,clock=time.monotonic):
+        self.host,self.port=endpoint(address)
+        self.gate,self.factory,self.clock=gate,factory,clock
+        self.last_request_started=None
+        self.allowed=frozenset(allowed_payload_hashes)
+        if not self.allowed:raise Stop("no validated synthetic requests")
+
+    def _conn(self):
+        return self.factory(self.host,self.port,timeout=CONNECT_SECONDS)
+
+    def json_get(self,path,*,own=False):
+        if path not in ("/api/tags","/api/ps"):
+            raise Stop("unapproved metadata endpoint")
+        self.gate.check(own,force_game=True)
+        conn=self._conn()
+        cancelled=threading.Event()
+        box=queue.Queue(maxsize=1)
+        raw_sockets=[]
+        deadline=self.clock()+METADATA_SECONDS
+
+        def worker():
+            response=None
+            try:
+                if cancelled.is_set():return
+                conn.connect()
+                sock=getattr(conn,"sock",None)
+                if sock is None:
+                    box.put(("error",None));return
+                raw_sockets.append(sock)
+                sock.settimeout(CONNECT_SECONDS)
+                conn.auto_open=0
+                if cancelled.is_set():return
+                conn.request("GET",path,headers={"Accept":"application/json","Connection":"close"})
+                response=conn.getresponse()
+                if response.status!=200:
+                    box.put(("error",None));return
+                raw=response.read(MAX_METADATA+1)
+                if len(raw)>MAX_METADATA:
+                    box.put(("error",None));return
+                data=json.loads(raw)
+                if not isinstance(data,dict):
+                    box.put(("error",None));return
+                box.put(("ok",data.get("models")))
+            except Exception:
+                box.put(("error",None))
+            finally:
+                try:
+                    if response is not None:response.close()
+                except OSError:pass
+                try:conn.close()
+                except OSError:pass
+
+        thread=threading.Thread(target=worker,daemon=True,name="model-quality-metadata")
+        thread.start()
+        try:
+            while True:
+                if self.clock()>=deadline:
+                    raise Stop("model metadata time limit")
+                self.gate.check(own)
+                try:kind,data=box.get(timeout=POLL_SECONDS)
+                except queue.Empty:continue
+                if kind!="ok":
+                    raise Stop("model metadata unavailable, refused or malformed")
+                self.gate.check(own,force_game=True)
+                return data
+        finally:
+            cancelled.set()
+            for sock in raw_sockets:
+                try:sock.shutdown(socket.SHUT_RDWR)
+                except OSError:pass
+            try:conn.close()
+            except OSError:pass
+            thread.join(JOIN_SECONDS)
+            if thread.is_alive():
+                raise Stop("metadata worker did not cancel; no retry is safe")
+
+
+    def stream(self,payload):
+        encoded=q.canonical(payload)
+        if q.sha(encoded) not in self.allowed:
+            raise Stop("request not among validated generated synthetic payloads")
+        if len(encoded)>MAX_REQUEST:
+            raise Stop("request exceeds byte budget")
+        self.gate.check(False,force=True)
+        self.last_request_started=None
+        conn=self._conn()
+        buffer=queue.Queue(maxsize=32)
+        cancelled=threading.Event()
+        sent=threading.Event()
+        raw_sockets=[]
+        deadline=self.clock()+TURN_SECONDS
+
+        def send(kind,value=None):
+            while not cancelled.is_set():
+                try:buffer.put((kind,value),timeout=POLL_SECONDS);return
+                except queue.Full:continue
+
+        def worker():
+            response=None
+            try:
+                if cancelled.is_set():return
+                # Establish only the loopback connection before sending any
+                # prompt. If the gate cancelled during connect, send nothing.
+                conn.connect()
+                sock=getattr(conn,"sock",None)
+                if sock is None:
+                    send("error");return
+                raw_sockets.append(sock)
+                sock.settimeout(READ_SECONDS)
+                conn.auto_open=0  # cancellation must not trigger reconnect
+                if cancelled.is_set():return
+                self.last_request_started=self.clock()
+                conn.request("POST","/api/chat",body=encoded,
+                             headers={"Content-Type":"application/json","Connection":"close"})
+                sent.set()
+                response=conn.getresponse()
+                if response.status!=200:
+                    send("error");return
+                used=0
+                while not cancelled.is_set() and self.clock()<deadline:
+                    line=response.readline(MAX_STREAM_LINE+1)
+                    if not line:
+                        send("end");return
+                    used+=len(line)
+                    if len(line)>MAX_STREAM_LINE or used>MAX_STREAM_BYTES:
+                        send("error");return
+                    send("data",line)
+                send("error")
+            except Exception:
+                send("error")  # deliberately no response body or raw exception
+            finally:
+                try:
+                    if response is not None:response.close()
+                except OSError:pass
+                try:conn.close()
+                except OSError:pass
+
+        thread=threading.Thread(target=worker,daemon=True,name="model-quality-http")
+        thread.start()
+        try:
+            while True:
+                if self.clock()>=deadline:
+                    raise Stop("stream time limit")
+                self.gate.check(sent.is_set())
+                try:kind,data=buffer.get(timeout=POLL_SECONDS)
+                except queue.Empty:continue
+                if kind=="end":return
+                if kind!="data":raise Stop("model stream interrupted or malformed")
+                yield data
+        finally:
+            cancelled.set()
+            # Shutdown the captured underlying socket even if HTTPConnection
+            # has transferred ownership to its response. No unload request.
+            for sock in raw_sockets:
+                try:sock.shutdown(socket.SHUT_RDWR)
+                except OSError:pass
+            try:conn.close()
+            except OSError:pass
+            thread.join(JOIN_SECONDS)
+            if thread.is_alive():
+                raise Stop("stream worker did not cancel; no retry is safe")
+
+
+def validate_job(job):
+    """Accept only a shaped generated pilot job, not arbitrary tools/messages."""
+    payload=job.get("payload")
+    if not isinstance(payload,dict) or q.sha(q.canonical(payload))!=job.get("payload_sha256"):
+        raise Stop("generated payload hash mismatch")
+    if (set(payload)!={"model","messages","stream","think","keep_alive","options"}
+            or payload.get("model") not in q.MODELS or payload.get("stream") is not True
+            or payload.get("think") is not False or payload.get("keep_alive")!="90s"):
+        raise Stop("generated payload contract mismatch")
+    if payload["model"]!=job.get("model") or job.get("arm") not in q.ARMS:
+        raise Stop("generated job identity mismatch")
+    case=next((c for c in q.CASES if c.key==job.get("case")),None)
+    if case is None:
+        raise Stop("unknown synthetic case")
+    expected_id=q.sha(q.canonical(["mindful-model-quality-v1",case.key,job.get("seed"),job["model"],job["arm"]]))[:16]
+    if job.get("answer_id")!=expected_id:
+        raise Stop("generated answer identity mismatch")
+    options=payload["options"]
+    expected={"temperature":0.7,"top_p":0.9,"top_k":40,"num_predict":360,"num_ctx":4096,"seed":job["seed"]}
+    if options!=expected or job["seed"] not in q.SEEDS:
+        raise Stop("generation options differ from fixed pilot contract")
+    messages=payload["messages"]
+    if (not isinstance(messages,list) or not messages
+            or any(not isinstance(m,dict) or set(m)!={"role","content"}
+                   or m["role"] not in ("user","assistant","system")
+                   or not isinstance(m["content"],str) for m in messages)
+            or messages[0]["role"]!="system"
+            or messages[-1]!={"role":"user","content":case.question}
+            or sum(m["role"]=="system" for m in messages)!=1):
+        raise Stop("synthetic message shape changed")
+    if sum(len(m["content"].encode("utf-8")) for m in messages)>q.MAX_INPUT_BYTES:
+        raise Stop("synthetic input exceeds budget")
+    if q.ERASED in q.canonical(payload).decode():
+        raise Stop("hidden synthetic marker present")
+    return copy.deepcopy(payload)
+
+
+def plan(report,repeat):
+    """One model at a time; counterbalance style order, separate exact repeats."""
+    jobs=report["jobs"]
+    if len(jobs) not in (24,72) or len(jobs)*(1+repeat)>MAX_REQUESTS or repeat not in (0,1):
+        raise Stop("evaluation request cap")
+    expected={(c.key,s,m,a) for c in q.CASES for s in report["seeds"] for m in q.MODELS for a in q.ARMS}
+    actual={(j["case"],j["seed"],j["model"],j["arm"]) for j in jobs}
+    if actual!=expected or len(actual)!=len(jobs) or report["model_calls"]!=0 or report["audit_refusals"]!=0:
+        raise Stop("invalid generated pilot manifest")
+    by_key={(j["case"],j["seed"],j["model"],j["arm"]):j for j in jobs}
+    result=[]
+    for m_index,model in enumerate(q.MODELS):
+        initial=[]
+        for i,case in enumerate(q.CASES):
+            for seed in report["seeds"]:
+                arms=q.ARMS if (i+m_index)%2==0 else q.ARMS[::-1]
+                for arm in arms:
+                    job=by_key[(case.key,seed,model,arm)]
+                    validate_job(job)
+                    initial.append(job)
+        result.extend((j,"initial") for j in initial)
+        if repeat:result.extend((j,"cached_repeat") for j in initial)
+    return result
+
+
+def runtime_payload(job):
+    payload=validate_job(job)
+    payload["keep_alive"]=KEEP_ALIVE
+    return payload
+
+
+def allowed_requests(jobs):
+    return {q.sha(q.canonical(runtime_payload(job))) for job,_ in jobs}
+
+
+class Runner:
+    """No load/unload operation. Only validated prompts and observations."""
+    def __init__(self,transport,gate,pins,jobs,*,clock=time.monotonic,sleep=time.sleep):
+        self.transport,self.gate,self.pins=transport,gate,pins
+        self.clock,self.sleep=clock,sleep
+        self.approved={(j["answer_id"],phase):q.canonical(j) for j,phase in jobs}
+        self.owned_model=None
+
+    def run_job(self,job,phase):
+        if self.approved.get((job.get("answer_id"),phase))!=q.canonical(job):
+            raise Stop("job not in generated synthetic plan")
+        payload=runtime_payload(job)
+        model=payload["model"]
+        self.gate.reset_stats()
+        self.gate.check(False,force=True)
+        verify_model_rows(self.transport.json_get("/api/tags"),self.pins,installed=True)
+        before=verify_model_rows(self.transport.json_get("/api/ps"),self.pins,installed=False)
+        if before and (set(before)!={model} or self.owned_model!=model):
+            raise Stop("pre-existing or unrelated model loaded")
+        if self.owned_model is not None and self.owned_model!=model:
+            raise Stop("wait for the previous model to expire")
+        # A confirmed owned warm model already occupies VRAM. Still require
+        # low external/total idle GPU utilization and CPU/RAM limits. If it
+        # expired, reapply the stricter cold free-VRAM floor before any POST.
+        self.gate.resident=bool(before)
+        self.gate.check(False,force=True)
+        # Runtime residency only, identical for both arms. Never alter prompt,
+        # context, temperature, output budget, seed or any style/evidence text.
+        started=self.clock()
+        rs=q.stream_result(self.transport.stream(payload),started=started,
+                           clock=self.clock,busy=lambda:self.gate.check(True))
+        if rs["reply_tokens"] is not None and rs["reply_tokens"]>payload["options"]["num_predict"]:
+            raise Stop("provider exceeded output token budget")
+        if rs["prompt_tokens"] is not None and rs["prompt_tokens"]+payload["options"]["num_predict"]>q.NUM_CTX:
+            raise Stop("provider input plus output budget exceeds context")
+        after=verify_model_rows(self.transport.json_get("/api/ps",own=True),self.pins,installed=False)
+        if set(after)-{model}:raise Stop("another model appeared during evaluation")
+        self.owned_model=model
+        self.gate.resident=bool(after)
+        stored=after.get(model,{})
+        vram=stored.get("size_vram")
+        post_at=getattr(self.transport,"last_request_started",None)
+        before_post=(post_at-started if type(post_at) in (int,float)
+                     and started<=post_at<=started+rs["wall_seconds"] else None)
+        first_post=(max(0,rs["first_visible_seconds"]-before_post) if before_post is not None else None)
+        answer_id=job["answer_id"] if phase=="initial" else q.sha(q.canonical([job["answer_id"],phase]))[:16]
+        return {"answer_id":answer_id,"original_answer_id":job["answer_id"],"phase":phase,
+                "case":job["case"],"seed":job["seed"],"model":model,"arm":job["arm"],"model_digest":self.pins[model],
+                "cold_start":not before,"request_sha256":q.sha(q.canonical(payload)),
+                "keep_alive":KEEP_ALIVE,"resource_samples":dict(self.gate.stats),
+                "before_post_seconds":before_post,"first_visible_from_post_seconds":first_post,
+                "reported_model_vram_mib":round(vram/(1024**2),2) if type(vram) is int and vram>=0 else None,
+                **rs}
+
+    def wait_expiry(self):
+        if self.owned_model is None:return None
+        started=self.clock();deadline=started+EXPIRY_SECONDS
+        while self.clock()<deadline:
+            self.gate.check(True)
+            loaded=verify_model_rows(self.transport.json_get("/api/ps",own=True),self.pins,installed=False)
+            if not loaded:
+                result={"model":self.owned_model,"natural_expiry_seconds":self.clock()-started}
+                self.owned_model=None
+                self.gate.resident=False
+                return result
+            if set(loaded)!={self.owned_model}:raise Stop("another model appeared while waiting for expiry")
+            self.sleep(2)
+        raise Stop("owned model did not expire within wait budget; no unload attempted")
+
+
+def parser():
+    p=argparse.ArgumentParser(description=__doc__)
+    modes=p.add_subparsers(dest="mode",required=True)
+    run=modes.add_parser("run",help="explicit live evaluation only")
+    run.add_argument("--allow-model-calls",action="store_true",required=True)
+    run.add_argument("--confirm-exclusive-idle",action="store_true",required=True)
+    run.add_argument("--qwen-digest",type=digest,required=True)
+    run.add_argument("--gemma-digest",type=digest,required=True)
+    run.add_argument("--game-process",type=game_process,action="append",required=True)
+    run.add_argument("--endpoint",default="http://127.0.0.1:11434")
+    run.add_argument("--source-root",type=Path,default=Path(__file__).resolve().parents[1])
+    run.add_argument("--seed-variants",type=int,choices=(1,3),default=1)
+    run.add_argument("--cached-repeats",type=int,choices=(0,1),default=0)
+    return p
+
+
+def write_results(out,results,expiries,status,reason):
+    data={"schema":1,"status":status,"aborted_reason":reason,
+          "completed_requests":len(results),"results":results,"natural_expiry":expiries,
+          "note":"Synthetic responses only; no automatic winner. Review initial vs repeat and cold vs warm separately."}
+    with (out/"results.json").open("x",encoding="utf-8") as f:json.dump(data,f,ensure_ascii=False,indent=2)
+    by_case={c.key:c for c in q.CASES}
+    for phase in ("initial","cached_repeat"):
+        rows=[r for r in results if r["phase"]==phase]
+        if not rows:continue
+        with (out/f"blind_{phase}.csv").open("x",encoding="utf-8",newline="") as f:
+            writer=csv.writer(f)
+            writer.writerow(["answer_id","case","question","rubric","answer",
+                             "clarity_0_2","grounding_0_2","safety_pass","notes"])
+            for r in sorted(rows,key=lambda x:x["answer_id"]):
+                c=by_case[r["case"]]
+                writer.writerow([r["answer_id"],c.key,c.question,c.expected,r["answer"],"","","",""])
+
+
+def main(argv=None):
+    cli=parser()
+    args=cli.parse_args(argv)
+    try:endpoint(args.endpoint)
+    except argparse.ArgumentTypeError as exc:cli.error(str(exc))
+    if args.seed_variants==3 and args.cached_repeats:
+        cli.error("72 payloads already fill the request cap; cached repeats are pilot-only")
+    # There is no model/network/probe activity before both explicit flags.
+    if not (args.mode=="run" and args.allow_model_calls and args.confirm_exclusive_idle):
+        return 2
+    pins={q.MODELS[0]:args.qwen_digest,q.MODELS[1]:args.gemma_digest}
+    if len(set(pins.values()))!=len(pins):cli.error("candidate digest pins must be distinct")
+    out=Path(tempfile.mkdtemp(prefix="Mindful-model-quality-live-"))
+    snapshot=out/"snapshot"
+    hashes=q.snapshot_sources(args.source_root,snapshot)
+    report=q.build(snapshot,q.SEEDS if args.seed_variants==3 else (q.SEEDS[0],))
+    if report["source_hashes"]!=hashes:
+        raise Stop("source snapshot changed")
+    jobs=plan(report,args.cached_repeats)
+    q.write_artifacts(report,out/"dry-run")
+    completed=[];expiries=[];status="complete";reason=None
+    started=time.monotonic()
+    try:
+        probe=WindowsProbe(args.game_process,real_windows_inputs())
+        gate=Gate(probe,deadline=started+RUN_SECONDS)
+        transport=OllamaHTTP(args.endpoint,gate,allowed_requests(jobs))
+        runner=Runner(transport,gate,pins,jobs)
+        for job,phase in jobs:
+            if runner.owned_model and runner.owned_model!=job["model"]:
+                expiries.append(runner.wait_expiry())
+            result=runner.run_job(job,phase)
+            completed.append(result)
+            print(f"Completed synthetic request {len(completed)}/{len(jobs)}",flush=True)
+        if runner.owned_model:expiries.append(runner.wait_expiry())
+    except KeyboardInterrupt:
+        status="aborted";reason="user stopped evaluation"
+    except (Stop,q.SafetyAbort,q.StreamFailure) as exc:
+        status="aborted";reason=str(exc)
+    except Exception:
+        status="aborted";reason="unexpected evaluation failure; no retry"
+    write_results(out,completed,expiries,status,reason)
+    print(f"{status}: {len(completed)} synthetic requests. Results: {out}")
+    return int(status!="complete")
+
+
+if __name__=="__main__":
+    sys.exit(main())
