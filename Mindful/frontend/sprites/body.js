@@ -43,6 +43,35 @@
   let drag = null, falling = false, fallVy = 0, fallFrom = 0;
   let treat = null, ball = null, lastNag = 0, lastZ = 0, lastSwitches = null, lastSwitchEmote = 0;
   let last = now();
+  let hostNear = false, sensePending = false, senseAgain = false, senseTimer = null;
+  let visualUntil = 0, senseEpoch = 0;
+
+  // Keep the responsive native-rate path for interaction and motion. Quiet
+  // body updates use actual elapsed time at roughly 30 Hz; the engine's own
+  // position loop remains unchanged.
+  function activeBody(t) {
+    return hostNear || barPinned || !!(host && host._down) || !!drag || falling || roamTarget != null ||
+      !!treat || !!ball || jy > 0 || jvy > 0 || t - wobbleAt < 1200 || t - squashAt < 260 ||
+      (localMouse && t - localMouse.at < 1500) || t < visualUntil || t < blinkUntil || t < happyUntil || t < startledUntil || t < eatUntil || isThinking() ||
+      (typeof chatPanelOpen !== 'undefined' && chatPanelOpen) ||
+      (engine && engine.state !== 'idle' && engine.state !== 'sleeping');
+  }
+
+  function senseDelay() {
+    if (document.hidden) return 1500;
+    return !sense || activeBody(now()) || document.querySelector('.modal-overlay.active') ? 300 : 800;
+  }
+
+  function scheduleSense(delay) {
+    clearTimeout(senseTimer);
+    senseTimer = setTimeout(pollSense, delay);
+  }
+
+  function wakeSense() {
+    clearTimeout(senseTimer);
+    if (sensePending) { senseAgain = true; return; }
+    pollSense();
+  }
 
   // ── Styles ────────────────────────────────────────────────────────────────
   const CSS = `
@@ -243,6 +272,7 @@
 
   // ── Little effects ────────────────────────────────────────────────────────
   function emote(glyph) {
+    visualUntil = Math.max(visualUntil, now() + 1350);
     const el = document.createElement('span');
     el.className = 'mf-emote';
     el.textContent = glyph;
@@ -254,6 +284,7 @@
 
   let noticeTimer = null;
   function notice(text, ms) {
+    visualUntil = Math.max(visualUntil, now() + (ms || 3500));
     noticeEl.textContent = text;
     noticeEl.style.left = clamp(engine.x + SPRITE / 2, 70, window.innerWidth - 70) + 'px';
     noticeEl.style.display = 'block';
@@ -321,9 +352,10 @@
     // The pet and its care bar are separate islands on the desktop. Keep the
     // bar up for a moment, so the cursor can cross the gap between them.
     let leaving = null;
-    host.addEventListener('pointerenter', () => { clearTimeout(leaving); host.classList.add('near'); });
-    host.addEventListener('pointerleave', () => { clearTimeout(leaving); leaving = setTimeout(() => host.classList.remove('near'), 900); });
+    host.addEventListener('pointerenter', () => { hostNear = true; clearTimeout(leaving); host.classList.add('near'); wakeSense(); });
+    host.addEventListener('pointerleave', () => { clearTimeout(leaving); leaving = setTimeout(() => { hostNear = false; host.classList.remove('near'); }, 900); });
     host.addEventListener('pointerdown', (e) => {
+      wakeSense();
       if (e.button !== 0 || e.target.closest('#care-bar')) return;
       drag = null;
       if (canRoam()) {
@@ -631,8 +663,11 @@
   }
 
   function pollSense() {
-    fitOverlays();
-    fetch('/api/pet/sense').then((r) => r.json()).then((s) => {
+    if (sensePending) return;
+    sensePending = true;
+    const epoch = senseEpoch;
+    return Promise.resolve().then(() => { fitOverlays(); return fetch('/api/pet/sense'); }).then((r) => r.json()).then((s) => {
+      if (epoch !== senseEpoch) return; // geometry from before a resize or visibility transition is stale
       sense = s;
       if (s.shaped === false) lastShape = '';      // the window was made anew: send the outline again, also when the pet sits still
       if (s.window) {
@@ -651,7 +686,12 @@
         if (!pageSleeping) engine.setState(window.MINDFUL_SPRITE_STATES.IDLE);
         happyUntil = now() + 2500; hop(5); emote('!');
       }
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => {
+      sensePending = false;
+      const delay = senseAgain ? 0 : senseDelay();
+      senseAgain = false;
+      scheduleSense(delay);
+    });
   }
 
   function stepGaze(dt) {
@@ -718,13 +758,17 @@
   }
 
   function frame(t) {
+    requestAnimationFrame(frame);
+    if (document.hidden) { last = t; return; }
+    // Small jitter margin handles 60 Hz frame timestamps without dropping
+    // to 20 Hz. Active updates still use every native refresh.
+    if (!activeBody(t) && t - last < 31.5) return;
     const dt = clamp((t - last) / 1000, 0, 0.1); last = t;
     refreshRig();
     stepGaze(dt); stepRoam(t, dt); stepTreat(t, dt); stepBall(t, dt); stepMood(t);
     stepSoma(t, dt);
     applyRig(t, dt);
     reportShape(t);
-    requestAnimationFrame(frame);
   }
 
   // ── "What I know about you" block in the growth panel ─────────────────────
@@ -853,6 +897,13 @@
   }
 
   // ── Boot ──────────────────────────────────────────────────────────────────
+  function onVisibility() {
+    last = now();
+    engine.lastFrame = last; // avoid elapsed-time catch-up, without changing pause ownership
+    senseEpoch++;
+    if (!document.hidden) { lastShape = ''; wakeSense(); }
+  }
+
   function init(opts) {
     engine = opts.engine; host = opts.host; layer = host.parentElement;
     host.style.width = SPRITE + 'px'; host.style.height = Math.round(SPRITE * 1.1) + 'px';
@@ -866,7 +917,9 @@
     pollNeeds(); pollGrowth(); pollSense();
     setInterval(pollNeeds, 20000);
     setInterval(pollGrowth, 60000);
-    setInterval(pollSense, 300);
+    window.addEventListener('resize', () => { senseEpoch++; lastShape = ''; wakeSense(); });
+    document.addEventListener('visibilitychange', onVisibility);
+    if (document.hidden) onVisibility();
     const gt = $('growth-toggle');
     if (gt) gt.addEventListener('click', () => setTimeout(renderKnow, 50));
     requestAnimationFrame(frame);

@@ -12,7 +12,7 @@ function page() {
   const p = {
     window: { innerWidth: 4, innerHeight: 3, devicePixelRatio: 1 }, rigSvg: {}, inApp: () => true, trackHead() {}, paintPet() {}, paintUi() {},
     expression: () => 'neutral', headV: { x: 0, y: 0 }, LEAD_MS: 40, shapeBusy: false, lastShape: '', lastShapeAt: 0, cutCtx: null,
-    fitOverlays() {}, sense: null, win: null, floorY: null, lastSwitches: null, asleep: false, ball: null, treat: null,
+    fitOverlays() {}, senseEpoch: 0, sensePending: false, senseAgain: false, senseDelay: () => 800, scheduleSense() {}, sense: null, win: null, floorY: null, lastSwitches: null, asleep: false, ball: null, treat: null,
     time: 0, now: () => p.time, sent: [], works: true, answer: null,
     post: (url, body) => { p.sent.push([url, body]); return Promise.resolve({ ok: true, json: () => Promise.resolve({ ok: p.works }) }).then((r) => r.json()); },
     fetch: () => Promise.resolve({ json: () => Promise.resolve(p.answer) }),

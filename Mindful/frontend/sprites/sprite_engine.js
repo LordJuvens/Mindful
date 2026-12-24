@@ -217,6 +217,8 @@
 
     _rafTick(now) {
       if (!this._running) return;
+      // Visibility is an independent hold; never toggle the caller's pause state.
+      if (document.hidden) { this.lastFrame = now; requestAnimationFrame(this._rafTick); return; }
       const dt = Math.max(0, Math.min(0.1, (now - this.lastFrame) / 1000));
       this.lastFrame = now;
 

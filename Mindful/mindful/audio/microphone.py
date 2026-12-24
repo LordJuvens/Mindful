@@ -26,6 +26,7 @@ chat input with the transcribed text, auto-sending after a short delay.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import threading
 import time
@@ -104,6 +105,9 @@ class Microphone:
         # API / frontend can tell the user WHY recording failed instead of
         # the UI silently doing nothing. Cleared on every successful start.
         self._last_error: Optional[str] = None
+        # Only deliberate activation verifies native imports. Presence alone is
+        # unverified; remember import outcomes until the next deliberate retry.
+        self._dependency_imports: dict[str, str] = {}
 
         # Hotkey listener.
         self._hotkey_listener = None
@@ -112,41 +116,45 @@ class Microphone:
     # ── Availability helpers ──────────────────────────────────────────────────
 
     @staticmethod
-    def is_sounddevice_available() -> bool:
+    def _package_present(name: str) -> bool:
+        """Probe a top-level module's presence without importing its runtime."""
         try:
-            import sounddevice  # noqa: F401
-            return True
+            return importlib.util.find_spec(name) is not None
         except Exception:
             return False
+
+    @staticmethod
+    def is_sounddevice_available() -> bool:
+        return Microphone._package_present("sounddevice")
 
     @staticmethod
     def is_whisper_available() -> bool:
-        try:
-            import faster_whisper  # noqa: F401
-            return True
-        except Exception:
-            return False
+        return Microphone._package_present("faster_whisper")
 
     @staticmethod
     def is_pynput_available() -> bool:
-        try:
-            import pynput  # noqa: F401
-            return True
-        except Exception:
-            return False
+        return Microphone._package_present("pynput")
 
     def capabilities(self) -> dict:
-        """Return which subsystems are usable right now, plus a diagnostic
-        message if the last start_recording attempt failed.
+        """Report package presence or actual import results, without imports.
 
-        The API surfaces this to the frontend so the mic button can show
-        a specific reason ("install sounddevice", "Windows blocked mic
-        access", etc.) instead of silently doing nothing.
+        Existing booleans remain usable for deciding which controls to show.
+        An installed package is only a potential capability until deliberate
+        activation successfully imports it. Device/model availability is
+        still checked by actual use, with diagnostics in last_error.
         """
+        probes = {"sounddevice": self.is_sounddevice_available,
+                  "whisper": self.is_whisper_available,
+                  "pynput": self.is_pynput_available}
+        availability = {}
+        for name, present in probes.items():
+            known = self._dependency_imports.get(name)
+            availability[name] = known if known is not None else (
+                "present_unverified" if present() else "missing")
         return {
-            "sounddevice": self.is_sounddevice_available(),
-            "whisper":     self.is_whisper_available(),
-            "pynput":      self.is_pynput_available(),
+            **{name: status in ("present_unverified", "import_verified")
+               for name, status in availability.items()},
+            "dependency_status": availability,
             "recording":   self._recording,
             "model_size":  self._model_size,
             "hotkey":      self._hotkey,
@@ -165,8 +173,11 @@ class Microphone:
                 return self._model
             try:
                 from faster_whisper import WhisperModel  # type: ignore
+                self._dependency_imports["whisper"] = "import_verified"
             except Exception as e:
-                print(f"[mic] faster-whisper not installed: {e}")
+                self._dependency_imports["whisper"] = "import_failed"
+                self._last_error = f"Whisper runtime unavailable: {e}"
+                print(f"[mic] {self._last_error}")
                 return None
             try:
                 print(f"[mic] Loading Whisper '{self._model_size}' "
@@ -179,7 +190,8 @@ class Microphone:
                 )
                 print(f"[mic] Whisper ready in {time.time() - t0:.1f}s")
             except Exception as e:
-                print(f"[mic] Whisper load error: {e}")
+                self._last_error = f"Whisper model load failed: {e}"
+                print(f"[mic] {self._last_error}")
                 self._model = None
             return self._model
 
@@ -194,11 +206,16 @@ class Microphone:
         with self._capture_lock:
             if self._recording:
                 return True
+            attempting_sounddevice = False
             try:
                 import numpy as np  # noqa: F401
+                attempting_sounddevice = True
                 import sounddevice as sd  # type: ignore
+                self._dependency_imports["sounddevice"] = "import_verified"
             except Exception as e:
-                msg = f"Audio library missing ({e}). `pip install sounddevice numpy`."
+                if attempting_sounddevice:
+                    self._dependency_imports["sounddevice"] = "import_failed"
+                msg = f"Audio library missing or failed to load ({e}). `pip install sounddevice numpy`."
                 print(f"[mic] {msg}")
                 self._last_error = msg
                 return False
@@ -299,13 +316,15 @@ class Microphone:
         try:
             import numpy as np
         except Exception as e:
-            print(f"[mic] numpy unavailable: {e}")
+            self._last_error = f"Transcription runtime unavailable: {e}"
+            print(f"[mic] {self._last_error}")
             return
 
         try:
             audio = np.concatenate(frames, axis=0).flatten().astype("float32")
         except Exception as e:
-            print(f"[mic] frame concat error: {e}")
+            self._last_error = f"Audio preparation failed: {e}"
+            print(f"[mic] {self._last_error}")
             return
 
         model = self._load_model()
@@ -322,7 +341,8 @@ class Microphone:
             )
             text = " ".join(seg.text.strip() for seg in segments).strip()
         except Exception as e:
-            print(f"[mic] transcription error: {e}")
+            self._last_error = f"Transcription failed: {e}"
+            print(f"[mic] {self._last_error}")
             return
 
         if not text:
@@ -358,7 +378,9 @@ class Microphone:
             return True
         try:
             from pynput import keyboard  # type: ignore
+            self._dependency_imports["pynput"] = "import_verified"
         except Exception as e:
+            self._dependency_imports["pynput"] = "import_failed"
             print(f"[mic] pynput unavailable: {e}")
             return False
 
