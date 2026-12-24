@@ -2,6 +2,8 @@
 import sys
 import json
 import subprocess
+import inspect
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 from pathlib import Path
@@ -73,6 +75,29 @@ class ExtendedScenario(unittest.TestCase):
                 extended.ask("year","synthetic",1,progress,measure_days=extended.DAYS)
         self.assertEqual(set(progress["days"]),{"0","30"})
         self.assertEqual(progress["guard-verified workers"],[])
+    def test_main_wiring_exit_and_guard_metadata(self):
+        inspect.signature(extended.run).bind(extended.SIZES,10,420,(0,100),7,900,extended.BOUNDARY_DAYS,{})
+        progress = {}
+        with patch.object(extended.base.bench,"worker_env",return_value={}), patch.object(extended.subprocess,"run",return_value=SimpleNamespace(stdout='@@ {"result":true,"refused":[]}',stderr='',returncode=0)):
+            self.assertTrue(extended.ask("reopen","synthetic",1,progress))
+        self.assertEqual(progress["guard-verified workers"],["reopen"])
+        captured = []
+        def save(_, report):
+            captured.append(report)
+        def fake_run(sizes, queries, timeout, marks, seed, limit, measure_days, progress):
+            self.assertEqual((sizes,queries,timeout,measure_days), (extended.SIZES,10,420,extended.BOUNDARY_DAYS))
+            return {"days":{},"checks":[]},[],"first","extended"
+        with patch.object(extended.base.bench,"revision",return_value={}), patch.object(extended,"write_report",side_effect=save),patch.object(extended,"run",side_effect=fake_run):
+            self.assertEqual(extended.main(["--profile","boundary"]),0)
+        self.assertTrue(captured[-1]["complete"])
+        def fake_timeout(*args):
+            args[-1]["days"]={"0":{"disk":{},"search":{},"prompt":{}}}
+            raise subprocess.TimeoutExpired("year",420)
+        with patch.object(extended.base.bench,"revision",return_value={}), patch.object(extended,"write_report",side_effect=save),patch.object(extended,"run",side_effect=fake_timeout):
+            self.assertEqual(extended.main(["--profile","boundary"]),2)
+        self.assertFalse(captured[-1]["complete"])
+        self.assertFalse(captured[-1]["offline guard verdict complete"])
+        self.assertEqual(captured[-1]["last reported checkpoint"],0)
     def test_no_live_app_import(self):
         # Other tests may already have imported the live packages in this process.
         # Prove the same no-import contract in a fresh interpreter, after install.

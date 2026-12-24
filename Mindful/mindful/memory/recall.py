@@ -58,7 +58,7 @@ _STAMP = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}) ")
 _SPEAKERS = {"USER_STATED": "[user] ", "SYSTEM_INFERRED": "[companion] ", "INNER_MONOLOGUE": "[inner] "}      # as the bridge stores them
 
 TRIES = 3
-KEEP_BYTES = 16 * 1024 * 1024       # about 10,900 vectors of 384 numbers; the rest is decoded every time
+KEEP_BYTES = 48 * 1024 * 1024       # at most 32,768 vectors of 384 numbers; actual allocation follows active count
 BLOCK = 1024                        # vectors at once, of those that are not kept
 LARGEST = 1e15                      # in a real vector no number is above 1; this keeps every sum within 32 bits
 

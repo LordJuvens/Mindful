@@ -239,9 +239,10 @@ def ask(name, folder, timeout, progress, **options):
     answer = json.loads(lines[0][3:])
     if answer["refused"]:
         raise base.Broken("offline guard refused a worker operation")
+    progress.setdefault("guard-verified workers", []).append(name)
     return answer["result"]
 
-def run(sizes, queries, timeout, marks, seed, limit):
+def run(sizes, queries, timeout, marks, seed, limit, measure_days, progress):
     original_fingerprint = base.fingerprint(seed, sizes[:4])
     install()
     extended_fingerprint = base.fingerprint(seed, sizes)
