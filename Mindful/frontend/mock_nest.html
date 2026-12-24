@@ -1,0 +1,199 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Mindful mock nest</title>
+<meta http-equiv="Content-Security-Policy" content="connect-src 'none'">
+<!-- A pretend desktop, to try out how a companion could tidy up. Opens straight from
+     disk, no server needed, and no part of the app links to it. The folders are only
+     drawings. All rules are in visuals/mock_nest.js; this page draws and passes on. -->
+<style>
+body{margin:0;background:#1b1e29;color:#d6dbea;font:14px system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:10px 14px}
+header label{display:flex;gap:6px;align-items:center}
+button,select{background:#3a3f58;color:inherit;border:1px solid #555d80;border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,select:focus-visible,.tile:focus-visible{outline:3px solid #a99dff;outline-offset:2px}
+[hidden]{display:none!important}
+#say{padding:0 14px 10px;min-height:1.4em;margin:0}
+#say.bad{color:#ffc45e}
+#desk{position:relative;width:960px;height:480px;margin:0 14px;border-radius:14px;overflow:hidden;user-select:none;
+  background:radial-gradient(circle at 78% 18%,#fff3c4 0 26px,#fff3c422 27px 60px,transparent 61px),linear-gradient(#35406e,#7a6a9c 62%,#c98f8f 84%,#5d7f63 84.5%,#48664f)}
+#desk.off{filter:grayscale(1);opacity:.5}
+#desk>*{position:absolute;left:0;top:0}
+.tile{width:80px;height:80px;box-sizing:border-box;padding-top:58px;text-align:center;font-size:12px;color:#fff;text-shadow:0 1px 2px #000a;cursor:grab;touch-action:none;z-index:3}
+.tile::before,.tile::after{content:"";position:absolute;border-radius:7px;background:var(--c)}
+.tile::before{left:13px;top:9px;width:26px;height:14px;filter:brightness(.8)}
+.tile::after{left:11px;top:16px;width:58px;height:40px;box-shadow:inset 0 3px 0 #fff5,0 3px 6px #0005}
+.tile i{position:absolute;left:0;right:0;top:24px;z-index:1;font:20px/24px system-ui;color:#fffd}
+.tile.up{z-index:6;cursor:grabbing}
+.tile button{position:absolute;right:0;top:0;z-index:2;padding:0;width:26px;height:26px;border-radius:50%;font-size:13px;opacity:.55}
+.tile button[aria-pressed=true]{opacity:1;background:#e8503a;border-color:#ffd0c4}
+#pet{width:128px;height:128px;z-index:5;pointer-events:none}
+#pet svg{width:100%;height:100%;overflow:visible;display:block}
+#house,#site{width:320px;height:240px;pointer-events:none}
+#house{z-index:1}
+#site{box-sizing:border-box;border:2px dashed #fff6;border-radius:12px;z-index:1}
+.plank{width:80px;height:80px;z-index:2;pointer-events:none;box-sizing:border-box;border:3px solid #7a4f35;border-radius:6px;
+  background:repeating-linear-gradient(#b9815a 0 17px,#7a4f35 17px 19px)}
+footer{padding:12px 14px;color:#99a1bd;max-width:930px}
+</style>
+<header>
+  <button id="build">Let them build a house</button>
+  <button id="undo">Undo the tidying</button>
+  <label>Companion <select id="species"></select></label>
+  <label>Pretend a game is running
+    <select id="game"><option value="unknown">can't tell</option><option value="no">no</option><option value="yes">yes</option></select></label>
+  <button id="reload" hidden>Read it again</button>
+  <button id="reset" hidden>Start over, without pins</button>
+</header>
+<p id="say" role="status"></p>
+<div id="desk">
+  <div id="site" hidden></div>
+  <svg id="house" viewBox="0 0 320 240" hidden aria-hidden="true">
+    <rect x="236" y="6" width="26" height="50" rx="4" fill="#8d5a4a"/>
+    <rect x="70" y="72" width="180" height="168" fill="#f6dfb8"/>
+    <path d="M160 72V240M70 128H250M70 184H250" stroke="#e6c795" stroke-width="3"/>
+    <path d="M4 82Q-2 76 6 70L148 6q12-6 24 0L314 70q8 6 2 12z" fill="#c9574c"/>
+    <path d="M30 70H290M74 50H246M118 30H202" stroke="#a8433c" stroke-width="4" stroke-linecap="round"/>
+    <path d="M160 62c-22-14-18-30-8-30 5 0 8 5 8 7 0-2 3-7 8-7 10 0 14 16-8 30z" fill="#ffe08a"/>
+    <path d="M78 240q82-20 164 0z" fill="#8b77c9"/>
+  </svg>
+  <div id="pet" aria-hidden="true"></div>
+</div>
+<footer>Everything here is made up: nothing on your real desktop is looked at or moved. Drag a folder, or select it and use the arrow keys.
+  Press its pin (or P) and nobody moves it, not even undo, until you take the pin off. The places and pins are kept in this browser for this page only.</footer>
+<script src="sprites/species.js"></script><script src="sprites/avatars.js"></script><script src="visuals/mock_nest.js"></script>
+<script>
+const $ = (id) => document.getElementById(id), CELL = 80, desk = $('desk'), Rig = MindfulRig, { COLS, ROWS } = MockNest;
+const SAY = {
+  idle: 'A quiet desktop.', building: 'Busy building.', waiting: 'Waiting until there is certainly no game and the page is visible.',
+  held: 'Waiting until you put the folder down.',
+  built: 'The house is done, and they moved in.', noroom: 'Nothing they may move, or no room for a house.',
+  pinned: 'Pinned. This one stays here.', unpinned: 'The pin is off.', moved: 'Moved.',
+  ispinned: 'That one is pinned. Take the pin off first.', taken: 'There is a folder there already.', outside: 'That is outside the desktop.',
+  undone: 'Everything they moved is back.', undonepart: 'Back, except what is pinned.', nothing: 'Nothing to undo.',
+  collision: 'Something lies where a folder has to go back to, so nothing was moved.', unknown: 'That does not exist.',
+  damaged: "What was kept can't be read, so it isn't known what is pinned. Nothing moves until you start over.",
+  storage: "It can't be stored, so nothing moves. The last change may not have been kept.",
+  changed: 'Another page changed this desktop. Read it again first.',
+};
+const LOOK = { books: ['#4f8fd6', '\u2261'], sketches: ['#d9824b', '\u270E'], music: ['#3f9d8a', '\u266A'], stars: ['#8b6fd1', '\u2605'] };
+const place = (el, x, y) => { el.style.transform = `translate(${(x * CELL).toFixed(1)}px,${(y * CELL).toFixed(1)}px)`; };
+
+const tiles = {};
+let drag = null, pet = null, before = null, shown = null;
+
+function makeTile(t) {
+  const el = document.createElement('div'), icon = document.createElement('i'), pin = document.createElement('button');
+  el.className = 'tile'; el.tabIndex = 0; el.style.setProperty('--c', LOOK[t.id][0]);
+  el.setAttribute('role', 'group'); el.setAttribute('aria-label', `${t.label}, a pretend folder`);
+  icon.textContent = LOOK[t.id][1]; icon.setAttribute('aria-hidden', 'true');
+  pin.textContent = '\u{1F4CC}'; pin.setAttribute('aria-label', `Pin ${t.label}`);
+  el.append(icon, t.label, pin);
+  const now = () => nest.view().tiles.find((x) => x.id === t.id);
+  pin.onclick = () => nest.pin(t.id, !now().pin);
+  el.onkeydown = (e) => {
+    const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (e.target !== el || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (step && !now().carried) { e.preventDefault(); nest.move(t.id, now().x + step[0], now().y + step[1]); }
+    else if (!e.repeat && (e.key === 'p' || e.key === 'P')) nest.pin(t.id, !now().pin);
+  };
+  // Holding a key down is one press, or the pin would go off again. Enter on a button too.
+  pin.onkeydown = (e) => { if (e.repeat) e.preventDefault(); };
+  el.onpointerdown = (e) => {
+    if (drag || e.target === pin || e.button !== 0 || now().pin || nest.view().problem) return;
+    const box = el.getBoundingClientRect();
+    drag = { id: t.id, dx: e.clientX - box.left, dy: e.clientY - box.top, x: null, y: null };
+    el.setPointerCapture(e.pointerId);
+    nest.hold(true);
+  };
+  const letGo = (put) => {
+    if (!drag || drag.id !== t.id) return;
+    const d = drag;
+    drag = null;
+    if (put && d.x !== null) nest.move(t.id, Math.round(d.x), Math.round(d.y));
+    nest.hold(false);
+    draw(nest.view());
+  };
+  el.onpointermove = (e) => {
+    if (!drag || drag.id !== t.id) return;
+    const box = desk.getBoundingClientRect();
+    drag.x = Math.max(0, Math.min(COLS - 1, (e.clientX - drag.dx - box.left) / CELL));
+    drag.y = Math.max(0, Math.min(ROWS - 1, (e.clientY - drag.dy - box.top) / CELL));
+    el.classList.add('up');
+    place(el, drag.x, drag.y);
+  };
+  el.onpointerup = () => letGo(true);
+  el.onpointercancel = el.onlostpointercapture = () => letGo(false);         // after a normal release there is nothing left to do
+  desk.append(el);
+  return { el, pin };
+}
+
+function pose(v) {
+  if (shown !== v.species) {
+    shown = v.species;
+    $('pet').innerHTML = MINDFUL_SPRITES[`${v.species}_s4`];
+    const svg = $('pet').querySelector('svg');
+    pet = { d: svg.dataset, rig: Rig.bind(svg), eyes: svg.querySelector('.rig-eyes'), lids: svg.querySelector('.rig-lids'), mouth: svg.querySelector('.rig-mouth'), body: svg.querySelector('.rig-body') };
+    before = null;
+  }
+  // Standing still it is one drawing, so the time doesn't matter then.
+  const t = v.moving ? performance.now() : 0, happy = v.mood === 'happy';
+  const dt = v.moving && before !== null ? Math.min(0.1, (t - before) / 1000) : null;
+  before = v.moving ? t : null;
+  Rig.apply(pet.rig, Rig.gesture(v.mood, t, !v.moving, v.species), dt, 0);
+  Rig.glow(pet.rig, v.house ? 0.6 : 0.35, Rig.MINT);
+  const e = +pet.d.er, y = +pet.d.ey;
+  if (pet.eyes) pet.eyes.style.display = happy ? 'none' : '';
+  if (pet.lids) {
+    pet.lids.style.display = happy ? '' : 'none';
+    pet.lids.setAttribute('d', [-1, 1].map((s) => `M${60 + s * pet.d.ex - e} ${y + 2} q${e} ${-e * 1.3} ${2 * e} 0`).join(' '));
+  }
+  if (pet.mouth) pet.mouth.setAttribute('d', Rig.mouthPath(pet.d.mouth, v.mood, +pet.d.my, t));
+  if (pet.body) pet.body.setAttribute('transform', v.moving ? `translate(0 ${(-5 * Math.abs(Math.sin(t / 150))).toFixed(1)})` : '');
+  place($('pet'), v.at.x - 0.8, v.at.y - 1.6);
+}
+
+function draw(v) {
+  $('say').textContent = SAY[v.note] || '';
+  $('say').className = v.problem ? 'bad' : '';
+  desk.classList.toggle('off', !!v.problem);
+  $('build').disabled = $('species').disabled = !!v.problem;
+  $('undo').disabled = !v.canUndo;
+  $('reload').hidden = v.problem !== 'storage' && v.problem !== 'changed';
+  $('reset').hidden = v.problem !== 'damaged';
+  $('species').value = v.species;
+  v.tiles.forEach((t) => {
+    const { el, pin } = tiles[t.id] || (tiles[t.id] = makeTile(t));
+    pin.setAttribute('aria-pressed', t.pin);
+    if (drag && drag.id === t.id && drag.x !== null) return;        // the owner has it in hand
+    el.classList.toggle('up', t.carried);
+    place(el, t.x, t.y);
+  });
+  // An <svg> has no .hidden of its own, so the attribute it is.
+  [['house', v.house], ['site', v.house ? null : v.site]].forEach(([id, h]) => { $(id).toggleAttribute('hidden', !h); if (h) place($(id), h.x, h.y); });
+  desk.querySelectorAll('.plank').forEach((p) => p.remove());
+  v.planks.forEach(([x, y]) => { const p = document.createElement('div'); p.className = 'plank'; place(p, x, y); desk.append(p); });
+  pose(v);
+}
+
+MINDFUL_CREATURES.species.forEach((s) => $('species').add(new Option(MINDFUL_SPECIES_META[s].label, s)));
+$('game').value = 'unknown';              // a browser may bring back what was chosen before
+const nest = MockNest.createNest({
+  // Through functions, because a browser can refuse even to look at localStorage.
+  store: { getItem: (k) => localStorage.getItem(k), setItem: (k, text) => localStorage.setItem(k, text) },
+  species: Array.from(MINDFUL_CREATURES.species),
+  gaming: () => $('game').value,
+  hidden: () => document.hidden,
+  now: () => performance.now(),
+  frame: (f) => requestAnimationFrame(f),
+  cancelFrame: (n) => cancelAnimationFrame(n),
+  draw,
+});
+$('build').onclick = () => nest.build();
+$('undo').onclick = () => nest.undo();
+$('reload').onclick = () => nest.reload();
+$('reset').onclick = () => nest.reset();
+$('species').onchange = (e) => nest.setSpecies(e.target.value);
+$('game').onchange = () => nest.look();
+document.addEventListener('visibilitychange', () => nest.look());
+draw(nest.view());
+</script>
+</html>
