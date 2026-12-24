@@ -12,8 +12,9 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
 import model_quality as q
@@ -22,6 +23,13 @@ import model_quality_live as live
 PINS={q.MODELS[0]:"a"*64,q.MODELS[1]:"b"*64}
 GOOD_TAGS=[{"name":m,"digest":v,"size":1000} for m,v in PINS.items()]
 SAFE=live.Resources(12,8192,5,7000,2,0)
+TERMINAL=live.Foreground("Terminal","pwsh.exe",False,40,4.0)
+CHROME=live.Foreground("Chrome_WidgetWin_1","chrome.exe",False,30,3.0)
+
+
+def programs(*fronts,also=()):
+    """An inventory that agrees, with these and some other names."""
+    return live.Inventory([*(f.name for f in fronts),*also],frozenset((f.pid,f.started,f.name.casefold()) for f in fronts))
 
 
 class InputsTest(unittest.TestCase):
@@ -80,6 +88,9 @@ class InputsTest(unittest.TestCase):
         self.assertIsNone(live.foreground_game_state(good,[None],watched))
         self.assertIsNone(live.foreground_game_state(None,[],watched))
         self.assertIs(live.foreground_game_state(("Progman","explorer.exe",False),[],watched),False)
+        for cls in live.SHELL_CLASSES:  # such a window of anything but Windows' own shell
+            for name in ("unknown.exe","pwsh.exe"):
+                self.assertIsNone(live.foreground_game_state((cls,name,False),[],watched))
 
     def test_gpu_counter_attribution_and_unknown_samples(self):
         self.assertEqual(live.parse_gpu("3, 7000\n7, 6200\n"),(7,6200))
@@ -97,17 +108,224 @@ class InputsTest(unittest.TestCase):
         with self.assertRaises(live.Stop):live.parse_engines(raw,lambda pid:None,True)
 
     def test_windows_probe_uses_fake_inputs_only(self):
-        inputs=live.ProbeInputs(lambda:("Terminal","pwsh.exe",False),
-            lambda:["explorer.exe","pwsh.exe"],lambda:12,lambda:8192,
+        inputs=live.ProbeInputs(lambda:TERMINAL,
+            lambda:programs(TERMINAL,also=["explorer.exe"]),lambda:12,lambda:8192,
             lambda:"5, 7000",lambda:'[{"Name":"pid_1_gpu","UtilizationPercentage":2}]',
             lambda pid:"desktop.exe")
         probe=live.WindowsProbe(["fictionalgame.exe"],inputs)
         self.assertIs(probe.game_state(),False)
         self.assertEqual(probe.resources(False),SAFE)
-        inputs.process_names=lambda:["fictionalgame.exe"]
+        inputs.inventory=lambda:programs(TERMINAL,also=["fictionalgame.exe"])
         self.assertIs(probe.game_state(),True)
         inputs.gpu=lambda:"unknown"
         with self.assertRaises(live.Stop):probe.resources(False)
+
+
+class BrowserTest(unittest.TestCase):
+    WATCHED={"fictionalgame.exe"}
+    VIDEO=("Chrome_WidgetWin_1","chrome.exe",False)
+
+    def state(self,foreground=VIDEO,names=("explorer.exe","chrome.exe"),browsers=("chrome.exe",)):
+        return live.foreground_game_state(foreground,list(names),self.WATCHED,frozenset(browsers))
+
+    def test_ordinary_browser_only_when_allowed(self):
+        self.assertIs(self.state(),False)
+        self.assertIsNone(self.state(browsers=()))
+        self.assertIsNone(self.state(browsers=("firefox.exe",)))
+        self.assertIs(self.state(("MozillaWindowClass","Firefox.exe",False),["firefox.exe"],["firefox.exe"]),False)
+        self.assertIs(self.state(("Chrome_WidgetWin_1","msedge.exe",False),["msedge.exe"],["msedge.exe"]),False)
+
+    def test_fullscreen_browser_still_blocks(self):
+        self.assertIs(self.state(("Chrome_WidgetWin_1","chrome.exe",True)),True)
+
+    def test_watched_game_behind_the_browser_blocks(self):
+        self.assertIs(self.state(names=("chrome.exe","FictionalGame.exe")),True)
+
+    def test_what_only_looks_like_a_browser(self):
+        self.assertIsNone(self.state(("UnityWndClass","chrome.exe",False)))
+        self.assertIsNone(self.state(names=("explorer.exe",)))  # in front, but not in the inventory
+        self.assertIsNone(self.state(("Chrome_WidgetWin_1","another.exe",False),["another.exe"],["another.exe"]))
+        with self.assertRaises(live.Stop):live.WindowsProbe(self.WATCHED,None,["another.exe"])
+
+    def test_unlisted_background_game_is_a_known_miss(self):
+        """Not a feature: only the resource limits and the owner's word cover this."""
+        self.assertIs(self.state(names=("chrome.exe","unlistedgame.exe")),False)
+
+    def test_browser_does_not_relax_the_gpu_limit(self):
+        inputs=live.ProbeInputs(lambda:CHROME,lambda:programs(CHROME),lambda:12,lambda:8192,lambda:"30, 7000",
+            lambda:'[{"Name":"pid_1_gpu","UtilizationPercentage":30}]',lambda pid:"chrome.exe")
+        probe=live.WindowsProbe(self.WATCHED,inputs,["chrome.exe"])
+        self.assertIs(probe.game_state(),False)
+        with self.assertRaises(live.Stop):live.Gate(probe).check()
+
+    def probe(self,fronts,inventories):
+        """Each is given out in turn; the last one stays."""
+        def turn(values):
+            values=list(values)
+            return lambda:values.pop(0) if len(values)>1 else values[0]
+        return live.WindowsProbe(self.WATCHED,live.ProbeInputs(turn(fronts),turn(inventories),*[None]*5),["chrome.exe"])
+
+    def test_exactly_the_process_in_front_has_to_be_in_the_inventory(self):
+        other=replace(CHROME,pid=31)
+        self.assertIs(self.probe([CHROME],[programs(CHROME,other)]).game_state(),False)
+        for about,there in (("another Chrome",other),("PID reused by another Chrome",replace(CHROME,started=9.0)),
+                            ("PID reused by something else",replace(CHROME,name="another.exe"))):
+            with self.subTest(about=about):
+                self.assertIsNone(self.probe([CHROME],[programs(there,also=["chrome.exe"])]).game_state())
+        self.assertIsNone(self.probe([CHROME],[live.Inventory(["chrome.exe"],None)]).game_state())
+        self.assertIsNone(self.probe([None],[programs(CHROME)]).game_state())
+
+    def test_front_that_changes_during_the_inventory(self):
+        both=programs(CHROME,TERMINAL)
+        self.assertIsNone(self.probe([CHROME,TERMINAL]*3,[both]).game_state())
+        self.assertIsNone(self.probe([CHROME,None]*3,[both]).game_state())
+        self.assertIs(self.probe([CHROME,TERMINAL,TERMINAL],[both]).game_state(),False)  # the second try agrees
+
+    def test_a_game_in_a_discarded_try_still_counts(self):
+        game=live.Inventory(["chrome.exe","FictionalGame.exe"],None)
+        self.assertIs(self.probe([CHROME],[game,programs(CHROME)]).game_state(),True)
+        for front in (live.Foreground("Game","fictionalgame.exe",False,50,5.0),live.Foreground("Game","unlisted.exe",True,50,5.0)):
+            self.assertIs(self.probe([CHROME,front,CHROME],[programs(CHROME)]).game_state(),True)
+
+    def test_a_game_that_left_while_the_front_was_read_still_counts(self):
+        """Everything after it is fine, so nothing else would tell."""
+        for game in (live.Foreground("Game","fictionalgame.exe",False,50,5.0,stable=False),
+                     live.Foreground("Game","unlisted.exe",True,50,5.0,stable=False),
+                     live.Foreground("Game","",True,0,0.0,stable=False),
+                     replace(CHROME,stable=False,later="FictionalGame.exe")):
+            for fronts in ([game,CHROME],[CHROME,game,CHROME]):
+                with self.subTest(game=game,fronts=len(fronts)):
+                    self.assertIs(self.probe(fronts,[programs(CHROME)]).game_state(),True)
+
+    def test_an_unstable_front_never_clears(self):
+        shaky=replace(CHROME,stable=False)
+        self.assertIsNone(self.probe([shaky],[programs(CHROME)]).game_state())
+        self.assertIs(self.probe([shaky,CHROME],[programs(CHROME)]).game_state(),False)  # the second try agrees
+
+    def test_only_known_browsers_on_the_command_line(self):
+        base=["run","--allow-model-calls","--confirm-exclusive-idle","--qwen-digest","a"*64,"--gemma-digest","b"*64,
+              "--game-process","fictionalgame.exe"]
+        self.assertEqual(live.parser().parse_args(base).allow_browser,[])
+        self.assertEqual(live.parser().parse_args([*base,"--allow-browser","Chrome.exe"]).allow_browser,["chrome.exe"])
+        for wrong in ("another.exe","chatgpt.exe","*",""):
+            with self.subTest(wrong=wrong),redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+                live.parser().parse_args([*base,"--allow-browser",wrong])
+
+
+class InventoryTest(unittest.TestCase):
+    NATIVE={0:"[System Process]",4:"System",8:"Memory Compression",20:"protected.exe",30:"chrome.exe"}
+    ROWS=[(0,"System Idle Process",0.0),(4,"System",1.0),(8,"MemCompression",1.0),(20,None,None),(30,"chrome.exe",3.0)]
+
+    def test_unreadable_name_comes_from_the_native_inventory(self):
+        for unreadable in (None,""):
+            rows=[(p,unreadable if p==20 else n,s) for p,n,s in self.ROWS]
+            seen=live.merge_inventory(self.NATIVE,rows,dict(self.NATIVE));names=seen.names
+            self.assertIn("protected.exe",names)
+            self.assertIn((30,3.0,"chrome.exe"),seen.identities)
+            self.assertNotIn(20,{pid for pid,_,_ in seen.identities})  # a name alone is no identity
+            self.assertIs(live.foreground_game_state(("Terminal","pwsh.exe",False),names,{"fictionalgame.exe"}),False)
+            self.assertIs(live.foreground_game_state(("Terminal","pwsh.exe",False),names,{"protected.exe"}),True)
+
+    def test_any_disagreement_is_unknown(self):
+        native=self.NATIVE;less={p:n for p,n in native.items() if p!=20}
+        for about,before,rows,after in (
+                ("only native knows it",native,self.ROWS[:3]+self.ROWS[4:],native),
+                ("only psutil knows it",less,self.ROWS,less),
+                ("it ended",native,self.ROWS,less),
+                ("it began",less,self.ROWS,native),
+                ("PID reused, name unreadable",native,self.ROWS,{**native,20:"fictionalgame.exe"}),
+                ("PID reused, old name kept",{**native,30:"fictionalgame.exe"},self.ROWS,{**native,30:"fictionalgame.exe"}),
+                ("alias of something else",{**native,8:"fictionalgame.exe"},self.ROWS,{**native,8:"fictionalgame.exe"}),
+                ("no native name",{**native,20:""},self.ROWS,{**native,20:""}),
+                ("name of another type",native,[*self.ROWS[:4],(30,5,3.0)],native),
+                ("PID twice",native,[*self.ROWS,(30,"chrome.exe",3.0)],native),
+                ("nothing",{},[],{})):
+            with self.subTest(about=about):
+                seen=live.merge_inventory(before,rows,after)
+                self.assertIsNone(seen.identities)
+                for look in (before,after):  # but no name is lost
+                    self.assertLessEqual({n for n in look.values() if n},set(seen.names))
+
+    def test_a_short_race_is_looked_at_again_but_not_forever(self):
+        less={p:n for p,n in self.NATIVE.items() if p!=20}
+        race=live.merge_inventory(self.NATIVE,self.ROWS,less);good=live.merge_inventory(self.NATIVE,self.ROWS,self.NATIVE)
+        calls=[]
+        def state(looks):
+            calls.clear()
+            def look():
+                calls.append(1);return looks[min(len(calls),len(looks))-1]
+            return live.WindowsProbe({"fictionalgame.exe"},live.ProbeInputs(lambda:CHROME,look,*[None]*5),["chrome.exe"]).game_state()
+        self.assertIs(state([race,good]),False);self.assertEqual(len(calls),2)
+        self.assertIsNone(state([race]));self.assertEqual(len(calls),live.INVENTORY_TRIES)
+
+    class Kernel:
+        """Toolhelp32 with made-up processes."""
+        def __init__(self,rows,handle=7):self.rows,self.handle,self.closed=list(rows),handle,[]
+        def CreateToolhelp32Snapshot(self,flags,pid):
+            assert (flags,pid)==(2,0)
+            return self.handle
+        def Process32FirstW(self,handle,ref):
+            entry=ref._obj
+            assert handle==self.handle and entry.dwSize==live.ctypes.sizeof(live.ProcessEntry)
+            if not self.rows:return 0
+            entry.th32ProcessID,entry.szExeFile=self.rows.pop(0)
+            return 1
+        Process32NextW=Process32FirstW
+        def CloseHandle(self,handle):self.closed.append(handle)
+
+    def test_native_snapshot(self):
+        kernel=self.Kernel(self.NATIVE.items())
+        self.assertEqual(live.read_toolhelp(kernel,lambda:18),self.NATIVE)
+        self.assertEqual(kernel.closed,[7])
+        for rows,error in ((self.NATIVE.items(),5),([],18),([(4,"System"),(4,"x.exe")],18),([(4,"")],18)):
+            kernel=self.Kernel(rows)
+            with self.subTest(rows=rows,error=error),self.assertRaises(live.Stop):
+                live.read_toolhelp(kernel,lambda:error)
+            self.assertEqual(kernel.closed,[7])
+        for handle in (None,0,live.ctypes.c_void_p(-1).value):
+            kernel=self.Kernel(self.NATIVE.items(),handle)
+            with self.assertRaises(live.Stop):live.read_toolhelp(kernel,lambda:18)
+            self.assertEqual(kernel.closed,[])
+
+    def test_native_layout_on_64_bit(self):
+        if live.ctypes.sizeof(live.ctypes.c_void_p)!=8:self.skipTest("64-bit only")
+        self.assertEqual((live.ctypes.sizeof(live.ProcessEntry),live.ProcessEntry.szExeFile.offset),(568,44))
+
+    def front(self,cls="Chrome_WidgetWin_1",windows=(77,77),pids=(30,30),who=(("chrome.exe",3.0),("chrome.exe",3.0)),rect=(0,0,800,600),errors=()):
+        gui,api,process=MagicMock(),MagicMock(),MagicMock()
+        gui.GetForegroundWindow.side_effect=windows
+        gui.GetClassName.return_value=cls
+        gui.GetWindowRect.return_value=rect
+        api.GetMonitorInfo.return_value={"Monitor":(0,0,1920,1080)}
+        process.GetWindowThreadProcessId.side_effect=[(1,p) for p in pids]
+        found=live.read_foreground(gui,api,process,MagicMock(side_effect=who),errors)
+        gui.GetWindowText.assert_not_called()  # never a title
+        return found
+
+    def test_foreground_has_to_stay_the_same(self):
+        whole=(0,0,1920,1080);shell=(("explorer.exe",2.0),)*2
+        self.assertEqual(self.front(),CHROME)
+        self.assertEqual(self.front(rect=whole),replace(CHROME,fullscreen=True))
+        self.assertEqual(self.front(cls="Progman",who=shell,rect=whole),live.Foreground("Progman","explorer.exe",False,30,2.0))
+        self.assertIs(self.front(cls="Progman",rect=whole).fullscreen,True)  # the class alone excuses nothing
+        self.assertIsNone(self.front(windows=(0,)))
+        for change in ({"windows":(77,88)},{"windows":(77,0)},{"cls":"Progman","who":shell,"windows":(77,88)},
+                       {"pids":(30,31)},{"who":(("chrome.exe",3.0),("fictionalgame.exe",3.0))},
+                       {"who":(("chrome.exe",3.0),("chrome.exe",9.0))}):
+            with self.subTest(**change):self.assertIs(self.front(**change).stable,False)
+
+    def test_what_was_seen_before_a_change_or_error_is_kept(self):
+        whole=(0,0,1920,1080);game=("fictionalgame.exe",5.0)
+        left=self.front(cls="Game",who=(game,game),rect=whole,windows=(77,88))
+        self.assertEqual((left.name,left.fullscreen,left.stable),("fictionalgame.exe",True,False))
+        self.assertEqual(self.front(who=(("chrome.exe",3.0),game)).later,"fictionalgame.exe")
+        closed=self.front(cls="Game",who=(game,OSError("gone")),errors=OSError)
+        self.assertEqual((closed.name,closed.stable),("fictionalgame.exe",False))
+        nameless=self.front(cls="Game",who=(OSError("no access"),),rect=whole,errors=OSError)
+        self.assertEqual((nameless.name,nameless.fullscreen,nameless.stable),("",True,False))
+        shell=self.front(cls="Progman",who=(OSError("no access"),),rect=whole,errors=OSError)
+        self.assertEqual((shell.fullscreen,shell.stable),(False,False))
+        with self.assertRaises(ValueError):self.front(who=(ValueError("unexpected"),),errors=OSError)
 
 
 class Probe:
@@ -453,8 +671,8 @@ class RunnerTest(unittest.TestCase):
                 self.count+=1
                 yield {"message":{"content":"mock-only answer"},"done":True,
                        "prompt_eval_count":900,"eval_count":11}
-        inputs=live.ProbeInputs(lambda:("Terminal","pwsh.exe",False),
-            lambda:["explorer.exe"],lambda:12,lambda:8192,lambda:"5,7000",
+        inputs=live.ProbeInputs(lambda:TERMINAL,
+            lambda:programs(TERMINAL),lambda:12,lambda:8192,lambda:"5,7000",
             lambda:'[{"Name":"pid_1_gpu","UtilizationPercentage":2}]',lambda pid:"desktop.exe")
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)/"trial";out.mkdir()
@@ -474,6 +692,28 @@ class RunnerTest(unittest.TestCase):
             self.assertTrue(all(r["answer"]=="mock-only answer" for r in results["results"]))
             with (out/"blind_initial.csv").open(newline="",encoding="utf-8") as f:
                 self.assertEqual(len(list(csv.DictReader(f))),24)
+
+    def test_browser_flag_reaches_the_gate_and_the_report(self):
+        class FakeRunner:
+            owned_model=None
+            def __init__(self,transport,gate,pins,jobs):self.gate=gate
+            def run_job(self,job,phase):
+                self.gate.check(force=True)
+                return {"phase":"mock"}
+        inputs=live.ProbeInputs(lambda:CHROME,lambda:programs(CHROME),lambda:12,lambda:8192,lambda:"5,7000",
+            lambda:'[{"Name":"pid_1_gpu","UtilizationPercentage":2}]',lambda pid:"chrome.exe")
+        for flags,code,done in (([],1,0),(["--allow-browser","chrome.exe"],0,24)):
+            with self.subTest(flags=flags),tempfile.TemporaryDirectory() as tmp:
+                out=Path(tmp)/"trial";out.mkdir()
+                with patch.object(live,"real_windows_inputs",return_value=inputs), \
+                     patch.object(live,"OllamaHTTP"),patch.object(live,"Runner",FakeRunner), \
+                     patch.object(live.tempfile,"mkdtemp",return_value=str(out)), \
+                     patch.object(q,"build",return_value=self.report), redirect_stdout(io.StringIO()):
+                    self.assertEqual(live.main(["run","--allow-model-calls","--confirm-exclusive-idle",
+                        "--qwen-digest",PINS[q.MODELS[0]],"--gemma-digest",PINS[q.MODELS[1]],
+                        "--game-process","fictionalgame.exe","--source-root",str(self.snapshot),*flags]),code)
+                results=json.loads((out/"results.json").read_bytes())
+                self.assertEqual((results["completed_requests"],results["browser_allowed"]),(done,bool(flags)))
 
     def test_blind_initial_and_repeat_files_are_separate(self):
         plan=live.plan(self.report,1)

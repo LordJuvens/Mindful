@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import ctypes
 import http.client
 import json
 import math
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -56,6 +58,14 @@ VRAM_RUN_MIB = 256
 SAFE_FOREGROUND = frozenset(("explorer.exe","windowsterminal.exe","powershell.exe",
                              "pwsh.exe","cmd.exe","openconsole.exe"))
 SHELL_CLASSES = frozenset(("Progman","WorkerW","Shell_TrayWnd"))
+# Only with --allow-browser, one by one, and never fullscreen. The window class has
+# to fit too: a program that merely carries a browser's name is not enough.
+BROWSERS = {"chrome.exe":"Chrome_WidgetWin_1","msedge.exe":"Chrome_WidgetWin_1","firefox.exe":"MozillaWindowClass"}
+INVENTORY_TRIES = 3
+MAX_PROCESSES = 20_000
+# (Toolhelp32, psutil): two names for the same thing, not an exemption. Both are
+# still compared with the watched games.
+SAME_PROCESS = frozenset((("[system process]","system idle process"),("memory compression","memcompression")))
 OLLAMA_PROCESS_NAMES = frozenset(("ollama.exe","ollama_llama_server.exe","ollama_runner.exe"))
 
 
@@ -109,8 +119,113 @@ class Resources:
     gpu_own: float
 
 
-def foreground_game_state(foreground, process_names, watched):
-    """Unknown foreground/process enumeration is not evidence that no game runs."""
+class ProcessEntry(ctypes.Structure):
+    """PROCESSENTRY32W, as documented by Microsoft."""
+    _fields_=[("dwSize",wintypes.DWORD),("cntUsage",wintypes.DWORD),("th32ProcessID",wintypes.DWORD),
+              ("th32DefaultHeapID",ctypes.c_size_t),("th32ModuleID",wintypes.DWORD),("cntThreads",wintypes.DWORD),
+              ("th32ParentProcessID",wintypes.DWORD),("pcPriClassBase",wintypes.LONG),("dwFlags",wintypes.DWORD),
+              ("szExeFile",wintypes.WCHAR*260)]
+
+
+def read_toolhelp(kernel,last_error):
+    """{pid: name} of one Toolhelp32 snapshot. It needs no access to the processes
+    themselves, so protected ones have a name too. Anything odd raises."""
+    snapshot=kernel.CreateToolhelp32Snapshot(0x2,0)  # TH32CS_SNAPPROCESS
+    if snapshot in (None,0,ctypes.c_void_p(-1).value):
+        raise Stop("native process inventory unavailable")
+    try:
+        entry=ProcessEntry();entry.dwSize=ctypes.sizeof(ProcessEntry)
+        found={}
+        more=kernel.Process32FirstW(snapshot,ctypes.byref(entry))
+        while more:
+            pid,name=entry.th32ProcessID,entry.szExeFile
+            if pid in found or not name or len(found)>=MAX_PROCESSES:
+                raise Stop("native process inventory malformed")
+            found[pid]=name
+            more=kernel.Process32NextW(snapshot,ctypes.byref(entry))
+        if last_error()!=18 or not found:  # ERROR_NO_MORE_FILES: the only good end
+            raise Stop("native process inventory incomplete")
+        return found
+    finally:
+        kernel.CloseHandle(snapshot)
+
+
+@dataclass(frozen=True)
+class Inventory:
+    """names: every name seen in any of the looks, also when they don't agree, so
+    that a game is never lost with a discarded try. identities: (pid, started, name)
+    of all readable processes, or None when the looks don't agree on every PID."""
+    names: list
+    identities: frozenset | None
+
+
+@dataclass(frozen=True)
+class Foreground:
+    cls: str
+    name: str
+    fullscreen: bool
+    pid: int
+    started: float
+    stable: bool = True  # False: it changed or failed while reading. Then it can only be a reason to stop.
+    later: str = ""      # another name that the same PID had at the end
+
+
+def merge_inventory(before,rows,after):
+    """before/after: Toolhelp32 snapshots around rows, the (pid, name, started) of
+    psutil, where None or "" is an unreadable name. Such a name comes from Toolhelp32,
+    and only when both snapshots give the same. A PID that came, went or changed its
+    name meanwhile, or that only one side knows, makes everything unknown."""
+    names=[n for n in (*before.values(),*(row[1] for row in rows),*after.values()) if isinstance(n,str) and n]
+    unknown=Inventory(names,None)
+    pids=[row[0] for row in rows]
+    if not pids or len(set(pids))!=len(pids) or not before.keys()==after.keys()==set(pids):
+        return unknown
+    identities=set()
+    for pid,name,started in rows:
+        native=before[pid]
+        if not isinstance(native,str) or not native or not isinstance(after[pid],str) or native.casefold()!=after[pid].casefold():
+            return unknown
+        if name is not None and not isinstance(name,str):
+            return unknown
+        if name:
+            pair=(native.casefold(),name.casefold())
+            if pair[0]!=pair[1] and pair not in SAME_PROCESS:
+                return unknown
+            if type(started) in (int,float) and math.isfinite(started):
+                identities.add((pid,started,name.casefold()))
+    return Inventory(names,frozenset(identities))
+
+
+def read_foreground(gui,api,process,who,errors=()):
+    """None only without a window. It is stable when it was one and the same window
+    and process from beginning to end. Otherwise, also after one of these errors, it
+    still tells what was seen: a game that just left must not be forgotten.
+    who(pid) gives a name and starting time. Reads no title."""
+    hwnd=gui.GetForegroundWindow()
+    if not hwnd:return None
+    cls=name=later="";covers=stable=False;pid=0;started=0.0
+    try:
+        cls=gui.GetClassName(hwnd)
+        left,top,right,bottom=gui.GetWindowRect(hwnd)
+        mon=api.GetMonitorInfo(api.MonitorFromWindow(hwnd))["Monitor"]
+        covers=left<=mon[0] and top<=mon[1] and right>=mon[2] and bottom>=mon[3]
+        _,pid=process.GetWindowThreadProcessId(hwnd)
+        name,started=who(pid)
+        again=who(pid)
+        if again[0]!=name:later=again[0]
+        stable=(again==(name,started) and process.GetWindowThreadProcessId(hwnd)[1]==pid
+                and gui.GetForegroundWindow()==hwnd)
+    except errors:pass
+    # The desktop itself covers the screen too. Without a name it is no evidence yet.
+    full=covers and not (cls in SHELL_CLASSES and name.casefold() in ("","explorer.exe"))
+    return Foreground(cls,name,full,pid,started,stable,later)
+
+
+def foreground_game_state(foreground, process_names, watched, browsers=frozenset()):
+    """Unknown foreground/process enumeration is not evidence that no game runs.
+
+    browsers: those the owner allowed for this run. A game inside a browser can't
+    be told from a video; only the resource limits and the owner cover that."""
     if not isinstance(process_names,list) or any(not isinstance(n,str) or not n for n in process_names):
         return None
     if watched.intersection(n.casefold() for n in process_names):
@@ -118,16 +233,18 @@ def foreground_game_state(foreground, process_names, watched):
     if not isinstance(foreground,tuple) or len(foreground)!=3:
         return None
     cls,name,fullscreen=foreground
-    if not isinstance(cls,str):return None
-    if cls in SHELL_CLASSES:
-        return False
-    if type(fullscreen) is not bool or not isinstance(name,str):
+    if not isinstance(cls,str) or type(fullscreen) is not bool or not isinstance(name,str):
         return None
-    if fullscreen or name.casefold() in watched:
+    name=name.casefold()
+    if fullscreen or name in watched:
         return True
-    if name.casefold() not in SAFE_FOREGROUND:
-        return None
-    return False
+    if cls in SHELL_CLASSES and name!="explorer.exe":
+        return None  # only Windows' own shell has such a window
+    if name in SAFE_FOREGROUND:
+        return False
+    if name in browsers and BROWSERS.get(name)==cls and name in (n.casefold() for n in process_names):
+        return False
+    return None
 
 
 def parse_gpu(raw):
@@ -185,8 +302,8 @@ def parse_engines(raw,pid_name,own):
 
 @dataclass
 class ProbeInputs:
-    foreground: object
-    process_names: object
+    foreground: object  # gives a Foreground or None
+    inventory: object   # gives an Inventory
     cpu: object
     ram: object
     gpu: object
@@ -196,15 +313,32 @@ class ProbeInputs:
 
 class WindowsProbe:
     """All actual input dependencies are injected; tests supply fake samples."""
-    def __init__(self,watched,inputs):
+    def __init__(self,watched,inputs,browsers=()):
         self.watched=frozenset(watched)
+        self.browsers=frozenset(browsers)
         self.inputs=inputs
         if not self.watched:
             raise Stop("at least one watched game process is required")
+        if not self.browsers<=BROWSERS.keys():
+            raise Stop("only known browsers can be allowed")
 
     def game_state(self):
-        try:return foreground_game_state(self.inputs.foreground(),self.inputs.process_names(),self.watched)
-        except Exception:return None
+        """The same process in front before and after the inventory, and exactly that
+        one in it. Programs start and end all the time, so there are a few tries. Each
+        has to agree by itself, and a game seen in any of them counts."""
+        try:
+            for _ in range(INVENTORY_TRIES):
+                before=self.inputs.foreground();seen=self.inputs.inventory();after=self.inputs.foreground()
+                fronts=[f for f in (before,after) if f is not None]
+                if (self.watched.intersection(n.casefold() for n in (*seen.names,*(n for f in fronts for n in (f.name,f.later))))
+                        or any(f.fullscreen for f in fronts)):
+                    return True
+                if (before is None or before.stable is not True or before!=after or seen.identities is None
+                        or (before.pid,before.started,before.name.casefold()) not in seen.identities):
+                    continue
+                return foreground_game_state((before.cls,before.name,before.fullscreen),seen.names,self.watched,self.browsers)
+        except Exception:pass
+        return None
 
     def resources(self,own):
         try:
@@ -231,24 +365,38 @@ def real_windows_inputs():
         powershell=windows/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
         if not nvidia.is_file() or not powershell.is_file():
             raise OSError
-    except (ImportError,OSError,KeyError):
+        kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+        kernel.CreateToolhelp32Snapshot.argtypes=(wintypes.DWORD,wintypes.DWORD)
+        kernel.CreateToolhelp32Snapshot.restype=wintypes.HANDLE
+        for step in (kernel.Process32FirstW,kernel.Process32NextW):
+            step.argtypes=(wintypes.HANDLE,ctypes.POINTER(ProcessEntry));step.restype=wintypes.BOOL
+        kernel.CloseHandle.argtypes=(wintypes.HANDLE,);kernel.CloseHandle.restype=wintypes.BOOL
+    except (ImportError,OSError,KeyError,AttributeError):
         raise Stop("required Windows GPU/game probe dependencies unavailable") from None
 
-    def foreground():
-        hwnd=win32gui.GetForegroundWindow()
-        if not hwnd:return None
-        cls=win32gui.GetClassName(hwnd)
-        if cls in SHELL_CLASSES:return cls,"explorer.exe",False
-        _,pid=win32process.GetWindowThreadProcessId(hwnd)
-        name=psutil.Process(pid).name()
-        left,top,right,bottom=win32gui.GetWindowRect(hwnd)
-        mon=win32api.GetMonitorInfo(win32api.MonitorFromWindow(hwnd))["Monitor"]
-        full=left<=mon[0] and top<=mon[1] and right>=mon[2] and bottom>=mon[3]
-        return cls,name,full
+    def who(pid):
+        # A new Process each time: an old one, also in process_iter, keeps its name
+        # and starting time after the PID was reused.
+        process=psutil.Process(pid)
+        return process.name(),process.create_time()
 
-    def names():
+    def foreground():
+        # These errors: it just closed, or can't be read.
+        return read_foreground(win32gui,win32api,win32process,who,(win32gui.error,psutil.Error))
+
+    def rows():
+        found=[]
+        for pid in psutil.pids():
+            try:name,started=who(pid)
+            except psutil.NoSuchProcess:continue  # then the PIDs don't agree
+            except psutil.AccessDenied:name=started=None
+            found.append((pid,name,started))
+        return found
+
+    def inventory():
         # Keep names in memory only, never store them in any report.
-        return [p.info.get("name") for p in psutil.process_iter(["name"],ad_value=None)]
+        native=lambda:read_toolhelp(kernel,ctypes.get_last_error)
+        return merge_inventory(native(),rows(),native())
 
     def command(args):
         result=subprocess.run(args,capture_output=True,text=True,timeout=3,
@@ -258,7 +406,7 @@ def real_windows_inputs():
         return result.stdout
 
     return ProbeInputs(
-        foreground,names,lambda:psutil.cpu_percent(interval=0.15),
+        foreground,inventory,lambda:psutil.cpu_percent(interval=0.15),
         lambda:psutil.virtual_memory().available/(1024**2),
         lambda:command([str(nvidia),"--query-gpu=utilization.gpu,memory.free","--format=csv,noheader,nounits"]),
         lambda:command([str(powershell),"-NoProfile","-NonInteractive","-Command",
@@ -671,6 +819,8 @@ def parser():
     run.add_argument("--qwen-digest",type=digest,required=True)
     run.add_argument("--gemma-digest",type=digest,required=True)
     run.add_argument("--game-process",type=game_process,action="append",required=True)
+    run.add_argument("--allow-browser",type=str.casefold,choices=sorted(BROWSERS),action="append",default=[],
+                     help="this browser may be in front during this run, not fullscreen; all other checks stay")
     run.add_argument("--endpoint",default="http://127.0.0.1:11434")
     run.add_argument("--source-root",type=Path,default=Path(__file__).resolve().parents[1])
     run.add_argument("--seed-variants",type=int,choices=(1,3),default=1)
@@ -678,8 +828,8 @@ def parser():
     return p
 
 
-def write_results(out,results,expiries,status,reason):
-    data={"schema":1,"status":status,"aborted_reason":reason,
+def write_results(out,results,expiries,status,reason,browser_allowed=False):
+    data={"schema":1,"status":status,"aborted_reason":reason,"browser_allowed":browser_allowed,
           "completed_requests":len(results),"results":results,"natural_expiry":expiries,
           "note":"Synthetic responses only; no automatic winner. Review initial vs repeat and cold vs warm separately."}
     with (out/"results.json").open("x",encoding="utf-8") as f:json.dump(data,f,ensure_ascii=False,indent=2)
@@ -719,7 +869,7 @@ def main(argv=None):
     completed=[];expiries=[];status="complete";reason=None
     started=time.monotonic()
     try:
-        probe=WindowsProbe(args.game_process,real_windows_inputs())
+        probe=WindowsProbe(args.game_process,real_windows_inputs(),args.allow_browser)
         gate=Gate(probe,deadline=started+RUN_SECONDS)
         transport=OllamaHTTP(args.endpoint,gate,allowed_requests(jobs))
         runner=Runner(transport,gate,pins,jobs)
@@ -736,7 +886,7 @@ def main(argv=None):
         status="aborted";reason=str(exc)
     except Exception:
         status="aborted";reason="unexpected evaluation failure; no retry"
-    write_results(out,completed,expiries,status,reason)
+    write_results(out,completed,expiries,status,reason,bool(args.allow_browser))
     print(f"{status}: {len(completed)} synthetic requests. Results: {out}")
     return int(status!="complete")
 

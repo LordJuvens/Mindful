@@ -105,13 +105,22 @@ def _gpu_utilisation() -> int | None:
 def _find_fullscreen() -> str | None:
     """Name of a foreground window that covers its whole monitor, else None.
     Raises when that can't be found out."""
+    import win32gui
+
+    hwnd = win32gui.GetForegroundWindow()
+    if not hwnd:                    # while the front changes, or on the lock screen: it can be anything
+        raise OSError("no window is in front")
+    name = _fullscreen_name(hwnd)
+    if name is None and win32gui.GetForegroundWindow() != hwnd:
+        raise OSError("another window came in front meanwhile")
+    return name
+
+
+def _fullscreen_name(hwnd) -> str | None:
     import win32api
     import win32gui
     import win32process
 
-    hwnd = win32gui.GetForegroundWindow()
-    if not hwnd:
-        return None
     if win32gui.GetClassName(hwnd) in ("Progman", "WorkerW", "Shell_TrayWnd"):
         return None
     _, pid = win32process.GetWindowThreadProcessId(hwnd)
@@ -190,6 +199,9 @@ def surely_no_game() -> bool:
     util = _gpu_utilisation()
     if util is None or util >= UTIL_BUSY_PCT:
         return False
+    with _lock:
+        if _own_work_shows():           # begun while we measured
+            return False
     try:
         return not _find_fullscreen()       # last, because measuring the load can take seconds
     except Exception:

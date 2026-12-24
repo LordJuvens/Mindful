@@ -25,6 +25,7 @@ from mindful.skills import desktop_icons, tidy_nest  # noqa: E402
 from mindful.skills.registry import SkillManager  # noqa: E402
 
 URL = "http://localhost/api/generate"
+FIND_FULLSCREEN = gpu._find_fullscreen      # the real one; Base puts another in its place
 
 
 class Base(unittest.TestCase):
@@ -79,6 +80,106 @@ class Base(unittest.TestCase):
         """A call for the owner. True when it stayed off the card."""
         gpu.llm_post(URL, json={"model": "m", "prompt": "p"}, foreground=True)
         return self.post.call_args.kwargs["json"]["options"].get("num_gpu") == 0
+
+
+class WindowInFrontTest(Base):
+    """The real look at the window in front, at low load. Only Windows' answers are made up."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch(gpu, "_find_fullscreen", FIND_FULLSCREEN)
+        self.gui, self.api, self.process = MagicMock(), MagicMock(), MagicMock()
+        self.gui.GetForegroundWindow.return_value = 77
+        self.gui.GetClassName.return_value = "SomeWindow"
+        self.gui.GetWindowRect.return_value = (100, 100, 900, 700)
+        self.gui.GetWindowText.return_value = "Some Game"
+        self.api.GetMonitorInfo.return_value = {"Monitor": (0, 0, 1920, 1080)}
+        self.process.GetWindowThreadProcessId.return_value = (1, os.getpid() + 1)
+        modules = patch.dict(sys.modules, {"win32gui": self.gui, "win32api": self.api, "win32process": self.process})
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def not_known(self):
+        """Hands off the desktop and the files, but it may still think, as before."""
+        self.assertFalse(gpu.surely_no_game())
+        self.assertIsNone(gpu._fullscreen_foreground())
+        self.assertFalse(gpu.gaming())
+        self.assertFalse(gpu.gpu_busy())
+
+    def test_no_window_in_front_is_not_known(self):
+        self.gui.GetForegroundWindow.return_value = 0
+        self.not_known()
+        self.assertTrue(self.think())
+
+    def test_a_window_that_cannot_be_read_is_not_known(self):
+        for module, name in ((self.gui, "GetForegroundWindow"), (self.gui, "GetClassName"), (self.process, "GetWindowThreadProcessId"),
+                             (self.gui, "GetWindowRect"), (self.api, "MonitorFromWindow"), (self.api, "GetMonitorInfo")):
+            with self.subTest(name=name), patch.object(module, name, side_effect=OSError("gone")):
+                self.not_known()
+
+    def test_another_window_comes_in_front_meanwhile(self):
+        """Or none. Whatever the first one was: an ordinary window, the desktop or its own."""
+        for kind, pid in (("SomeWindow", os.getpid() + 1), ("Progman", os.getpid() + 1), ("SomeWindow", os.getpid())):
+            for later in (88, 0):
+                with self.subTest(kind=kind, pid=pid, later=later):
+                    self.gui.GetClassName.return_value = kind
+                    self.process.GetWindowThreadProcessId.return_value = (1, pid)
+                    self.gui.GetForegroundWindow.side_effect = [77, later]
+                    self.assertFalse(gpu.surely_no_game())
+                    self.gui.GetForegroundWindow.side_effect = [77, later]
+                    self.assertIsNone(gpu._fullscreen_foreground())      # as before
+
+    def test_a_fullscreen_window_that_just_left_still_counts(self):
+        self.fullscreen()
+        self.gui.GetForegroundWindow.side_effect = [77, 88]
+        self.assertEqual(gpu._fullscreen_foreground(), "Some Game")
+
+    def test_its_own_work_begins_while_the_load_is_measured(self):
+        """Also when it is over again by then."""
+        def begins():
+            gpu._inflight = 1
+            return 0
+
+        def begins_and_ends():
+            gpu._last_own_call_end = self.now
+            return 0
+
+        self.assertTrue(gpu.surely_no_game())
+        for measure in (begins, begins_and_ends):
+            with self.subTest(measure=measure.__name__), patch.object(gpu, "_gpu_utilisation", measure), \
+                    patch.object(gpu, "_inflight", 0), patch.object(gpu, "_last_own_call_end", 0.0):
+                self.assertFalse(gpu.surely_no_game())
+
+    def fullscreen(self):
+        self.gui.GetWindowRect.return_value = (0, 0, 1920, 1080)
+
+    def test_a_window_that_leaves_room(self):
+        self.assertTrue(gpu.surely_no_game())
+        self.assertFalse(gpu.gaming())
+
+    def test_windows_own_desktop_and_taskbar(self):
+        self.fullscreen()
+        for name in ("Progman", "WorkerW", "Shell_TrayWnd"):
+            with self.subTest(name=name):
+                self.gui.GetClassName.return_value = name
+                self.assertTrue(gpu.surely_no_game())
+                self.assertFalse(gpu.gaming())
+
+    def test_its_own_window(self):
+        self.fullscreen()
+        self.process.GetWindowThreadProcessId.return_value = (1, os.getpid())
+        self.assertTrue(gpu.surely_no_game())
+        self.assertFalse(gpu.gaming())
+
+    def test_a_fullscreen_window(self):
+        """Also one without a title."""
+        self.fullscreen()
+        for title, name in (("Some Game", "Some Game"), ("", "fullscreen app")):
+            with self.subTest(title=title):
+                self.gui.GetWindowText.return_value = title
+                self.assertFalse(gpu.surely_no_game())
+                self.assertEqual(gpu._fullscreen_foreground(), name)
+                self.assertTrue(gpu.gaming())
 
 
 class ModelTest(Base):
