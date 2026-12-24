@@ -80,6 +80,43 @@ class Unsupported(Exception):
     """Leave this one to MIND."""
 
 
+def _blake2b_bytes(text: bytes) -> bytes:
+    return hashlib.blake2b(text, digest_size=16).digest()
+
+
+def _choose_hash():
+    """Select one backend before any cache exists. Never switch during recall.
+
+    Installing the optional pinned wheel is not enough to enable it: require
+    explicit opt-in at process startup. A missing, incompatible or self-test
+    failing backend keeps the standard-library implementation. An unexpected
+    error later propagates from the chosen function; restart with the opt-in
+    disabled instead of mixing algorithms inside a search.
+    """
+    fallback = ("blake2b-128", _blake2b_bytes)
+    if os.environ.get("MINDFUL_RECALL_BLAKE3") != "1":
+        return fallback
+    try:
+        module = importlib.import_module("blake3")
+        if module.__version__ != "1.0.12":
+            return fallback
+
+        def full_digest(text: bytes) -> bytes:
+            return module.blake3(text, max_threads=1).digest(length=32)
+
+        # First 32 bytes of the upstream unkeyed test vectors, input length 0/1.
+        if full_digest(b"") != bytes.fromhex("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"):
+            return fallback
+        if full_digest(b"\x00") != bytes.fromhex("2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"):
+            return fallback
+        return "blake3-256", full_digest
+    except Exception:
+        return fallback
+
+
+_HASH_BACKEND, _hash_bytes = _choose_hash()
+
+
 class _Kept:
     """The vectors of the last search. Never changed, only replaced as a whole, so
     two searches at the same time can both use it."""
@@ -217,7 +254,7 @@ def _version(conn) -> int:
 # ── Reading, and comparing roughly ───────────────────────────────────────────
 
 def _print(text) -> bytes:
-    return hashlib.blake2b(text, digest_size=16).digest()
+    return _hash_bytes(text)
 
 
 def _numbers(np, values):
