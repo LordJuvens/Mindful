@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-24: Long-lived memory and model evaluation checkpoint
+
+### Memory and learning
+- Persist reflection progress across restarts without saving source text. Preserve pending work after cancellation, failed checkpoint, correction, erasure or database replacement, with bounded retry backoff.
+- Count repeated exact statements only once before selecting conversation recall, retaining newer representative evidence without merging paraphrases or incompatible source/type/visibility states.
+- Use bounded, parameterized erasure visibility lookups for ordinary batches with fresh validation. The pre-search deduplication standing check still scans all erasure marks once, and long-term journal scaling remains open.
+- Promote six previously expected failures to required checks: the short-session reflection case and five repeated-statement exercise cases. Six garden-summary cases remain expected failures.
+
+### Evaluation tools
+- Add an isolated offline model-quality builder with matched synthetic prompts, a blinded rubric and a separately gated loopback-only adapter. 42 offline/mock checks pass. No real model comparison, training, downloads or model replacement were performed; live trial requires an exclusive idle session and explicit permission.
+- Add an offline five-year synthetic qualification harness, with complete/incomplete reporting and structural tests. Earlier pilot reached 2,968 active memories, 25/26 recall and prompt inclusion, 117/117 exposure checks and 200 restarts. Two 25,000-observation attempts timed out, so the full target is not qualified. The pilot predates the final replacement-value check and latest Y13 fix.
+
+### Verification and limitations
+- Isolated public checkout regression: 715 passed, one Windows-specific symlink test skipped, including all 42 offline/mock model checks and eight structural five-year checks. The public test fixtures use a valid empty reflection response and verify the no-import contract in a fresh interpreter. All keyboard focus, shape, avatar and seven JavaScript syntax checks passed.
+- Final matched one-year simulation: 184 PASS, 6 expected failures, 9 unsupported checks and zero unexpected failures. All 37 exposure checks passed. Day 365 replay used 5,292 active synthetic memories with 95.45% recall and prompt inclusion, 100% first-day recall and no old/new conflicting facts together in the three tested cases.
+- Warm day 365 p95 was 202.69 ms (199.62 ms at the previous Y12 checkpoint); 10,000-mark p95 was 35.00 ms (30.97 ms at Y12). Estimated background context remained at 615 tokens. These are synthetic measures, not live model or whole-app resource claims.
+- Bundled MIND files and public dependencies are unchanged. Long-term semantic consolidation, large-vector performance and live model/desktop tests remain to be qualified.
+
+More: [memory longevity](Mindful/docs/memory_longevity.md), [five-year qualification](Mindful/docs/memory_longevity_5y.md), [offline model builder](Mindful/docs/model_quality_bench.md), [live adapter limitations](Mindful/docs/model_quality_live.md).
+
 ## 2026-12-24: Memory reliability and desktop companion checkpoint
 
 ### Memory and learning

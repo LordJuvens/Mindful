@@ -114,7 +114,7 @@ Memory storage uses MIND's `save_memory(db_path, candidate, session_id)` directl
 
 Reflection delegates to MIND's `run_reflection(db_path, ...)` which runs entirely on a local Ollama model (`qwen3.5:4b` by default) for cluster consolidation, belief extraction, and pattern mining. No cloud API keys are required — everything runs offline.
 
-While Mindful runs, `mindful/memory/mind_calls.py` sends MIND's model calls through `llm_post`, so reflection stops at the next call when a game starts (see "Gaming and consent"). MIND's files are not changed. A reflection that was cut short keeps its memory counter, gives no rest or XP, and is tried again later. MIND's focus suggestions are switched off here: they cost a model call and only end up in a log file Mindful never reads.
+While Mindful runs, `mindful/memory/mind_calls.py` sends MIND's model calls through `llm_post`, so reflection stops at the next call when a game starts (see "Gaming and consent"). MIND's files are not changed. A reflection that was cut short keeps its memory counter, gives no rest or XP, and is tried again later. The counter also survives a restart (`mindful/memory/reflection_progress.py`; see Y12 in `memory_longevity.md`). MIND's focus suggestions are switched off here: they cost a model call and only end up in a log file Mindful never reads.
 
 ### Model output that is kept, and whether the check applies
 
@@ -282,6 +282,7 @@ Codex's further cases:
 | I53 | The same, but something erased is back | that counts as a change: the reply is not kept | `test_a_failure_after_which_something_is_back` |
 | I54 | The text of a memory changes, its number and time don't | doesn't occur: neither MIND nor Mindful ever changes the text of a memory. Rows are read anew each time and not kept | none; look again if MIND starts doing it |
 | I55 | One number, erased twice, and one of the two is kept | only that one; the mark of the other stays | `test_keeping_one_says_nothing_about_another_with_that_number` |
+| I56 | Very many marks of other memories (verified) | the filter after a read asks only about the numbers it was given, in one question and by index, with the same outcome. With more than 400 numbers, or one that is missing or strange, it reads all marks | `LookUpTest` |
 
 The last step, and what was learned from an erased memory:
 
@@ -378,6 +379,34 @@ The filters for erasing and corrections come after it, unchanged, and have the l
 | S21 | the last memory in use disappears | `test_the_last_one_disappears` |
 | S22 | a linked memory whose vector can't be used | `test_a_linked_memory_with_such_a_vector` |
 
+#### Each thing once (Y13, verified)
+
+MIND gives a sentence that was told ten times ten places. With `standing`, which only the bridge's `retrieve_for_context` gives, `recall.retrieve` counts repeats as one before it chooses the best. Without it, nothing above changes. No model call and nothing stored.
+
+- **A repeat** has the same type, the same source and the same words. Only the exact prefix the bridge writes is ignored (a real time and the speaker that fits the source, or that speaker alone), and the amount of white space. Capitals, punctuation, any other date and the time of a screen description count. The vector doesn't: the app makes it from the text with the time in it, so repeats have different ones, and different facts can have the same.
+- **Its place** is that of the best score among the repeats, which is also the score it gets. **The newest one is shown**, because `owner_updates.py` goes by time: coffee, tea, coffee has to end with coffee. If one of the times can't be read, the best match is shown.
+- **How far it looks.** It reads texts from the best score down, in the transaction of the comparison: at least 4 for each place, and at most 512. After 512 it gives fewer than asked for rather than repeats. No text is kept afterwards. Only what can still decide the order is calculated exactly.
+- **Erased and corrected.** `standing` tells for each memory what the erasure journal and the corrections say of it, and only equal ones are put together. So a memory that may not be used never takes the place of a repeat that may. An erased number that is there again stands for itself only. If the journal can't be read, nothing is used. The filters after the search are unchanged.
+- **Use is noted** only for the one that stands for its repeats, and not for what the journal or a correction hides, also when it is a linked one. When the bridge searches twice for one question, that is one use. Linked memories are those of the first one found.
+
+Limits: what is hidden only after fetching, or left out because the owner replaced it, is still noted as used. Shown, but not noted: an erased number that proves to be another memory, and what came along with a hidden first one that couldn't be set aside. A hidden memory still takes a place in a search, as before. For a corrected one the bridge sets it aside and searches again; for one that is being erased, or came back, the place stays empty. The same thing in other words still takes several places. A newer repeat below the texts it read isn't seen. A linked memory can still be a repeat; the prompt leaves that out. When MIND searches by itself, repeats stay. Before each search all erasure marks are read once, which costs more with many erased memories; the filter after it only looks up what was found.
+
+| | Case | Test (`OnceTest`) |
+|---|---|---|
+| D01 | repeats at other times, with other vectors | `test_repeats_at_other_times_with_other_vectors` |
+| D02 | not asked for | `test_without_asking_for_it_repeats_stay` |
+| D03 | other facts, types, sources or dates with one vector | `test_what_only_looks_the_same`, `test_the_prefix_the_bridge_writes` |
+| D04 | the same as going through MIND's complete list | `test_the_same_as_going_through_all_of_them` |
+| D05 | a time that can't be read | `test_a_time_that_cannot_be_read` |
+| D06 | more than 512 repeats, or more than 512 asked for | `test_very_many_repeats`, `test_asked_for_more_than_it_reads` |
+| D07 | few exact comparisons | `test_no_more_exact_comparisons_than_needed` |
+| D08 | linked memories | `test_linked_memories_come_with_the_one_that_is_shown` |
+| D09 | changed between comparing and fetching | `test_changed_in_between` |
+| D10 | corrected, being erased, erased or back | `test_only_equal_standing_is_put_together`, `test_a_correction_that_hides_only_one_of_them`, `test_erased_ones_do_not_stand_for_others`, `test_hidden_ones_take_no_more_places_than_before`, `test_a_journal_that_cannot_be_read` |
+| D12 | the use of hidden ones, and searching twice | `test_the_use_of_a_corrected_one_is_not_noted`, `test_what_came_along_with_a_hidden_one_is_not_noted`, `test_the_use_of_one_being_erased_is_not_noted` |
+| D13 | all erasure marks are read once for a search | `test_all_marks_are_read_once_for_a_search` |
+| D11 | through the bridge, and in the prompt | `test_through_the_bridge`; in `tests/test_owner_updates.py`: `test_repeats_leave_room_in_the_prompt`, `test_going_back_to_what_it_was` |
+
 `tools/recall_profile.py` shows which part takes how long, also without the kept vectors, to see whether keeping them is worth it.
 
 ```
@@ -391,7 +420,7 @@ The filters for erasing and corrections come after it, unchanged, and have the l
 
 An expectation ends as `PASS`, `FAIL` or `UNSUPPORTED`. The last means the search can't do it yet, and it is never counted as passed: keeping quiet when nothing fits (there is no minimum score), returning the same thing only once, preferring what holds in the present situation (Mindful's preferences do that, outside the search), recognising a corrected fact in other words (R15), and hiding only the wrong half of a memory (R17).
 
-Known shortcomings are listed in `KNOWN`, now empty; the program ends with code 0 only when exactly those fail.
+Known shortcomings are listed in `KNOWN`; the program ends with code 0 when all required checks pass and remaining known shortcomings fail as expected.
 
 **Crowding out (R10, R20).** MIND chooses the best 8 before Mindful's filter, so every hidden memory that MIND still has in use takes a place, and enough repetitions of a wrong fact pushed the right one out. The filter stays; on top of it, such memories are now set aside in MIND at three moments:
 
@@ -401,7 +430,7 @@ Known shortcomings are listed in `KNOWN`, now empty; the program ends with code 
 | During a search with a limit | `MINDBridge._read`: if the filter had to drop something, sort, and search once more | what is already in the database, or could not be sorted before (R10) |
 | At start-up | `app.py` | all of it at once |
 
-If MIND's database is busy, the wrong fact is still filtered; the right one can then be missing until the next search. A second search counts twice in MIND's `access_count`.
+If MIND's database is busy, the wrong fact is still filtered; the right one can then be missing until the next search. A second search for the same question doesn't count again in MIND's `access_count`, unless MIND searches by itself.
 
 **What undo brings back (R21).** Only a memory that Mindful noted in `corrected_memories`, that no other correction hides, that is still `ARCHIVED`, and for which MIND's log gives `owner correction` as the last reason. What MIND summarised, let fade or deleted in the meantime stays that way. Without any reason in the log it stays archived too, and Mindful says so in its console.
 
