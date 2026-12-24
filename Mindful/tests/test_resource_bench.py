@@ -5,6 +5,7 @@ import copy
 import io
 import json
 import os
+import queue
 import socket
 import sys
 import tempfile
@@ -24,6 +25,17 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import recall_bench  # noqa: E402
 import resource_bench as bench  # noqa: E402
+
+PARAMETERS = {"minutes": 10, "every": 5, "settle": 120}
+
+
+def part(seconds=600, private=200 * bench.MIB, cpu=0.5):
+    """What Sampler.watch() gives when nothing is wrong, looking every 5 seconds."""
+    looks = seconds // 5 + 1
+    group = {"cpu %": cpu, "cpu p95 %": 1.0, "private MiB": round(private / bench.MIB, 1), "private MiB sampled peak": round(private / bench.MIB, 1),
+             "private bytes sampled peak": private, "resident MiB": 300.0, "processes": 2, "seen in": looks}
+    return {"seconds": float(seconds), "samples": looks, "longest interval": 5.0, "unread": {}, "core": [[2, 1.0], [3, 1.0]], "core ended": 0,
+            "machine": {"cpu %": 5.0, "used MiB": 8000}, "groups": {name: dict(group) for name in ("app", "python", "window")}}
 
 
 class SandboxTest(unittest.TestCase):
@@ -305,6 +317,122 @@ class SamplerTest(unittest.TestCase):
         app.children.side_effect = psutil.NoSuchProcess(2)
         self.assertNotIn("app", sampler.take()["groups"])
 
+    def watched(self, happens=lambda now, app, window: None, windows=True):
+        """The gaps in a minute of looking every 5 seconds, by a made-up clock.
+        happens(now, app, window): right before each look after the first."""
+        window = self.process(3, "msedgewebview2.exe", private=30)
+        app = self.process(2, "python.exe", private=20, children=[window] if windows else [])
+        sampler = self.sampler(app)
+
+        def sleep(seconds):
+            self.now += seconds
+            happens(self.now, app, window)
+
+        self.found = sampler.watch(60, 5, sleep)
+        return bench.gaps(self.found, 60, 5)
+
+    def test_a_whole_minute(self):
+        """B24"""
+        self.assertEqual(self.watched(), [])
+        self.assertEqual((self.found["samples"], self.found["seconds"], self.found["longest interval"]), (13, 60.0, 5.0))
+        app = self.found["groups"]["app"]
+        self.assertEqual((app["private MiB"], app["private bytes sampled peak"], app["resident MiB"]), (50.0, 50 * bench.MIB, 100.0))
+
+    def test_looks_that_miss_the_app(self):
+        """B24: gone in the middle and there again, or only there at the ends."""
+        for gone, seen in ((lambda now: now == 30, 12), (lambda now: 0 < now < 60, 2)):
+            def happens(now, app, window):
+                app.children.side_effect = psutil.NoSuchProcess(2) if gone(now) else None
+
+            with self.subTest(seen=seen):
+                self.assertIn(f"app seen in {seen} of 13 looks", self.watched(happens))
+
+    def test_a_look_that_comes_late(self):
+        """B24: the computer slept, or was too busy."""
+        def happens(now, app, window):
+            if now == 30:
+                self.now = 50.0
+
+        self.assertEqual(self.watched(happens), ["nobody looked for 25 seconds, instead of every 5"])
+
+    def test_a_time_that_is_no_number(self):
+        """B24"""
+        def happens(now, app, window):
+            self.now = float("nan")
+
+        with self.assertRaises(RuntimeError):
+            self.watched(happens)
+        for key, value in (("seconds", float("nan")), ("longest interval", float("inf")), ("seconds", None)):
+            with self.subTest(key=key, value=value):
+                self.assertEqual(bench.gaps({**part(), key: value}, 600, 5), ["how long it was watched is not known"])
+        self.assertEqual(bench.gaps(part(), float("nan"), 5), ["how long it was watched is not known"])
+        self.assertEqual(bench.gaps(part(300), 600, 5), ["watched for 300 of 600 seconds"])
+
+    def test_a_process_that_cannot_be_read(self):
+        """B25: one look is enough. The sums are too low then."""
+        def happens(now, app, window):
+            window.memory_info.side_effect = psutil.AccessDenied(3) if now == 30 else None
+
+        found = self.watched(happens)
+        self.assertIn("not every process of the app could be read, so the sums are too low", found)
+        self.assertEqual(self.found["unread"], {"window": 1})
+
+        def nameless(now, app, window):
+            window.name.side_effect = psutil.AccessDenied(3) if now == 30 else None
+
+        self.assertIn("not every process of the app could be read, so the sums are too low", self.watched(nameless))
+
+    def test_a_helper_that_ended_is_no_gap(self):
+        """B25: Windows can refuse a process that is just ending."""
+        helper = self.process(4, "nvidia-smi.exe")
+        helper.memory_info.side_effect, helper.is_running.return_value = psutil.AccessDenied(4), False
+
+        def happens(now, app, window):
+            app.children.return_value = [window, helper] if now == 30 else [window]
+
+        self.assertEqual(self.watched(happens), [])
+
+    def test_resident_is_no_private_memory(self):
+        """B25"""
+        def happens(now, app, window):
+            window.memory_info.return_value = SimpleNamespace(rss=60 * bench.MIB)
+
+        self.assertEqual(self.watched(happens), [f"{group}: {key} is not known" for group in ("app", "window")
+                                                 for key in ("private MiB", "private bytes sampled peak")])
+        self.assertEqual((self.found["groups"]["app"]["private MiB"], self.found["groups"]["app"]["resident MiB"]), (None, 100.0))
+
+    def test_another_process_with_the_same_number(self):
+        """B26: the app's own number, and the window's."""
+        def app_replaced(now, app, window):
+            app.is_running.return_value = now < 30
+
+        def window_replaced(now, app, window):
+            window.create_time.return_value = 1.0 if now < 30 else 25.0
+
+        found = self.watched(app_replaced)
+        self.assertIn("app seen in 6 of 13 looks", found)
+        self.assertIn("the app or its window ended or was replaced", found)
+        self.assertEqual(self.watched(window_replaced), ["the app or its window ended or was replaced"])
+
+    def test_no_window_at_all(self):
+        """B26"""
+        self.assertEqual(self.watched(windows=False), ["window seen in 0 of 13 looks"])
+
+    def test_it_stops_between_two_looks(self):
+        """B28: also when those are far apart."""
+        sampler = self.sampler(self.process(2, "python.exe"))
+
+        def sleep(seconds):
+            self.now += seconds
+
+        def check():
+            if self.now >= 4:
+                raise bench.Interrupted
+
+        with self.assertRaises(bench.Interrupted):
+            sampler.watch(600, 60, sleep, check)
+        self.assertEqual(self.now, 4)
+
     def test_the_real_thing(self):
         found = bench.Sampler(os.getpid()).watch(0.3, 0.1)
         self.assertGreaterEqual(found["samples"], 3)
@@ -346,9 +474,11 @@ class SamplerTest(unittest.TestCase):
 
 
 class PhasesTest(unittest.TestCase):
-    def phases(self, thinks_at=(), embeds_at=()):
-        """The app mode with a made-up app, which asks for a thought or embeds something itself at these moments."""
+    def phases(self, thinks_at=(), embeds_at=(), look=lambda done: True, last=None, card=lambda done: None):
+        """The app mode with a made-up app, which asks for a thought or embeds something itself at these moments.
+        look(what was done so far): whether there is surely no real game."""
         done, asked, embedded = [], [0], [0]
+        self.done, state = done, {"page": "visible", "game": False}
 
         def happens(what):
             done.append(what)
@@ -358,26 +488,138 @@ class PhasesTest(unittest.TestCase):
         def tell(line):
             if line == "count":
                 return {"embeddings": embedded[0]}
-            happens(line)
-            return {"page": "hidden" if line == "hide" else "visible"}
+            if line != "look":
+                happens(line)
+                state.update({"hide": {"page": "hidden"}, "show": {"page": "visible"}, "game on": {"game": True}, "game off": {"game": False}}[line])
+            return dict(state)
 
-        app = MagicMock()
-        app.hear.side_effect = [{"loaded": True, "page": "visible"}, {"stopped": True, "refused": []}]
+        def watch(seconds, every, check):
+            happens(f"{'settle' if seconds == 120 else 'watch'} {len(done)}")
+            check()
+            return part(seconds)
+
+        self.app = app = MagicMock()
+        app.hear.side_effect = [{"loaded": True, **state}, last or {"stopped": True, "refused": []}]
         app.tell.side_effect = tell
         sampler = MagicMock(vanished=0)
-        sampler.watch.side_effect = lambda seconds, every: happens(f"watch {len(done)}") or {"groups": {"app": {"cpu %": 0, "cpu p95 %": 0, "private MiB": 1}}}
-        with patch.object(bench, "mindful_runs", return_value=False), patch.object(bench, "App", return_value=app), \
-                patch.object(bench, "Sampler", return_value=sampler), patch.object(bench, "read_gpu", return_value=None), \
-                patch.object(bench.time, "sleep", lambda s: happens(f"settle {len(done)}")), redirect_stdout(io.StringIO()):
-            found = bench.app_phases("", SimpleNamespace(url="", asked={}, kinds=lambda: Counter(generate=asked[0])), 1, 1, 1, "owl", 1)
+        sampler.watch.side_effect = watch
+        with patch.object(bench, "mindful_runs", return_value=False), patch.object(bench, "App", return_value=app) as self.started, \
+                patch.object(bench, "Sampler", return_value=sampler), patch.object(bench, "read_gpu", lambda: card(done)), \
+                redirect_stdout(io.StringIO()):
+            found = bench.app_phases("", SimpleNamespace(url="", asked={}, kinds=lambda: Counter(generate=asked[0])), 600, 5, 120, "owl", 1,
+                                     look and (lambda: look(done)))
         app.close.assert_called_once_with()
         return found, done
+
+    def test_a_real_game_ends_it(self):
+        """B28: at any moment. The app is closed and there is no result. Not knowing is the same."""
+        def broken(done):
+            raise OSError("can't see the screen")
+
+        for moment in ("settle 0", "watch 1", "hide", "settle 3", "settle 7", "watch 8"):
+            for answer in (False, None, 1):
+                with self.subTest(moment=moment, answer=answer):
+                    with self.assertRaises(bench.Interrupted):
+                        self.phases(look=lambda done: answer if moment in done else True)
+                    self.app.close.assert_called_once_with()
+                    self.assertNotIn("game off", self.done)
+        with self.assertRaises(bench.Interrupted):
+            self.phases(look=lambda done: broken(done) if "settle 3" in done else True)
+        self.assertEqual(self.done[-1], "settle 3")
+        self.app.close.assert_called_once_with()
+
+    def test_a_real_game_while_it_closes(self):
+        """B28: no report either. An app that merely doesn't answer does give one, with a fault."""
+        with self.assertRaises(bench.Interrupted):
+            self.phases(last=bench.Interrupted())
+        self.app.close.assert_called_once_with()
+        self.assertFalse(self.phases(last=RuntimeError("the app doesn't answer"))[0]["closed by itself"])
+
+    def test_no_window_over_a_real_game(self):
+        """B28: it starts between two phases. The window isn't shown again."""
+        with self.assertRaises(bench.Interrupted):
+            self.phases(look=lambda done: done[-1:] != ["watch 4"] or self.looked_twice())
+        self.assertNotIn("show", self.done)
+
+    looks = 0
+
+    def looked_twice(self):
+        """The first look belongs to the measuring itself, the second to reading the card, the next one comes before showing."""
+        self.looks += 1
+        return self.looks < 3
+
+    def test_a_real_game_while_the_card_is_read(self):
+        """B28: that can take 5 seconds. Nothing else happens after it, at any of the six times."""
+        for time in range(1, 7):
+            for answer in (False, None):
+                with self.subTest(time=time, answer=answer):
+                    reads = []                                           # what was done before each
+                    with self.assertRaises(bench.Interrupted):
+                        self.phases(card=lambda done: reads.append(list(done)), look=lambda done: answer if len(reads) >= time else True)
+                    self.assertEqual((len(reads), self.done), (time, reads[-1]))
+                    self.app.close.assert_called_once_with()
+
+    def test_nothing_starts_without_a_clear_answer(self):
+        """B27"""
+        def broken(done):
+            raise OSError("can't see the screen")
+
+        for look, error in ((None, bench.Refused), (lambda done: False, bench.Interrupted), (lambda done: None, bench.Interrupted),
+                            (broken, bench.Interrupted)):
+            with self.assertRaises(error):
+                self.phases(look=look)
+            self.started.assert_not_called()
+
+    def closed_app(self, born):
+        """An app that was started and closed, with nothing real. Afterwards its number belongs to another program."""
+        process, other = MagicMock(pid=7, stdout=[]), MagicMock(pid=7)
+        other.children.return_value = [MagicMock(pid=8)]
+        with tempfile.TemporaryDirectory() as folder, patch.object(bench.subprocess, "Popen", return_value=process), \
+                patch.object(bench.psutil, "Process", side_effect=[born]) as look:
+            app = bench.App(folder, "http://127.0.0.1:9", lambda: None)
+            look.side_effect = lambda pid=None: other
+            app.close()
+        other.children.assert_not_called()
+        other.children.return_value[0].kill.assert_not_called()
+        other.kill.assert_not_called()
+        process.kill.assert_called_once_with()               # by its own handle, not by number
+
+    def test_closing_only_ends_its_own(self):
+        """B31"""
+        child, born = MagicMock(pid=9), MagicMock(pid=7)
+        born.children.return_value = [child]
+        self.closed_app(born)
+        child.kill.assert_called_once_with()
+
+        child.kill.reset_mock()
+        born.is_running.return_value = False                 # ended, and its number was given away
+        self.closed_app(born)
+        child.kill.assert_not_called()
+
+        born.is_running.return_value = True                  # it ends right after that question
+        born.children.side_effect = psutil.NoSuchProcess(7)
+        self.closed_app(born)
+        child.kill.assert_not_called()
+
+        self.closed_app(psutil.NoSuchProcess(7))             # it was gone at once, so nobody knows who it was
+
+    def test_waiting_for_the_app_stops_too(self):
+        """B28: while it starts, for example."""
+        app = bench.App.__new__(bench.App)
+        app._answers, app._check = queue.Queue(), MagicMock(side_effect=[None, bench.Interrupted])
+        with patch.object(bench, "LOOK_EVERY", 0.01), self.assertRaises(bench.Interrupted):
+            app.hear(60)
+        app._check = MagicMock()
+        with patch.object(bench, "LOOK_EVERY", 0.01), self.assertRaisesRegex(RuntimeError, "doesn't answer"):
+            app.hear(0.03)
+        app._answers.put({"page": "visible"})
+        self.assertEqual(app.hear(1), {"page": "visible"})
 
     def test_a_thought_while_settling_counts(self):
         """B17"""
         found, done = self.phases()
         self.assertEqual(done, ["settle 0", "watch 1", "hide", "settle 3", "watch 4", "show", "game on", "settle 7", "watch 8", "game off"])
-        report = {"mode": "app", "parameters": {}, "results": {"app": found}}
+        report = {"mode": "app", "parameters": PARAMETERS, "results": {"app": found}}
         self.assertEqual(bench.faults(report), [])
         for moment, settling in (("settle 7", 1), ("watch 8", 0)):
             with self.subTest(moment=moment):
@@ -392,7 +634,7 @@ class PhasesTest(unittest.TestCase):
         self.assertEqual(found["phases"]["visible"]["by kind"], {"generate": 0, "chat": 0, "embedding": 1})
         game = found["phases"]["game"]
         self.assertEqual((game["model requests"], game["of which while settling"], game["by kind"]["embedding"]), (2, 1, 2))
-        self.assertEqual(bench.faults({"mode": "app", "parameters": {}, "results": {"app": found}}), ["game: model requests: 2"])
+        self.assertEqual(bench.faults({"mode": "app", "parameters": PARAMETERS, "results": {"app": found}}), ["game: model requests: 2"])
 
     def test_a_thought_before_the_game_does_not(self):
         found, _ = self.phases(["show", "game off"])
@@ -400,13 +642,105 @@ class PhasesTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
-    def report(self, p95=50.0, cpu=0.5, requests=0, checks=0, shown=0):
-        group = {"cpu %": cpu, "cpu p95 %": 1.0, "private MiB": 200.0}
-        phase = {"page": "visible", "model requests": requests, "groups": {"app": group}}
-        return {"mode": "m", "parameters": {}, "machine": {}, "revision": {"benchmark": "b", "files": {"Mindful/app.py": "1"}}, "results": {
+    def report(self, p95=50.0, cpu=0.5, requests=0, checks=0, shown=0, private=200 * bench.MIB, settling=200 * bench.MIB, seconds=600):
+        def phase(page="visible", game=False):
+            return {**part(seconds, private, cpu), "settling": part(120, settling), "page": page, "page afterwards": page,
+                    "pretended game": [game, game], "model requests": requests}
+
+        return {"mode": "m", "parameters": {**PARAMETERS, "minutes": seconds / 60}, "machine": {}, "revision": {"benchmark": "b", "files": {"Mindful/app.py": "1"}}, "results": {
             "quality": {"passed": 1, "failed": [], "unsupported": ["R05 abstain"], "forbidden memories shown": shown},
             "retrieval": {"1000": {"cold": [{"first search ms": 90.0}], "warm": [{"p50 ms": 40.0, "p95 ms": p95, "full checks": checks}]}},
-            "app": {"page loaded": True, "refused": [], "phases": {"visible": phase, "hidden": {**phase, "page": "hidden"}, "game": phase}}}}
+            "app": {"page loaded": True, "looked for a real game": True, "refused": [],
+                    "phases": {"visible": phase(), "hidden": phase("hidden"), "game": phase(game=True)}}}}
+
+    def test_the_memory_limits(self):
+        """B29: exactly 900 MB is allowed, one byte more isn't, also while settling. 500 MB is only a target."""
+        for over in ({"private": 900_000_001}, {"settling": 900_000_001}):
+            with self.subTest(**over):
+                found = bench.faults(self.report(**over))
+                self.assertEqual(len(found), 3)                          # each phase
+                self.assertIn("the maximum is 858.3 MiB (900 MB)", found[0])
+        self.assertEqual(bench.faults(self.report(private=900_000_000, settling=900_000_000)), [])
+        for private, verdict in ((500_000_000, "within"), (510_000_000, "OVER")):
+            with self.subTest(private=private), redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(bench.show(self.report(private=private)), 0)
+                self.assertRegex(said.getvalue(), rf"{verdict} +visible: private MiB at most 476\.8")
+
+    def test_a_short_try_out(self):
+        """B29: no verdict and no comparison, but too much is too much."""
+        short = self.report(seconds=30)
+        self.assertEqual((bench.faults(short), bench.too_short(short)), ([], list(bench.PHASES)))
+        with redirect_stdout(io.StringIO()) as said:
+            bench.show(short)
+        self.assertRegex(said.getvalue(), r"too short +visible: private MiB at most")
+        self.assertFalse(bench.compare(short, short)[1])
+        self.assertEqual(len(bench.faults(self.report(seconds=30, private=900_000_001))), 3)
+
+    def test_a_report_that_cannot_be_true(self):
+        """B32: while measuring and while settling."""
+        nan, unknown = float("nan"), "how long it was watched is not known"
+        for path, value, about in (
+                (("samples",), 3, "3 looks, at most 5 seconds apart, can't be"),
+                (("samples",), 1, "how often it was looked"), (("samples",), True, "how often it was looked"),
+                (("samples",), 121.0, "how often it was looked"), (("samples",), None, "how often it was looked"),
+                (("seconds",), 0, unknown), (("seconds",), -600.0, unknown), (("seconds",), True, unknown),
+                (("longest interval",), 0.0, unknown), (("longest interval",), -5.0, unknown), (("longest interval",), 1.0, "can't be"),
+                (("core",), [], "consisted of"), (("core",), None, "consisted of"), (("core",), [[True, 1.0]], "consisted of"),
+                (("core",), [[0, 1.0]], "consisted of"), (("core",), [[2, nan]], "consisted of"), (("core",), [[2]], "consisted of"),
+                (("core ended",), False, "ended or was replaced"), (("core ended",), None, "ended or was replaced"),
+                (("unread",), None, "could be read"), (("machine", "cpu %"), nan, "whole computer: cpu %"),
+                (("groups", "app", "cpu %"), -1.0, "app: cpu %"), (("groups", "window", "resident MiB"), nan, "window: resident MiB"),
+                (("groups", "app", "private bytes sampled peak"), -1, "app: private bytes"),
+                (("groups", "app", "private bytes sampled peak"), 1, "less than the middle one"),
+                (("groups", "python", "seen in"), 2, "python seen in 2"), (("groups", "app", "seen in"), 9999, "app seen in 9999"),
+                (("groups", "helpers"), {**part()["groups"]["app"], "seen in": 9999}, "helpers seen in 9999")):
+            for settling in (False, True):
+                with self.subTest(path=path, value=value, settling=settling):
+                    changed = self.report()
+                    where = changed["results"]["app"]["phases"]["visible"]
+                    where = where["settling"] if settling else where
+                    for key in path[:-1]:
+                        where = where[key]
+                    where[path[-1]] = value
+                    self.assertIn(about, "\n".join(bench.faults(changed)))
+
+    def test_thirty_looks_are_no_ten_minutes(self):
+        """B32: enough looks, and an interval as it should be, but not together."""
+        few = part()
+        few["samples"] = 30
+        for group in few["groups"].values():
+            group["seen in"] = 30
+        self.assertEqual(bench.gaps(few, 600, 5), ["30 looks, at most 5 seconds apart, can't be 600 seconds"])
+        self.assertEqual(bench.gaps({**few, "longest interval": 700.0}, 600, 400), ["30 looks, at most 700 seconds apart, can't be 600 seconds"])
+        rounded = {**part(), "seconds": 600.05}                          # 120 times 5.0004, rounded
+        self.assertEqual(bench.gaps(rounded, 600, 5), [])
+
+    def test_a_phase_that_was_not_what_it_says(self):
+        """B24, B26, B27, B30: looked for in the report itself, whatever it says about its own faults."""
+        def change(path, value):
+            changed = self.report()
+            where = changed["results"]["app"]
+            for key in path[:-1]:
+                where = where[key]
+            where[path[-1]] = value
+            return bench.faults(changed)
+
+        for path, value, about in (
+                (("phases", "visible", "page afterwards"), "hidden", "visible: the page was visible before and hidden after"),
+                (("phases", "hidden", "page"), "visible", "hidden: the page was visible before"),
+                (("phases", "visible", "page"), None, "visible: the page was None"),
+                (("phases", "game", "pretended game"), [True, False], "game: the pretended game was not on"),
+                (("phases", "visible", "pretended game"), [True, True], "visible: the pretended game was not off"),
+                (("phases", "hidden", "core"), [[2, 1.0], [3, 9.0]], "replaced between two phases"),
+                (("phases", "hidden", "settling"), None, "hidden, while settling: how long it was watched"),
+                (("phases", "game", "groups", "window"), None, "game: window seen in 0"),
+                (("phases", "game", "groups", "app", "cpu %"), float("nan"), "cpu % is not"),
+                (("looked for a real game",), None, "nobody looked whether a real game ran")):
+            with self.subTest(path=path, value=value):
+                self.assertIn(about, "\n".join(change(path, value)))
+        nothing_known = self.report()
+        nothing_known["parameters"] = {}
+        self.assertTrue(bench.faults(nothing_known))
 
     def test_what_is_wrong_whatever_the_speed(self):
         """B09"""
@@ -511,6 +845,26 @@ class ReportTest(unittest.TestCase):
     def test_no_window_without_being_asked(self):
         with redirect_stderr(io.StringIO()), patch.object(bench, "app_phases") as phases, self.assertRaises(SystemExit):
             bench.main(["app"])
+        phases.assert_not_called()
+
+    def test_no_window_as_long_as_games_cannot_be_seen(self):
+        """B27: the command as it is now. Nothing is started and nothing is written."""
+        self.assertIsNone(bench.LOOK_FOR_GAMES)
+        with tempfile.TemporaryDirectory() as folder, patch.object(bench, "REPORTS", Path(folder)), patch.object(bench, "App") as app, \
+                patch.object(bench, "mindful_runs", return_value=False), redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(bench.main(["app", "--show-window"]), 2)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+        app.assert_not_called()
+        self.assertIn("nothing can tell yet whether a real game runs", said.getvalue())
+
+    def test_durations_that_are_no_numbers(self):
+        """B24"""
+        with redirect_stderr(io.StringIO()), patch.object(bench, "closed") as closed, patch.object(bench, "app_phases") as phases:
+            for wrong in (["closed", "--minutes", "nan"], ["closed", "--every", "nan"], ["closed", "--minutes", "inf"],
+                          ["app", "--show-window", "--settle", "nan"], ["app", "--show-window", "--settle=-1"]):
+                with self.subTest(arguments=wrong), self.assertRaises(SystemExit):
+                    bench.main(wrong)
+        closed.assert_not_called()
         phases.assert_not_called()
 
     def test_not_next_to_a_running_mindful(self):

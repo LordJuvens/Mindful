@@ -5,7 +5,8 @@ resource_bench.py: what Mindful costs, measured on throwaway data.
     retrieval   quality, and searches among 1000 and 5000 memories, cold and warm
     closed      the computer without Mindful, as a background
     app         the real window on a throwaway profile: visible, hidden, pretended
-                game. Opens a window, so it wants --show-window
+                game. Opens a window, so it wants --show-window, and it is refused
+                as long as nothing can tell whether a real game runs (LOOK_FOR_GAMES)
     model       one local model on an Ollama that you name yourself
     compare     two reports, before and after a change
 
@@ -54,16 +55,29 @@ import psutil
 
 ROOT = Path(__file__).resolve().parent.parent
 REPORTS = ROOT / "benchmarks"       # the only place where a report may go
-SCHEMA = 1
+SCHEMA = 2
 MARKER = "mindful-benchmark"        # a file with this name makes a folder a sandbox
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 LIVE_PORTS = {7433, 11434}          # a running Mindful, and Ollama
 MIB = 1024 * 1024
 SEED = 7
 DIMENSIONS = 384                    # all-MiniLM-L6-v2
+PHASES = ("visible", "hidden", "game")
+
+# Project limits for app and window together, without the model. In bytes, because
+# he said MB (a million bytes) and everything here is shown in MiB.
+TARGET, MAXIMUM = 500_000_000, 900_000_000
+SHORTEST, FEWEST = 300, 30          # seconds and looks: with less, a phase is only a try-out
+# Tells whether a real game runs, for the app mode. It has to give True when there is
+# surely none; anything else, or an error, stops the benchmark. The app itself can't
+# be asked, because prepare_app() makes up what it sees. It has to come back within a
+# second or so by itself. There is none yet, so the app mode is refused.
+LOOK_FOR_GAMES = None
+LOOK_EVERY = 2                      # seconds between two such looks
 
 OMITTED = {
-    "app": ["the model: Ollama is replaced by a counter that answers 503, so a failed thought may be tried again sooner than a real one",
+    "app": ["active use: all three phases are idle. Talking, thinking with a real model and MIND's embedding model in memory cost more",
+            "the model: Ollama is replaced by a counter that answers 503, so a failed thought may be tried again sooner than a real one",
             "screenshots", "the mouse listener", "the push-to-talk key", "the desktop's icons",
             "which program is in front, the cursor and how long the owner did nothing: made up, so the companion doesn't react to them",
             "looking up all running programs (every 30 seconds) and Windows' event log: made up, their own small cost isn't in it",
@@ -71,12 +85,13 @@ OMITTED = {
     "retrieval": ["turning a question into a vector (that takes the embedding model)", "whether the search understands meaning"],
 }
 
-# (metric, at most, what it is). Proposals, until they have been measured on a test PC.
+# (metric, at most, what it is). The memory limits are project targets, the others proposals.
 BUDGETS = [
     ("visible: cpu %", 1.0, "app and window, visible and idle, part of the whole processor"),
     ("hidden: cpu %", 1.0, "the same, hidden"),
     ("visible: cpu p95 %", 3.0, "its busiest moments"),
-    ("visible: private MiB", 500, "app and window, without a model; a guess, more only means: look into it"),
+    *((f"{name}: private MiB", round(TARGET / MIB, 1), "the target of 500 MB, app and window, idle, without a model") for name in PHASES),
+    *((f"{name}: private MiB sampled peak", round(MAXIMUM / MIB, 1), "the maximum of 900 MB; more is a fault") for name in PHASES),
     ("1000: p95 ms", 100, "a warm search among 1000 memories"),
     ("5000: p95 ms", 250, "a warm search among 5000 memories"),
     ("game: model requests", 0, "background thinking and embedding during a pretended game"),
@@ -89,11 +104,30 @@ ALLOWED = {"cpu %": (0, 0.1), "private MiB": (0, 10), "p95 ms": (0.10, 0), "mode
 # What a report has to hold before it says anything.
 REQUIRED = {"smoke": ("isolation", "games", "quality", "retrieval"), "retrieval": ("quality", "retrieval"),
             "closed": ("closed",), "app": ("app",), "model": ("model",)}
-PHASES = ("visible", "hidden", "game")
 
 
 class Refused(PermissionError):
     """Not allowed for a benchmark."""
+
+
+class Interrupted(RuntimeError):
+    """A real game runs, or nobody can tell. The benchmark stops, without a report."""
+
+
+def finite(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def no_game(look) -> None:
+    """Comes back only when there is surely no real game."""
+    if look is None:
+        raise Refused("nothing can tell yet whether a real game runs, so no window is opened")
+    try:
+        clear = look()
+    except Exception as e:
+        raise Interrupted(f"can't tell whether a real game runs ({type(e).__name__})") from e
+    if clear is not True:
+        raise Interrupted("a real game runs, or it can't be told")
 
 
 # ── Isolation ────────────────────────────────────────────────────────────────
@@ -374,7 +408,10 @@ def rank(values, percent: float) -> float:
 class Sampler:
     """Groups: python, window and helpers (together: app), ollama, sampler. The
     window's processes are only those that descend from our own app, so another
-    program's WebView2 doesn't count."""
+    program's WebView2 doesn't count.
+
+    One that ended between finding and reading it is no gap (vanished). One that is
+    there and can't be read is (unread): without it the sums are too low."""
 
     def __init__(self, app_pid: int | None = None, clock=time.monotonic):
         self._app = psutil.Process(app_pid) if app_pid else None
@@ -384,19 +421,27 @@ class Sampler:
         self.vanished = 0
         psutil.cpu_percent(None)
 
-    def _groups(self) -> dict:
+    def _failed(self, p, group: str, unread: Counter, why: Exception) -> None:
+        if isinstance(why, psutil.NoSuchProcess) or not p.is_running():
+            self.vanished += 1
+        else:
+            unread[group] += 1
+
+    def _groups(self, unread: Counter) -> dict:
         groups: dict = {"sampler": [self._self]}
         family: list = []
         if self._app is not None:
             try:
+                if not self._app.is_running():      # also when another program got its number
+                    raise psutil.NoSuchProcess(self._app.pid)
                 family = [self._app, *self._app.children(recursive=True)]
-            except psutil.Error:
-                self.vanished += 1
+            except psutil.Error as e:
+                self._failed(self._app, "app", unread, e)
         for p in family:
             try:
                 name = p.name().lower()
-            except psutil.Error:
-                self.vanished += 1
+            except psutil.Error as e:
+                self._failed(p, "app", unread, e)
                 continue
             groups.setdefault("python" if name.startswith("python") else "window" if name.startswith("msedgewebview2") else "helpers", []).append(p)
         ours = {p.pid for p in family}
@@ -405,33 +450,44 @@ class Sampler:
         return groups
 
     def take(self) -> dict:
-        found: dict = {}
-        for group, processes in self._groups().items():
+        found, unread, who = {}, Counter(), {"python": [], "window": []}
+        for group, processes in self._groups(unread).items():
             for p in processes:
                 try:
                     with p.oneshot():
                         times, memory, key = p.cpu_times(), p.memory_info(), (p.pid, p.create_time())
-                except psutil.Error:            # ended, or not ours to look at
-                    self.vanished += 1
+                except psutil.Error as e:
+                    self._failed(p, group, unread, e)
                     continue
-                used = times.user + times.system
+                if group in who:
+                    who[group].append(key)
+                used, private = times.user + times.system, getattr(memory, "private", None)
                 # One that began since the last look: all it used is new.
                 new = max(0.0, used - self._last.get(key, 0.0 if key[1] >= self._began else used))
                 self._last[key] = used
                 for g in (group, "app") if group in ("python", "window", "helpers") else (group,):
                     self._used[g] += new
                     row = found.setdefault(g, {"private": 0, "resident": 0, "processes": 0})
-                    row["private"] += getattr(memory, "private", memory.rss)
+                    # Resident is no stand-in for private: with one missing, the sum isn't known.
+                    row["private"] = None if None in (private, row["private"]) else row["private"] + private
                     row["resident"] += memory.rss
                     row["processes"] += 1
         for g, row in found.items():
             row["cpu"] = self._used[g]
-        return {"at": self._clock(), "machine": psutil.cpu_percent(None), "ram": psutil.virtual_memory().used, "groups": found}
+        return {"at": self._clock(), "machine": psutil.cpu_percent(None), "ram": psutil.virtual_memory().used, "groups": found,
+                "unread": unread, "who": who}
 
-    def watch(self, seconds: float, every: float, sleep=time.sleep) -> dict:
+    def watch(self, seconds: float, every: float, sleep=time.sleep, check=None) -> dict:
+        """check: called every LOOK_EVERY seconds, also between two samples. It raises to stop."""
         samples, end = [self.take()], self._clock() + seconds
         while (left := end - self._clock()) > 0:
-            sleep(min(every, left))
+            if check is None:
+                sleep(min(every, left))
+            else:
+                until = self._clock() + min(every, left)
+                while (rest := until - self._clock()) > 0:
+                    sleep(min(LOOK_EVERY, rest))
+                    check()
             samples.append(self.take())
         return summarise(samples, psutil.cpu_count() or 1)
 
@@ -462,21 +518,37 @@ class Sampler:
 
 
 def summarise(samples: list, processors: int) -> dict:
-    """Processor use is a part of the whole processor, so 100 is all of it."""
-    result = {"seconds": round(samples[-1]["at"] - samples[0]["at"], 1), "samples": len(samples),
+    """Processor use is a part of the whole processor, so 100 is all of it. This only
+    tells what was seen; gaps() judges whether that is enough."""
+    times = [s["at"] for s in samples]
+    if len(times) < 2 or not all(map(finite, times)) or any(b < a for a, b in zip(times, times[1:])):
+        raise RuntimeError("the times of the looks make no sense, so there are no numbers")
+    unread = sum((s["unread"] for s in samples), Counter())
+    # What has to stay the same: the app's own processes, and the first one of the
+    # window. The window starts and ends its others as it likes.
+    who = samples[0]["who"]
+    core = sorted(who["python"]) + sorted(who["window"], key=lambda key: (key[1], key[0]))[:1]
+    ended = sum(any(key not in s["who"]["python"] + s["who"]["window"] for s in samples) for key in core)
+    result = {"seconds": round(times[-1] - times[0], 3), "samples": len(samples),
+              "longest interval": round(max(b - a for a, b in zip(times, times[1:])), 3),
+              "unread": dict(unread), "core": [list(key) for key in core], "core ended": ended,
               "machine": {"cpu %": round(statistics.fmean(s["machine"] for s in samples[1:]), 2),
                           "used MiB": round(statistics.median(s["ram"] for s in samples) / MIB)}, "groups": {}}
     for g in ("app", "python", "window", "helpers", "ollama", "sampler"):
         seen = [(s["at"], s["groups"][g]) for s in samples if g in s["groups"]]
-        if len(seen) < 2:
+        if len(seen) < 2 or seen[-1][0] <= seen[0][0]:
             result["groups"][g] = None          # not running, or too short: not 0
             continue
+        private = [r["private"] for _, r in seen]
+        known = None not in private
         steps = [100 * (b["cpu"] - a["cpu"]) / (t2 - t1) / processors for (t1, a), (t2, b) in zip(seen, seen[1:]) if t2 > t1]
         elapsed = seen[-1][0] - seen[0][0]
         result["groups"][g] = {
             "cpu %": round(100 * (seen[-1][1]["cpu"] - seen[0][1]["cpu"]) / elapsed / processors, 3), "cpu p95 %": round(rank(steps, 95), 3),
-            "private MiB": round(statistics.median(r["private"] for _, r in seen) / MIB, 1),
-            "private MiB at most": round(max(r["private"] for _, r in seen) / MIB, 1),
+            "private MiB": round(statistics.median(private) / MIB, 1) if known else None,
+            # The highest that was seen. Between two looks it can have been higher.
+            "private MiB sampled peak": round(max(private) / MIB, 1) if known else None,
+            "private bytes sampled peak": max(private) if known else None,
             "resident MiB": round(statistics.median(r["resident"] for _, r in seen) / MIB, 1),       # counts shared pages more than once
             "processes": max(r["processes"] for _, r in seen), "seen in": len(seen)}
     return result
@@ -754,7 +826,7 @@ def run_app(guard: Guard, species: str, memories: int) -> None:
             except Exception:
                 return None
 
-        tell(loaded=bool(window.events.loaded.wait(60)), page=page())
+        tell(loaded=bool(window.events.loaded.wait(60)), page=page(), game=pretend["game"])
         for line in sys.stdin:                      # ends as well when the benchmark itself is gone
             command = line.strip()
             if command == "quit":
@@ -765,9 +837,12 @@ def run_app(guard: Guard, species: str, memories: int) -> None:
             if command in ("hide", "show"):
                 getattr(window, command)()
                 time.sleep(1)
-            else:
+            elif command in ("game on", "game off"):
                 pretend["game"] = command == "game on"
-            tell(page=page())
+            elif command != "look":
+                tell(error=f"no such command: {command}")
+                continue
+            tell(page=page(), game=pretend["game"])
         window.destroy()
 
     threading.Thread(target=obey, daemon=True).start()
@@ -907,10 +982,16 @@ def closed(seconds: float, every: float) -> dict:
 class App:
     """The app's process, and a way to talk to it."""
 
-    def __init__(self, folder: str, ollama: str, **options):
+    def __init__(self, folder: str, ollama: str, check, **options):
+        """check: called while waiting for an answer. It raises to stop."""
+        self._check = check
         self._log = open(os.path.join(folder, "errors.log"), "w", encoding="utf-8")
         self.process = subprocess.Popen(command("app", options), env=worker_env(folder, ollama, free_port()), cwd=folder,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log, text=True, encoding="utf-8")
+        try:                                # who it is, number and starting time, for close()
+            self._born = psutil.Process(self.process.pid)
+        except psutil.Error:
+            self._born = None
         self._answers: queue.Queue = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -921,10 +1002,15 @@ class App:
         self._answers.put({"error": "the app ended"})
 
     def hear(self, timeout: float) -> dict:
-        try:
-            answer = self._answers.get(timeout=timeout)
-        except queue.Empty:
-            answer = {"error": "the app doesn't answer"}
+        end, answer = time.monotonic() + timeout, None
+        while answer is None:
+            self._check()
+            left = end - time.monotonic()
+            try:
+                answer = self._answers.get(timeout=max(0.0, min(LOOK_EVERY, left)))
+            except queue.Empty:
+                if left <= LOOK_EVERY:
+                    answer = {"error": "the app doesn't answer"}
         if "error" in answer:
             raise RuntimeError(answer["error"])
         return answer
@@ -935,11 +1021,14 @@ class App:
         return self.hear(timeout)
 
     def close(self) -> None:
-        """Only ever this app and what it started itself."""
+        """Only ever this app and what it started itself. Its number is not looked up
+        again: by now that can be another program's, with children of its own."""
+        family = []
         try:
-            family = psutil.Process(self.process.pid).children(recursive=True)
+            if self._born is not None and self._born.is_running():
+                family = self._born.children(recursive=True)
         except psutil.Error:
-            family = []
+            pass
         for p in (*family, self.process):
             try:
                 p.kill()
@@ -949,32 +1038,47 @@ class App:
         self._log.close()
 
 
-def app_phases(folder: str, model: NoModel, seconds: float, every: float, settle: float, species: str, memories: int) -> dict:
+def app_phases(folder: str, model: NoModel, seconds: float, every: float, settle: float, species: str, memories: int, look=None) -> dict:
+    """look: see LOOK_FOR_GAMES. Asked before the window opens and all the time after
+    that. When it isn't sure, the app is ended at once and there is no report."""
     if mindful_runs():
         raise Refused("Mindful is running. Close it first: two of them can't be told apart by eye, and both use the computer.")
-    app = App(folder, model.url, species=species, memories=memories)
+
+    def check() -> None:
+        no_game(look)
+
+    check()
+    app = App(folder, model.url, check, species=species, memories=memories)
 
     def counted() -> Counter:
         return model.kinds() + Counter(embedding=app.tell("count")["embeddings"])
 
+    def card():
+        found = read_gpu()                      # can take 5 seconds, and nobody looks for a game meanwhile
+        check()
+        return found
+
     try:
         began = time.monotonic()
         first = app.hear(240)
-        result = {"start seconds": round(time.monotonic() - began, 1), "page loaded": first["loaded"], "phases": {}}
+        result = {"start seconds": round(time.monotonic() - began, 1), "page loaded": first["loaded"],
+                  "looked for a real game": True, "phases": {}}
         sampler = Sampler(app.process.pid)
         for name, commands in zip(PHASES, ([], ["hide"], ["show", "game on"])):
             print(f"{name}: {settle:.0f} seconds to settle, then {seconds:.0f} seconds measuring...")
             state, asked = first, counted()
             for line in commands:
                 asked = counted()               # right before the last one, so that settling counts too
+                check()                         # showing a window over a game is the worst moment
                 state = app.tell(line)
-            time.sleep(settle)
-            settled, before = counted() - asked, read_gpu()
-            phase = sampler.watch(seconds, every)
-            new = counted() - asked
-            phase.update({"page": state["page"], "model requests": sum(new.values()), "of which while settling": sum(settled.values()),
+            settling = sampler.watch(settle, every, check=check) if settle else None
+            settled, before = counted() - asked, card()
+            phase = sampler.watch(seconds, every, check=check)
+            new, after = counted() - asked, app.tell("look")        # looking wakes the page, so only after measuring
+            phase.update({"settling": settling, "page": state["page"], "page afterwards": after["page"],
+                          "pretended game": [state["game"], after["game"]], "model requests": sum(new.values()), "of which while settling": sum(settled.values()),
                           "by kind": {kind: new[kind] for kind in ("generate", "chat", "embedding")},
-                          "graphics card": {"before": before, "after": read_gpu()}})
+                          "graphics card": {"before": before, "after": card()}})
             result["phases"][name] = phase
         app.tell("game off")
         app.process.stdin.write("quit\n")
@@ -982,10 +1086,14 @@ def app_phases(folder: str, model: NoModel, seconds: float, every: float, settle
         try:
             last = app.hear(30)
             result["closed by itself"], result["refused"] = True, last["refused"]
+        except Interrupted:
+            raise
         except RuntimeError:
             result["closed by itself"], result["refused"] = False, None
         result.update({"all requests": dict(model.asked), "processes that vanished while looking": sampler.vanished})
         return result
+    except Interrupted:                         # nothing is wrong with the app, so no logs
+        raise
     except (RuntimeError, OSError):
         log = Path(folder, "app.log")
         print(log.read_text(encoding="utf-8", errors="replace")[-3000:] if log.exists() else "It didn't get as far as a log.")
@@ -1066,9 +1174,97 @@ def metrics(report: dict) -> dict:
     if "quality" in results:
         found["forbidden memories shown"] = results["quality"]["forbidden memories shown"]
     for name, phase in results.get("app", {}).get("phases", {}).items():
-        found.update({f"{name}: {key}": phase["groups"]["app"][key] for key in ("cpu %", "cpu p95 %", "private MiB") if phase["groups"]["app"]})
+        app = phase["groups"]["app"] or {}
+        found.update({f"{name}: {key}": app[key] for key in ("cpu %", "cpu p95 %", "private MiB") if app.get(key) is not None})
+        if (top := highest(phase)) is not None:
+            found[f"{name}: private MiB sampled peak"] = round(top / MIB, 1)
         found[f"{name}: model requests"] = phase["model requests"]
     return found
+
+
+def highest(phase: dict):
+    """The most private bytes seen in a phase, with its time to settle. None: not known."""
+    tops = [(part["groups"].get("app") or {}).get("private bytes sampled peak") for part in (phase, phase.get("settling")) if part]
+    return None if None in tops else max(tops)
+
+
+def gaps(part: dict, seconds: float, every: float, app: bool = True) -> list:
+    """Why these numbers don't hold for the time they should be about. Something that
+    the report doesn't tell is a gap too."""
+    if not all(finite(n) and n > 0 for n in (seconds, every, part.get("seconds"), part.get("longest interval"))):
+        return ["how long it was watched is not known"]
+    found, looks = [], part.get("samples")
+    if type(looks) is not int or looks < 2:
+        return ["how often it was looked is not known"]
+    # So many looks, never further apart than that, have to fill the time. Both are rounded to 0.001.
+    longest, rounding = part["longest interval"], 0.001 * looks
+    if (looks - 1) * longest + rounding < part["seconds"] or longest > part["seconds"] + rounding:
+        found.append(f"{looks} looks, at most {longest:g} seconds apart, can't be {part['seconds']:g} seconds")
+    machine = part.get("machine") or {}
+    found += [f"whole computer: {key} is not known" for key in ("cpu %", "used MiB") if not (finite(machine.get(key)) and machine[key] >= 0)]
+    if part["seconds"] < seconds - 0.01:
+        found.append(f"watched for {part['seconds']:g} of {seconds:g} seconds")
+    if part["longest interval"] > 2 * every + 1:
+        found.append(f"nobody looked for {part['longest interval']:g} seconds, instead of every {every:g}")
+    if not app:
+        return found
+    for group in ("app", "python", "window"):
+        seen = (part["groups"].get(group) or {}).get("seen in", 0)
+        if type(seen) is not int or seen != looks:
+            found.append(f"{group} seen in {seen} of {looks} looks")
+    for group in ("app", "python", "window", "helpers"):
+        numbers = part["groups"].get(group)
+        if not numbers:                     # told above, and helpers don't have to be there
+            continue
+        if group == "helpers" and not (type(numbers.get("seen in")) is int and 2 <= numbers["seen in"] <= looks):
+            found.append(f"helpers seen in {numbers.get('seen in')} of {looks} looks")
+        wrong = [key for key in ("cpu %", "cpu p95 %", "private MiB", "private bytes sampled peak", "resident MiB")
+                 if not (finite(numbers.get(key)) and numbers[key] >= 0)]
+        found += [f"{group}: {key} is not known" for key in wrong]
+        if not wrong and numbers["private bytes sampled peak"] / MIB < numbers["private MiB"] - 0.1:
+            found.append(f"{group}: the highest private memory is less than the middle one")
+    core = part.get("core")
+    if not (isinstance(core, list) and core and all(
+            isinstance(who, list) and len(who) == 2 and type(who[0]) is int and who[0] > 0 and finite(who[1]) and who[1] > 0 for who in core)):
+        found.append("which processes the app consisted of is not known")
+    unread = part.get("unread")
+    if unread is None or any(unread.get(group) for group in ("app", "python", "window", "helpers")):
+        found.append("not every process of the app could be read, so the sums are too low")
+    if type(part.get("core ended")) is not int or part["core ended"] != 0:
+        found.append("the app or its window ended or was replaced")
+    return found
+
+
+def app_faults(app: dict, parameters: dict) -> list:
+    """What makes the app's numbers no measurement, and the maximum."""
+    minutes, every, settle = (parameters.get(name, math.nan) for name in ("minutes", "every", "settle"))
+    found, cores = [], []
+    if app.get("looked for a real game") is not True:
+        found.append("nobody looked whether a real game ran")
+    for name, phase in app["phases"].items():
+        found += [f"{name}: {why}" for why in gaps(phase, minutes * 60, every)]
+        cores.append(phase.get("core"))
+        if settle != 0:
+            settling = phase.get("settling") or {"groups": {}}
+            found += [f"{name}, while settling: {why}" for why in gaps(settling, settle, every)]
+            cores.append(settling.get("core"))
+        page, pages = "hidden" if name == "hidden" else "visible", (phase.get("page"), phase.get("page afterwards"))
+        if pages != (page, page):
+            found.append(f"{name}: the page was {pages[0]} before and {pages[1]} after, not {page}")
+        if phase.get("pretended game") != [name == "game"] * 2:
+            found.append(f"{name}: the pretended game was not {'on' if name == 'game' else 'off'} all the time")
+        top = highest(phase)
+        if top is not None and top > MAXIMUM:
+            found.append(f"{name}: {top / MIB:.1f} MiB private ({top / 1e6:.1f} MB), and the maximum is {MAXIMUM / MIB:.1f} MiB ({MAXIMUM / 1e6:.0f} MB)")
+    if any(core != cores[0] for core in cores):
+        found.append("the app or its window was replaced between two phases")
+    return found
+
+
+def too_short(report: dict) -> list:
+    """Phases that are fine for a try-out, but say nothing about a limit or a change."""
+    return [name for name, phase in report["results"].get("app", {}).get("phases", {}).items()
+            if not (phase.get("seconds", 0) >= SHORTEST and phase.get("samples", 0) >= FEWEST)]
 
 
 def missing(report: dict) -> list:
@@ -1102,6 +1298,10 @@ def faults(report: dict) -> list:
         if not isolation["can talk to itself"]:
             found.append("the guard is too strict: the app's server can't work")
     numbers = metrics(report)
+    found += [f"{name} is not a number" for name, value in numbers.items() if not finite(value)]
+    if results.get("closed"):
+        parameters = report["parameters"]
+        found += [f"closed: {why}" for why in gaps(results["closed"], parameters.get("minutes", math.nan) * 60, parameters.get("every"), app=False)]
     found += [f"{name}: {numbers[name]}" for name in ("game: model requests", "full checks in ordinary reads") if numbers.get(name)]
     app = results.get("app")
     if app:
@@ -1110,8 +1310,7 @@ def faults(report: dict) -> list:
             found.append("the app had to be ended, so it couldn't tell whether it tried something that isn't allowed")
         if not app["page loaded"]:
             found.append("the page didn't load, so the window's numbers mean nothing")
-        if app["phases"].get("hidden", {}).get("page") != "hidden":
-            found.append("the page didn't notice that it was hidden")
+        found += app_faults(app, report["parameters"])
     if results.get("model", {}).get("usable") is False:
         found.append("the model's numbers are not usable: another model was loaded too, or it stayed")
     return found
@@ -1123,6 +1322,9 @@ def compare(old: dict, new: dict) -> tuple[list, bool]:
     for label, report in (("old", old), ("new", new)):
         for fault in faults(report):            # looked for again, not taken from the file
             lines.append(f"NOT COMPARABLE: the {label} report has a fault: {fault}")
+            good = False
+        for name in too_short(report):
+            lines.append(f"NOT COMPARABLE: the {label} report is too short: {name}")
             good = False
     for what in ("schema", "mode", "parameters", "machine"):
         if old.get(what) != new.get(what):
@@ -1157,17 +1359,25 @@ def show(report: dict) -> int:
     for name, phase in {**results.get("app", {}).get("phases", {}), **({"closed": results["closed"]} if "closed" in results else {})}.items():
         print(f"\n{name}, {phase['seconds']} seconds. Whole computer: {phase['machine']['cpu %']}% processor, {phase['machine']['used MiB']} MiB in use")
         for group, g in phase["groups"].items():
-            print(f"  {group:<9}" + ("not running" if g is None else f"{g['cpu %']:>7.2f}% processor {g['private MiB']:>8.0f} MiB private, {g['processes']} processes"))
+            unread = sum(phase["unread"].get(part, 0) for part in (("app", "python", "window", "helpers") if group == "app" else (group,)))
+            if g is None:
+                print(f"  {group:<9}" + ("could not be read" if unread else "not running"))
+                continue
+            private = "private memory not known" if g["private MiB"] is None else \
+                f"{g['private MiB']:>8.1f} MiB private (sampled peak {g['private MiB sampled peak']:.1f})"
+            print(f"  {group:<9}{g['cpu %']:>7.2f}% processor {private}, {g['resident MiB']:.1f} MiB resident, {g['processes']} processes"
+                  + (f", INCOMPLETE: {unread} times one couldn't be read" if unread else ""))
     if "model" in results:
         print("\n" + json.dumps(results["model"], indent=2))
     print()
     for name, value in numbers.items():
         print(f"{name:<34} {value:>10}")
-    print("\nAgainst the proposed targets:")
+    print("\nAgainst the targets:")
+    short, wrong = too_short(report), faults(report)
     for name, limit, about in BUDGETS:
-        verdict = "not measured" if name not in numbers else "within" if numbers[name] <= limit else "OVER"
+        verdict = "not measured" if name not in numbers else "OVER" if not numbers[name] <= limit else \
+            "too short" if name.split(":")[0] in short else "see FAULT" if wrong else "within"
         print(f"  {verdict:<13} {name} at most {limit} ({about})")
-    wrong = faults(report)
     for fault in wrong:
         print(f"FAULT: {fault}")
     return int(bool(wrong))
@@ -1209,7 +1419,8 @@ def main(argv=None) -> int:
             return 2
         print("\n".join(lines))
         return int(not good)
-    if args.every <= 0 or getattr(args, "minutes", 1) <= 0 or \
+    lengths = (args.every, getattr(args, "minutes", 1), getattr(args, "settle", 0))
+    if not all(map(finite, lengths)) or min(lengths[:2]) <= 0 or lengths[2] < 0 or \
             min(getattr(args, name, 1) for name in ("queries", "cold", "repeat", "calls")) < 1 or min(getattr(args, "sizes", [1])) < 1:
         parser.error("durations and numbers have to be more than 0")
     if args.mode == "app" and not args.show_window:
@@ -1234,7 +1445,8 @@ def main(argv=None) -> int:
             try:
                 with sandbox() as folder:
                     if args.mode == "app":
-                        results["app"] = app_phases(folder, model, args.minutes * 60, args.every, args.settle, args.species, args.memories)
+                        results["app"] = app_phases(folder, model, args.minutes * 60, args.every, args.settle, args.species, args.memories,
+                                                    LOOK_FOR_GAMES)
                     else:
                         if args.mode == "smoke":
                             print("Checking the isolation, and pretending to play...")
