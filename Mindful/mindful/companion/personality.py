@@ -26,7 +26,7 @@ import threading
 from typing import TYPE_CHECKING, Optional
 
 import requests
-from mindful.core.gpu import llm_post
+from mindful.core.gpu import llm_post, note_usage
 
 from mindful.core.alignment import get_alignment_preamble
 from mindful.core.config import (
@@ -223,10 +223,19 @@ CONTEXT_VERBATIM_TURNS = 8       # keep last N turns verbatim in prompt
 CONTEXT_SUMMARY_THRESHOLD = 16   # summarise when history exceeds this many turns
 
 
+# The running summary of this session's older messages. `covered` counts from the
+# first message of the session, `dropped` is how many have left the buffer.
+# `version` goes up when the summary is thrown away, so that a summary still being
+# written at that moment is not kept.
+_summary = {"text": "", "covered": 0, "dropped": 0, "version": 0}
+_summary_lock = threading.Lock()    # throwing it away, or checking the version and keeping it
+
+
 def _push_history(role: str, content: str) -> None:
     _conversation_history.append({"role": role, "content": content})
     if len(_conversation_history) > _MAX_HISTORY_TURNS * 2:
         _conversation_history.pop(0)
+        _summary["dropped"] += 1
 
 
 def _push_recent_response(text: str) -> None:
@@ -253,8 +262,24 @@ def clear_history() -> None:
 
     Also callable in tests or on manual session reset.
     """
-    _conversation_history.clear()
-    _recent_companion_responses.clear()
+    with _summary_lock:
+        _conversation_history.clear()
+        _recent_companion_responses.clear()
+        _summary.update(text="", covered=0, dropped=0, version=_summary["version"] + 1)
+
+
+def apply_corrections() -> None:
+    """Take what the owner just corrected out of this session's conversation.
+
+    The summary may have the wrong fact woven into it, so it is thrown away and
+    made again from the messages that are left.
+    """
+    from mindful.memory import corrections
+    hides = corrections.get().hides
+    with _summary_lock:
+        _conversation_history[:] = [m for m in _conversation_history if not hides(m["content"])]
+        _recent_companion_responses[:] = [r for r in _recent_companion_responses if not hides(r)]
+        _summary.update(text="", covered=0, dropped=0, version=_summary["version"] + 1)
 
 
 def get_history() -> list[dict]:
@@ -438,19 +463,22 @@ def _manage_conversation_context(
     If conversation history is long, summarise older turns.
     Returns (summary_text, recent_turns_verbatim).
 
-    Keeps the last CONTEXT_VERBATIM_TURNS turns in full.
-    Older turns are compressed into a brief summary injected as system context.
+    Keeps the last CONTEXT_VERBATIM_TURNS to CONTEXT_SUMMARY_THRESHOLD turns in
+    full. Older turns are folded into a running summary, injected as system
+    context. The summary is kept, so it costs one model call per several turns
+    and not one in front of every reply.
     The companion will not notice or mention that history was summarised.
     """
-    # Count turns (pairs of user + assistant messages)
-    turn_count = len(conversation_history) // 2
-    if turn_count <= CONTEXT_SUMMARY_THRESHOLD:
-        return "", conversation_history
+    version = _summary["version"]               # before any message is read
+    # Everything the summary does not cover yet
+    unsummarised = conversation_history[max(0, _summary["covered"] - _summary["dropped"]):]
+    if len(unsummarised) // 2 <= CONTEXT_SUMMARY_THRESHOLD:
+        return _summary["text"], unsummarised
 
     # Split: older turns to summarise, recent turns to keep verbatim
     verbatim_msg_count = CONTEXT_VERBATIM_TURNS * 2
-    older_turns = conversation_history[:-verbatim_msg_count]
-    recent_turns = conversation_history[-verbatim_msg_count:]
+    older_turns = unsummarised[:-verbatim_msg_count]
+    recent_turns = unsummarised[-verbatim_msg_count:]
 
     # Build a readable summary of older turns
     older_text = "\n".join([
@@ -462,15 +490,20 @@ def _manage_conversation_context(
         "Summarise this conversation history in 3-4 sentences.\n"
         "Focus on: key topics discussed, conclusions reached, and the emotional tone.\n"
         "Be specific, not generic.\n\n"
-        f"Conversation:\n{older_text}\n\nSummary:"
+        + (f"What came before it, to be included in the summary:\n{_summary['text']}\n\n" if _summary["text"] else "")
+        + f"Conversation:\n{older_text}\n\nSummary:"
     )
 
     try:
         summary = _call_ollama_simple(summary_prompt, max_tokens=200)
-        return summary, recent_turns
     except Exception:
-        # Fall back to just using recent turns without a summary
-        return "", recent_turns
+        summary = ""
+    with _summary_lock:
+        if summary and version == _summary["version"]:
+            _summary["text"] = summary
+            _summary["covered"] = _summary["dropped"] + len(conversation_history) - verbatim_msg_count
+    # Without a new summary, go on with the old one; the next message tries again.
+    return _summary["text"], recent_turns
 
 
 def _build_messages_with_context(augmented_user_message: str) -> list[dict]:
@@ -686,13 +719,22 @@ def _build_response_context(
       system_prompt  str   Full system prompt including alignment preamble.
       messages       list  Chat message list ready for /api/chat (includes history).
       stage_budget   int   Max tokens to generate (scales with stage).
+      revision       int   State of the owner's corrections this is based on.
     """
     from mindful.core import growth
 
     state_data = state.get()
     stage = growth.stage_for_xp(int(state_data.get("xp_total", 0) or 0))
 
-    self_model_text = _self_model_text_for(state)
+    from mindful.memory import corrections
+    book = corrections.get()
+    revision = book.settled_revision()          # before any memory or chat is read
+    # When it can't be told what is being erased, the bridge gives no memories. Then
+    # leave out what was made of them earlier as well: the self-description, and
+    # this session's chat with its summary. Nothing of it is thrown away.
+    uncertain = mind_bridge.memory_condition() == "unavailable"
+    self_model_text = "" if uncertain else book.clean(_self_model_text_for(state))
+    recent_screen = [s for s in recent_screen or [] if not book.hides(str(s))]
     system_prompt = build_system_prompt(state_data, species_data, self_model_text)
 
     k_depth = max(2, stage.retrieval_depth)
@@ -702,24 +744,38 @@ def _build_response_context(
     young = stage.retrieval_depth < 5          # hatchling
     deep = stage.retrieval_depth >= 8          # adolescent and beyond
 
-    try:
-        relevant_memories = mind_bridge.retrieve_for_context(user_message, k=k_depth)
-        memory_context = _format_memories(relevant_memories)
-    except Exception:
-        memory_context = ""
+    messages = [{"role": "user", "content": user_message}] if uncertain else _build_messages_with_context(user_message)
+    # Every exchange is also stored as a memory, so what was just said would come
+    # back as "memories" next to the conversation itself. Say each thing once.
+    told = {_bare(m["content"]) for m in messages}
 
-    recent_memory_context = ""
     try:
-        recent_memories = [] if young else mind_bridge.retrieve_recent(n=min(8, stage.retrieval_depth))
-        recent_memory_context = _format_memories(recent_memories)
+        relevant_memories = list(mind_bridge.retrieve_for_context(user_message, k=k_depth, replaced=True))
     except Exception:
-        recent_memory_context = ""
+        relevant_memories = []
+    try:
+        recent_memories = [] if young else list(mind_bridge.retrieve_recent(n=min(8, stage.retrieval_depth), replaced=True))
+    except Exception:
+        recent_memories = []
+    # Compared once, together (replaced=True above): the search may find only what the
+    # owner has replaced since, with the newer version among the recent ones. Each list
+    # by itself could drop the middle of coffee, tea, cocoa, and with it that coffee is
+    # over. Before _untold, because a newer version said in this chat still counts.
+    from mindful.memory import owner_updates
+    relevant_memories, recent_memories = owner_updates.across(relevant_memories, recent_memories, query=user_message)
+    # Beliefs are also ordinary retrieval candidates; apply one reversible
+    # precedence rule to both memory lists and accumulated beliefs. It may
+    # use only authoritative facts actually visible in the resulting prompt.
+    memory_context, recent_memory_context, omit_guess = _authoritative_memory_notes(
+        relevant_memories, recent_memories, messages, told, user_message,
+        current="" if book.hides(user_message) else user_message, adaptive=deep)
 
     understanding_section = ""
     try:
         if young:
             raise LookupError("too young for accumulated understanding")
-        beliefs = mind_bridge.get_beliefs()[:5]
+        from itertools import islice
+        beliefs = list(islice((b for b in mind_bridge.get_beliefs() if not omit_guess(b)), 5))
         patterns = mind_bridge.get_patterns()[:4]
         contradictions = mind_bridge.get_contradictions()
         lines = []
@@ -780,6 +836,9 @@ def _build_response_context(
         screen_context = f"\nCurrent screen observations:\n{screen_lines}"
 
     context_prefix = ""
+    corrected = book.prompt_text(user_message)
+    if corrected:
+        context_prefix += f"[Your owner corrected you. This is right, whatever else you remember:\n{corrected}]\n\n"
     if memory_context:
         context_prefix += f"[Relevant memories from our history:\n{memory_context}]\n\n"
     if recent_memory_context:
@@ -807,12 +866,12 @@ def _build_response_context(
     # Notes and rules go before the conversation, their words come last and bare. With
     # the notes in between, the model answered the notes, or the question before.
     system_prompt += f"\n\n{background}{body}HOW TO REPLY: {_reply_rule(stage)}{body_rule}"
-    messages = _build_messages_with_context(user_message)
     return {
         "system_prompt": system_prompt,
         "messages": messages,
         "stage_budget": stage_budget,
         "stage": stage,
+        "revision": revision,
     }
 
 
@@ -821,26 +880,37 @@ def _run_response_postprocessing(
     companion_text: str,
     state: "CompanionState",
     mind_bridge: "MINDBridge",
+    revision: Optional[int] = None,
 ) -> None:
     """Run all post-generation side effects.
 
     Updates conversation history, stores memory, awards fatigue.
     Called once by both the blocking and streaming paths on the committed text.
+
+    When the owner corrected or erased something while the reply was written, the
+    reply may repeat it in any wording. The exchange has then been shown, but
+    leaves no trace: not in the history (and so not in a later summary) and not
+    in memory. The question goes too, as it may name the erased thing itself.
     """
-    _push_history("user", user_message)
-    _push_history("assistant", companion_text)
-    _push_recent_response(companion_text)
+    from mindful.memory import corrections
+    with corrections.get().unchanged_since(revision) as current:
+        if current:
+            _push_history("user", user_message)
+            _push_history("assistant", companion_text)
+            _push_recent_response(companion_text)
+            try:
+                mind_bridge.store_conversation(user_message, companion_text)
+                state.increment_memory_count()
+            except Exception as e:
+                print(f"[personality] Memory store error: {e}")
 
-    try:
-        mind_bridge.store_conversation(user_message, companion_text)
-        state.increment_memory_count()
-    except Exception as e:
-        print(f"[personality] Memory store error: {e}")
-
-    try:
-        maybe_write_memory(user_message, companion_text, state, mind_bridge)
-    except Exception as e:
-        print(f"[personality] maybe_write_memory error (non-fatal): {e}")
+    if current:
+        try:
+            maybe_write_memory(user_message, companion_text, state, mind_bridge, revision)
+        except Exception as e:
+            print(f"[personality] maybe_write_memory error (non-fatal): {e}")
+    else:
+        print("[personality] Memories were changed during this reply; the exchange is not kept.")
 
     state.add_fatigue(FATIGUE_PER_CONVERSATION)
 
@@ -861,7 +931,7 @@ def _ollama_generate_blocking(
             "Be direct. Speak from your own perspective without hedging."
         )
         said = " ".join(_recent_companion_responses[-2:])
-        if said and messages:
+        if said and len(messages) > 1:      # without the chat itself, don't quote from it either
             messages = [*messages[:-1], {**messages[-1], "content": messages[-1]["content"] + (
                 f"\nYou have ALREADY said this, so do not say any of it again: {said[:600]}\n"
                 "Answer only their newest message, with something new.")}]
@@ -941,7 +1011,7 @@ def _generate_response_inner(
         print("[personality] Max regeneration attempts reached, returning best available response")
 
     companion_text = _fit_to_stage(companion_text, ctx["stage"])
-    _run_response_postprocessing(user_message, companion_text, state, mind_bridge)
+    _run_response_postprocessing(user_message, companion_text, state, mind_bridge, ctx["revision"])
     return companion_text
 
 
@@ -1026,6 +1096,7 @@ def generate_response_stream(
                         streamed_text += token
                         yield f'data: {_json.dumps({"t": token})}\n\n'
                     if chunk.get("done"):
+                        note_usage("reply", chunk)
                         break
 
         except requests.exceptions.ConnectionError:
@@ -1040,7 +1111,7 @@ def generate_response_stream(
         if stream_error:
             companion_text = stream_error
             yield f'data: {_json.dumps({"error": companion_text})}\n\n'
-            _run_response_postprocessing(user_message, companion_text, state, mind_bridge)
+            _run_response_postprocessing(user_message, companion_text, state, mind_bridge, ctx["revision"])
             return
 
         streamed_text = streamed_text.strip()
@@ -1083,7 +1154,7 @@ def generate_response_stream(
                         print(f"[personality] Retry {retry_attempt} error: {e}")
 
         companion_text = _fit_to_stage(companion_text, stage_for_fit)
-        _run_response_postprocessing(user_message, companion_text, state, mind_bridge)
+        _run_response_postprocessing(user_message, companion_text, state, mind_bridge, ctx["revision"])
         yield f'data: {_json.dumps({"done": True, "text": companion_text, "mood": state.mood})}\n\n'
 
     finally:
@@ -1253,13 +1324,88 @@ def generate_curiosity_question(
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 
-def _format_memories(memories: list) -> str:
-    """Format a list of memory dicts into a readable context string."""
+_MEMORY_TAG = re.compile(r"^(?:\d{4}-\d\d-\d\d \d\d:\d\d )?(?:\[(?:user|companion|inner|self-noted)\] )?")
+
+
+def _bare(text: str) -> str:
+    """A memory without the time and speaker the bridge puts in front of it."""
+    return _MEMORY_TAG.sub("", text or "").strip()
+
+
+def _untold(memories: list, told: set) -> list:
+    """Drop memories whose text is already in `told`, and add the rest to it."""
+    fresh = []
+    for m in memories:
+        text = _bare(m.get("content", ""))
+        if text and text not in told:
+            told.add(text)
+            fresh.append(m)
+    return fresh
+
+
+def _authoritative_memory_notes(relevant: list, recent: list, messages: list, told: set,
+                                query: str, *, current: str, adaptive: bool):
+    """Format identical bounded note sections, omitting only conflicting guesses.
+
+    Ensure the explicit authority that is relied on survives formatting and
+    deduplication. Re-render if necessary, dropping candidate authorities that
+    got clipped or crowded out, rather than suppressing a guess without its
+    direct evidence. The fact set only shrinks, and candidate lists are small.
+    """
+    from mindful.memory import belief_authority as authority
+
+    def render(a, b):
+        seen = set(told)
+        try:
+            first = _format_memories(_untold(a, seen), adaptive=adaptive)
+        except Exception:
+            first = ""
+        try:
+            second = _format_memories(_untold(b, seen))
+        except Exception:
+            second = ""
+        return first, second
+
+    original = render(relevant, recent)
+    scope = authority.query_scope(query)
+    if scope is None or (scope.mode=="explicit" and not authority.owner_statement(current)):
+        return *original, lambda row: False
+    rows = relevant + recent
+    facts = authority.visible_evidence(rows, original, messages, current)
+    while facts:
+        def omit_guess(row, facts=facts):
+            return authority.omit(row, scope, facts)
+
+        proposed = render([m for m in relevant if not omit_guess(m)],
+                          [m for m in recent if not omit_guess(m)])
+        kept = facts & authority.visible_evidence(rows, proposed, messages, current)
+        if kept == facts:
+            return *proposed, omit_guess
+        facts = kept
+    return *original, lambda row: False
+
+
+def _format_memories(memories: list, *, adaptive: bool = False) -> str:
+    """Keep relevant mature-stage context within a fixed rendered budget.
+
+    Recent observations and younger stages retain their old six-row, 200-character
+    behavior. Mature relevant context fairly shares the space among eight ranked
+    rows; short facts release spare room to longer memories.
+    """
     if not memories:
         return ""
-    lines = []
-    for m in memories[:6]:
-        content = m.get("content", "")[:200]
-        if content:
-            lines.append(f"  • {content}")
-    return "\n".join(lines)
+    prefix = "  \u2022 "
+    if not adaptive:
+        return "\n".join(prefix + content for m in memories[:6] if (content := m.get("content", "")[:200]))
+    contents = [content[:400] for m in memories[:8] if (content := m.get("content", ""))]
+    if not contents:
+        return ""
+    remaining = 1200 - len(prefix) * len(contents) - (len(contents) - 1)
+    sizes = [0] * len(contents)
+    pending = len(contents)
+    for i in sorted(range(len(contents)), key=lambda i: len(contents[i])):
+        share = (remaining + pending - 1) // pending
+        sizes[i] = min(len(contents[i]), share)
+        remaining -= sizes[i]
+        pending -= 1
+    return "\n".join(prefix + content[:size] for content, size in zip(contents, sizes))

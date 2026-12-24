@@ -8,7 +8,9 @@ out of who the user turned out to be. The being's accumulated memories are
 scored against each species' signals, and the closest match emerges.
 
 This roster was reworked to be tighter and more distinct than the original
-eight. Each of the six here is a clear archetype with little overlap, its own
+eight, then widened to eleven. A species name is a KIND of creature and is never
+used as a personal name: that is chosen after hatching, by the being or its owner.
+Each of the eleven here is a clear archetype with little overlap, its own
 palette, and its own per-stage visual forms (the frontend renders a different
 silhouette as the being grows from hatchling to elder). Fewer, stronger species
 means emergence feels meaningful rather than arbitrary.
@@ -172,6 +174,123 @@ SPECIES: dict[str, dict] = {
         "forms": {"hatchling": "wraith_young", "adult": "wraith"},
         "sprite": "wraith",
     },
+    # Signals are matched as plain substrings, so avoid short words that hide
+    # inside others: "art" is in "start", "rest" in "interest", "care" in "careful".
+    "moonhare": {
+        "name": "Moonhare",
+        "description": (
+            "Calm, attentive, gently rhythmic. The Moonhare keeps time by quiet "
+            "things: the evening routine, the pause between tasks, the breath before "
+            "sleep. It believes rest is part of the work."
+        ),
+        "axes": {"ambition": 4, "intensity": 3, "patience": 9, "chaos": 2, "warmth": 8},
+        "traits": [
+            "calm and unhurried company",
+            "notices when it is time to pause",
+            "fond of small rituals",
+            "soft-spoken, with a dry little humour",
+        ],
+        "hatch_signals": [
+            "winding down in the evening", "keeps a daily routine", "takes regular breaks",
+            "sleep", "calm", "routine", "meditation", "relax", "habit",
+            "journal", "breathe", "evening", "ritual", "peaceful", "moon",
+        ],
+        "palette": {"primary": "#c3c8ec", "glow": "rgba(138, 144, 198, 0.4)"},
+        "forms": {"hatchling": "moonhare_young", "adult": "moonhare"},
+        "sprite": "moonhare",
+    },
+    "mossling": {
+        "name": "Mossling",
+        "description": (
+            "Rooted, nurturing, slow to hurry. The Mossling tends things: plants, "
+            "homes, bodies, long projects that grow in their own time. It trusts "
+            "seasons more than deadlines."
+        ),
+        "axes": {"ambition": 4, "intensity": 3, "patience": 10, "chaos": 3, "warmth": 9},
+        "traits": [
+            "tends to things patiently",
+            "thinks in seasons, not deadlines",
+            "practical about wellbeing",
+            "delighted by anything that grows",
+        ],
+        "hatch_signals": [
+            "spends time outdoors", "looks after plants", "cooking at home",
+            "garden", "plants", "forest", "outdoors", "hiking", "cooking",
+            "recipe", "health", "exercise", "weather", "wildlife", "household",
+        ],
+        "palette": {"primary": "#9cc476", "glow": "rgba(125, 179, 92, 0.4)"},
+        "forms": {"hatchling": "mossling_young", "adult": "mossling"},
+        "sprite": "mossling",
+    },
+    "frillfin": {
+        "name": "Frillfin",
+        "description": (
+            "Open, tender, buoyant. The Frillfin feels the current in a room before "
+            "anyone speaks. It cares about people, asks how things really went, and "
+            "heals quickly."
+        ),
+        "axes": {"ambition": 4, "intensity": 5, "patience": 7, "chaos": 5, "warmth": 10},
+        "traits": [
+            "asks how you really are",
+            "remembers the people in your life",
+            "cheerful without pushing it",
+            "recovers quickly from a bad day",
+        ],
+        "hatch_signals": [
+            "talks about friends", "shares how they feel", "looks after someone",
+            "feeling", "friend", "family", "caring", "emotion", "relationship",
+            "kindness", "support", "partner", "together", "birthday", "comfort",
+        ],
+        "palette": {"primary": "#fbb9cc", "glow": "rgba(103, 215, 218, 0.4)"},
+        "forms": {"hatchling": "frillfin_young", "adult": "frillfin"},
+        "sprite": "frillfin",
+    },
+    "duskwing": {
+        "name": "Duskwing",
+        "description": (
+            "Dramatic, curious, a lover of stories. The Duskwing hangs upside down "
+            "from a plot and looks for the twist. It enjoys a mystery more than its "
+            "answer, and always wants to know what happens next."
+        ),
+        "axes": {"ambition": 5, "intensity": 7, "patience": 6, "chaos": 6, "warmth": 7},
+        "traits": [
+            "treats the day like a story",
+            "enjoys a mystery more than its answer",
+            "a touch theatrical",
+            "always asks what happens next",
+        ],
+        "hatch_signals": [
+            "watches films and series", "reads novels", "talks about characters",
+            "movie", "film", "series", "episode", "novel", "fiction",
+            "storytelling", "character", "plot", "mystery", "fantasy", "horror",
+        ],
+        "palette": {"primary": "#a78bd0", "glow": "rgba(122, 101, 159, 0.45)"},
+        "forms": {"hatchling": "duskwing_young", "adult": "duskwing"},
+        "sprite": "duskwing",
+    },
+    "glowmoth": {
+        "name": "Glowmoth",
+        "description": (
+            "Drawn to beauty, exacting, easily enchanted. The Glowmoth circles a "
+            "colour or a shape until it is right. It notices craft everywhere and "
+            "says so."
+        ),
+        "axes": {"ambition": 6, "intensity": 7, "patience": 6, "chaos": 5, "warmth": 7},
+        "traits": [
+            "notices craft and colour everywhere",
+            "honest about what looks right",
+            "easily enchanted",
+            "returns to a thing until it glows",
+        ],
+        "hatch_signals": [
+            "works on visual design", "draws or paints", "edits photos",
+            "design", "drawing", "painting", "illustration", "colour", "color",
+            "photo", "aesthetic", "beautiful", "sketch", "animation", "typography",
+        ],
+        "palette": {"primary": "#f5ae57", "glow": "rgba(245, 174, 87, 0.4)"},
+        "forms": {"hatchling": "glowmoth_young", "adult": "glowmoth"},
+        "sprite": "glowmoth",
+    },
 }
 
 # Default / fallback species when no clear signal emerges. Warm and neutral.
@@ -243,6 +362,18 @@ def check_hatch_ready(session_count: int, memory_count: int, is_hatched: bool) -
     if memory_count < EGG_MEMORY_THRESHOLD:
         return False
     return True
+
+
+def is_species_label(name: str) -> bool:
+    """True if ``name`` is just what the being is ("Fennec", "the Owl", "egg").
+
+    Keeps the being from taking its species as a personal name.
+    """
+    words = "".join(ch if ch.isalpha() else " " for ch in (name or "").lower()).split()
+    if words and words[0] in ("a", "an", "the", "little"):
+        words = words[1:]
+    labels = {"egg"} | set(SPECIES) | {spec["name"].lower() for spec in SPECIES.values()}
+    return "".join(words) in labels
 
 
 def get_species_data(species_key: str) -> dict:

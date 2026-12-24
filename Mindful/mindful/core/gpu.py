@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import threading
 import time
 
@@ -48,6 +49,43 @@ _fallback_ok: bool | None = None
 _maybe_on_cpu = True       # also at start: an earlier run may have left the model there
 
 
+# What thinking costs, per purpose (the name of the function that asked). Only
+# counts and times are kept, in memory: never a prompt or a reply. MIND's own
+# calls pass through here too, as "memory_reflection" (memory/mind_calls.py).
+_usage: dict[str, dict] = {}
+
+
+def note_usage(purpose: str, reply) -> None:
+    """Add the counters Ollama puts in a finished reply. For a streamed reply,
+    call this with the last chunk."""
+    global _last_own_call_end
+    if not isinstance(reply, dict):
+        return
+
+    def count(key: str) -> int:
+        value = reply.get(key)
+        return value if isinstance(value, int) else 0
+
+    prompt = count("prompt_eval_count")
+    with _lock:
+        u = _usage.setdefault(purpose, {
+            "calls": 0, "prompt_tokens": 0, "reply_tokens": 0, "largest_prompt": 0, "seconds": 0.0, "load_seconds": 0.0})
+        u["calls"] += 1
+        u["prompt_tokens"] += prompt
+        u["reply_tokens"] += count("eval_count")
+        u["largest_prompt"] = max(u["largest_prompt"], prompt)
+        u["seconds"] += count("total_duration") / 1e9
+        u["load_seconds"] += count("load_duration") / 1e9
+        _last_own_call_end = time.time()
+
+
+def usage() -> dict:
+    """Totals per purpose since start, the most expensive first."""
+    with _lock:
+        rows = [(k, {**v, "seconds": round(v["seconds"], 1), "load_seconds": round(v["load_seconds"], 1)}) for k, v in _usage.items()]
+    return dict(sorted(rows, key=lambda kv: -kv[1]["seconds"]))
+
+
 class LLMDeferred(requests.exceptions.ConnectionError):
     """Raised for background calls skipped because the GPU is busy."""
 
@@ -64,50 +102,115 @@ def _gpu_utilisation() -> int | None:
         return None
 
 
-def _fullscreen_foreground() -> str | None:
-    """Name of a foreground window that covers its whole monitor, else None."""
-    try:
-        import win32api
-        import win32gui
-        import win32process
+def _find_fullscreen() -> str | None:
+    """Name of a foreground window that covers its whole monitor, else None.
+    Raises when that can't be found out."""
+    import win32api
+    import win32gui
+    import win32process
 
-        hwnd = win32gui.GetForegroundWindow()
-        if not hwnd:
-            return None
-        if win32gui.GetClassName(hwnd) in ("Progman", "WorkerW", "Shell_TrayWnd"):
-            return None
-        _, pid = win32process.GetWindowThreadProcessId(hwnd)
-        if pid == os.getpid():
-            return None
-        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-        mon = win32api.GetMonitorInfo(win32api.MonitorFromWindow(hwnd))["Monitor"]
-        if left <= mon[0] and top <= mon[1] and right >= mon[2] and bottom >= mon[3]:
-            return win32gui.GetWindowText(hwnd) or "fullscreen app"
-    except Exception:
+    hwnd = win32gui.GetForegroundWindow()
+    if not hwnd:
         return None
+    if win32gui.GetClassName(hwnd) in ("Progman", "WorkerW", "Shell_TrayWnd"):
+        return None
+    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    if pid == os.getpid():
+        return None
+    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+    mon = win32api.GetMonitorInfo(win32api.MonitorFromWindow(hwnd))["Monitor"]
+    if left <= mon[0] and top <= mon[1] and right >= mon[2] and bottom >= mon[3]:
+        return win32gui.GetWindowText(hwnd) or "fullscreen app"
     return None
 
 
+def _fullscreen_foreground() -> str | None:
+    """The same, but not knowing counts as none."""
+    try:
+        return _find_fullscreen()
+    except Exception:
+        return None
+
+
+def _own_work_shows() -> bool:
+    """Mindful itself is, or just was, using the model. Hold _lock."""
+    # Below 0 when the computer's clock was set back: then don't wait for it to catch up.
+    return _inflight > 0 or 0 <= time.time() - _last_own_call_end < _OWN_CALL_GRACE
+
+
+def _busy_during_own_work() -> bool:
+    """The load says nothing now. But when our last call had to go to the
+    processor, the load found before it was not ours, so it still counts."""
+    return _cache["busy"] and _maybe_on_cpu
+
+
 def gpu_busy() -> bool:
-    """True when something other than Mindful is using the GPU right now."""
+    """True when something other than Mindful is using the GPU right now.
+
+    A fullscreen app is looked for every time: that is cheap, and Mindful's own
+    work can't be mistaken for it. The load can, so it is not looked at during
+    and right after an own call. See wait_for_own_load."""
     if not POLITE:
         return False
-    now = time.time()
-    with _lock:
-        if _inflight > 0 or now - _last_own_call_end < _OWN_CALL_GRACE:
-            return _cache["busy"] if _cache["reason"].startswith("fullscreen") else False
-        if now - _cache["at"] < _PROBE_TTL:
-            return _cache["busy"]
-    busy, reason = False, ""
     full = _fullscreen_foreground() if FULLSCREEN_BLOCKS else None
-    util = _gpu_utilisation()
     if full:
-        busy, reason = True, f"fullscreen: {full[:40]}"
-    elif util is not None and util >= UTIL_BUSY_PCT:
-        busy, reason = True, f"gpu at {util}%"
+        with _lock:
+            _cache.update(at=time.time(), busy=True, reason=f"fullscreen: {full[:40]}")
+        return True
     with _lock:
-        _cache.update(at=now, busy=busy, reason=reason, util=util)
+        if _own_work_shows():
+            return _busy_during_own_work()
+        if (0 <= time.time() - _cache["at"] < _PROBE_TTL and _cache["at"] > _last_own_call_end
+                and not _cache["reason"].startswith("fullscreen")):
+            return _cache["busy"]
+    util = _gpu_utilisation()
+    busy = util is not None and util >= UTIL_BUSY_PCT
+    with _lock:
+        if _own_work_shows():           # begun while we looked, so that load may be ours
+            return _busy_during_own_work()
+        _cache.update(at=time.time(), busy=busy, reason=f"gpu at {util}%" if busy else "", util=util)
     return busy
+
+
+def gaming() -> bool:
+    """For what would disturb the owner rather than the graphics card: speaking up,
+    playing, touching the desktop. Holds whatever the settings above say about
+    sharing the card. May take a few seconds; not for the server's event loop."""
+    return bool(_fullscreen_foreground()) or gpu_busy()
+
+
+def surely_no_game() -> bool:
+    """For touching the desktop or files unasked. Not knowing means no: when the
+    window in front can't be seen, the load can't be measured, or that load may be
+    Mindful's own. So a PC without an NVIDIA card never does it. Looks anew every
+    time, whatever the settings say about sharing the card."""
+    with _lock:
+        if _own_work_shows():
+            return False
+    util = _gpu_utilisation()
+    if util is None or util >= UTIL_BUSY_PCT:
+        return False
+    try:
+        return not _find_fullscreen()       # last, because measuring the load can take seconds
+    except Exception:
+        return False
+
+
+def wait_for_own_load(stopped, limit: float = 60.0) -> None:
+    """Between background calls that follow each other closely: wait until our own
+    work no longer shows on the card. Only then can a game in a window be told
+    from it. Returns early when stopped() is true. Raises LLMDeferred when it
+    takes too long, for example because the owner keeps talking."""
+    if not POLITE:
+        return
+    began = time.monotonic()
+    while not stopped():
+        with _lock:
+            if not _own_work_shows():
+                return
+        if time.monotonic() - began > limit:
+            raise LLMDeferred("Mindful itself is busy: background thought deferred")
+        time.sleep(0.2)
 
 
 def _fallback_available() -> bool:
@@ -155,6 +258,7 @@ def _back_to_gpu(model: str) -> None:
 def llm_post(url: str, *, json: dict, foreground: bool = False, **kwargs):
     """Drop-in replacement for requests.post on Ollama endpoints."""
     global _inflight, _last_own_call_end, _maybe_on_cpu
+    purpose = sys._getframe(1).f_code.co_name.lstrip("_")
     payload = dict(json)
     payload.setdefault("keep_alive", KEEP_ALIVE)
     # Thinking models (Qwen 3.5, Gemma 4) would spend the whole reply budget on
@@ -186,7 +290,13 @@ def llm_post(url: str, *, json: dict, foreground: bool = False, **kwargs):
     with _lock:
         _inflight += 1
     try:
-        return requests.post(url, json=payload, **kwargs)
+        response = requests.post(url, json=payload, **kwargs)
+        if not kwargs.get("stream"):
+            try:
+                note_usage(purpose, response.json())
+            except Exception:
+                pass                    # an error page, not a reply
+        return response
     finally:
         with _lock:
             _inflight -= 1
@@ -203,5 +313,7 @@ def status() -> dict:
         "utilisation": _cache["util"],
         "thinking": _inflight > 0,
         "keep_alive": KEEP_ALIVE,
+        "num_ctx": NUM_CTX,
+        "usage": usage(),
         **_stats,
     }

@@ -94,9 +94,10 @@ def print_first_run_welcome() -> None:
 def check_ollama() -> bool:
     """Ping Ollama and report available models."""
     try:
-        resp = requests.get(f"{OLLAMA_BASE_URL}/api/tags", timeout=5)
-        resp.raise_for_status()
-        models = [m["name"] for m in resp.json().get("models", [])]
+        from mindful.core.ollama_startup import ensure
+        models = ensure(OLLAMA_BASE_URL)
+        if models is None:
+            raise ConnectionError("Ollama did not become ready")
         print(f"[startup] Ollama running. Models: {', '.join(models) if models else 'none'}")
 
         # Check required models
@@ -249,6 +250,15 @@ def main() -> None:
         f"Species: {state.species or 'egg'}. "
         f"Name: {state.name or '?'}."
     )
+    # First finish an erasure that was interrupted. Before anything reads a memory,
+    # and before the corrections below, which bring undone ones back into use.
+    print(f"[startup] Erased memories: {mind_bridge.recover()}.")
+    # Memories stored after a correction that repeat the wrong fact, from before
+    # new ones were set aside at once. Nothing is deleted, and undo brings them back.
+    try:
+        print(f"[startup] Corrections: {mind_bridge.apply_corrections()} more memories set aside.")
+    except Exception as e:
+        print(f"[startup] Corrections not applied to MIND yet (non-fatal): {e}")
 
     # ── Create event queue ─────────────────────────────────────────────────────
     event_queue: queue.Queue = queue.Queue()
@@ -468,6 +478,20 @@ def main() -> None:
             print(f"[startup] could not register window with API: {exc}")
 
         window.events.closed += _on_closed
+
+        def _on_shown():
+            """Before the page has loaded: avoid flashing the full rectangle."""
+            try:
+                if sys.platform.startswith("win"):
+                    from mindful.platform.clickthrough import apply_startup_shape
+                    apply_startup_shape(clickthrough.hwnd)      # None, and so nothing, when it isn't surely ours
+            except Exception as exc:
+                print(f"[startup] startup shape skipped: {exc}")
+
+        try:
+            window.events.shown += _on_shown
+        except Exception:
+            pass
 
         def _on_loaded():
             """Runs once the DOM is ready — apply overlay styles + click-through."""

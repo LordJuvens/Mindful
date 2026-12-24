@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import os
 import sys
+from contextlib import closing
 from datetime import datetime, timezone
 from typing import Optional
 
 from mindful.core.config import MIND_PATH, DB_PATH
+from mindful.memory.erasure import ERASING, RETURNED, Erasure, JournalUnavailable, MindStore
 
 
 def _inject_mind_path() -> None:
@@ -41,14 +43,16 @@ def _inject_mind_path() -> None:
 # Inject before any MIND imports
 _inject_mind_path()
 
+_BY_CORRECTION = "owner correction"     # the reason in MIND's log for a memory that was set aside
+
 
 class MINDBridge:
     """
     Clean interface to MIND for Mindful's use.
 
     Provides store, retrieve, reflect, and count operations.
-    All database calls go through MIND's own modules — Mindful
-    never writes to MIND's database directly.
+    Database calls go through MIND's own modules, except where MIND has no
+    function for it: sessions, owner corrections and erasing.
     """
 
     def __init__(self, mind_db_path: Optional[str] = None):
@@ -147,11 +151,39 @@ class MINDBridge:
         }
         try:
             mem_id = save_memory(self._db_path, candidate, self._session_id or 0)
-            self._memories_since_reflect += 1
-            return mem_id
         except Exception as e:
             print(f"[bridge] Save error: {e}")
             return None
+        self._memories_since_reflect += 1
+        self._sort_new_memory(mem_id, content)
+        return mem_id
+
+    def _sort_new_memory(self, memory_id: int, content: str) -> None:
+        """Something that repeats a corrected fact is kept, but set aside at once,
+        so that it takes no place in a search and reflection can't read it.
+
+        The rules are looked at after saving. A correction first adds its rule and
+        then looks for memories, so one made meanwhile either counts here or finds
+        this memory itself. Only a memory that is hidden needs the lock.
+
+        A running reflection may just have read it, and could put it in other
+        words. So that one is stopped, as with a correction, and done again later."""
+        from mind.core.schema import get_connection
+        from mindful.memory import corrections, mind_calls
+        try:
+            book = corrections.get()
+            if not book.hides(content):
+                return
+            with book.changing:
+                if book.hides(content):         # not undone while waiting
+                    try:
+                        with closing(get_connection(self._db_path)) as conn:
+                            self._set_aside(book, conn, [memory_id])
+                    finally:
+                        mind_calls.stop()
+        except Exception as e:
+            # Saved all the same, and still filtered. _read or the next reflection sorts it.
+            print(f"[bridge] New memory not set aside yet: {e}")
 
     def store_conversation(self, user_msg: str, companion_msg: str) -> None:
         """
@@ -209,43 +241,78 @@ class MINDBridge:
         )
 
     # ── Retrieval ─────────────────────────────────────────────────────────────
+    # Every read goes through erasure().visible and _visible, so that nothing the
+    # owner erased or corrected reaches a prompt. When the first can't be told, it
+    # raises, and the read gives nothing; memory_condition() tells why.
 
-    def retrieve_for_context(self, query: str, k: int = 8) -> list:
+    @staticmethod
+    def _visible(memories: list) -> list:
+        from mindful.memory import corrections
+        return corrections.get().visible(memories)
+
+    def _read(self, search) -> list:
+        """For a search with a limit. A hidden memory that MIND still has in use
+        took the place of a good one: set such memories aside, and look once more.
+        That costs something only when there was one, and then not again.
+
+        What is being erased is left out before that comparison: it can't be set
+        aside, so it would cause a second search every time."""
+        rows = self.erasure().visible(search())
+        seen = self._visible(rows)
+        if len(seen) == len(rows):
+            return seen
+        try:
+            self.apply_corrections()
+            return self._visible(self.erasure().visible(search()))
+        except JournalUnavailable:
+            raise
+        except Exception as e:
+            print(f"[bridge] Corrected memories not set aside yet: {e}")
+            return seen
+
+    def retrieve_for_context(self, query: str, k: int = 8, replaced: bool = False) -> list:
         """
         Semantic retrieval of memories relevant to a query.
 
         Args:
             query: Search text.
             k: Maximum results to return.
+            replaced: Also what the owner has replaced since. Only for a caller that
+                puts lists together and gives them to owner_updates.across() itself.
+                What was erased or corrected is left out all the same.
 
         Returns:
-            list[dict]: Memory rows with _score field.
+            list[dict]: Memory rows with _score field. Without what the owner has
+            replaced since, unless the query is about the past (owner_updates.py).
         """
-        from mind.retrieval.retriever import retrieve
+        from mindful.memory import owner_updates, recall
         try:
             # Mindful never shows conflict notes, and checking for them would put
-            # up to ten model calls per memory in front of every reply.
-            return retrieve(
-                self._db_path, query, top_k=k, query_type="GENERAL",
-                check_conflicts=False,
-            )
+            # up to ten model calls per memory in front of every reply. So recall
+            # leaves them out; otherwise it answers as MIND's retrieve() does.
+            rows = self._read(lambda: recall.retrieve(self._db_path, query, top_k=k, query_type="GENERAL"))
+            return rows if replaced else owner_updates.current(rows, query)
         except Exception as e:
             print(f"[bridge] Retrieve error: {e}")
             return []
 
-    def retrieve_recent(self, n: int = 10) -> list:
+    def retrieve_recent(self, n: int = 10, replaced: bool = False) -> list:
         """
         Get the n most recent ACTIVE memories regardless of relevance.
 
         Args:
             n: Number of memories to retrieve.
+            replaced: See retrieve_for_context.
 
         Returns:
-            list[dict]: Memory rows, most recent first.
+            list[dict]: Memory rows, most recent first, without what the owner
+            has replaced since.
         """
         from mind.memory.store import get_active_memories
+        from mindful.memory import owner_updates
         try:
-            return get_active_memories(self._db_path, limit=n)
+            rows = self._read(lambda: get_active_memories(self._db_path, limit=n))
+            return rows if replaced else owner_updates.current(rows)
         except Exception as e:
             print(f"[bridge] Recent retrieve error: {e}")
             return []
@@ -260,50 +327,228 @@ class MINDBridge:
 
     # ── Reflection ────────────────────────────────────────────────────────────
 
+    # False when the last reflection failed or was cut short, for example because
+    # a game started. The counter is then kept, so it is tried again later.
+    last_reflect_complete: bool = True
+
+    def _reflect(self, triggered_by: str, deep: bool) -> bool:
+        from mind.memory.reflect import run_reflection
+        from mindful.core.gpu import LLMDeferred
+        from mindful.memory import mind_calls
+        self.last_reflect_complete = False
+        condition = self.recover()      # not inside reflecting(): it waits for that to end
+        with mind_calls.reflecting(may_write=lambda: self.memory_condition() == "clear"):
+            # In here no erasure can begin, but one may have begun just before.
+            # MIND reads its database itself, also what is being erased or came
+            # back with a backup, so without a clear answer it has to wait.
+            if condition == "clear":
+                condition = self.memory_condition()
+            if condition != "clear":
+                print(f"[bridge] No reflection: erasing is {condition}")
+                return False
+            counted = self._memories_since_reflect
+            # Corrected memories have to be out of the way before, and what it
+            # wrote from them meanwhile afterwards.
+            self.apply_corrections()
+            try:
+                run_reflection(
+                    self._db_path,
+                    triggered_by=triggered_by,
+                    session_id=self._session_id or 0,
+                    deep=deep,
+                    auto_confirm=True,
+                )
+            except LLMDeferred:
+                pass                    # the owner changed something; was_cut_short() is true
+            finally:
+                self.apply_corrections()
+            complete = not mind_calls.was_cut_short()
+            if complete:
+                self._memories_since_reflect -= counted     # those stored meanwhile still count
+            self.last_reflect_complete = complete
+            return complete
+
     def quick_reflect(self) -> str:
         """
-        Run MIND's quick reflection pipeline (Stages 1-3).
+        Run MIND's reflection without pattern mining (Stages 1, 2, 4 and 5).
 
         Returns:
             str: Summary of what happened during reflection.
         """
-        from mind.memory.reflect import run_reflection
         try:
-            run_reflection(
-                self._db_path,
-                triggered_by="mindful_quick",
-                session_id=self._session_id or 0,
-                deep=False,
-                auto_confirm=True,
-            )
-            self.reset_reflect_counter()
-            return "Memory consolidation complete."
+            if self._reflect("mindful_quick", deep=False):
+                return "Memory consolidation complete."
+            return "I had to stop halfway. I'll sort the rest out later."
         except Exception as e:
             print(f"[bridge] Reflect error: {e}")
             return f"Reflection encountered an issue: {e}"
 
     def deep_reflect(self) -> str:
         """
-        Run MIND's full deep reflection pipeline (all 6 stages including
-        belief extraction, contradiction detection, and pattern mining).
+        Run MIND's reflection including pattern mining (Stage 6).
 
         Returns:
             str: Summary of what happened during reflection.
         """
-        from mind.memory.reflect import run_reflection
         try:
-            run_reflection(
-                self._db_path,
-                triggered_by="mindful_deep_sleep",
-                session_id=self._session_id or 0,
-                deep=True,
-                auto_confirm=True,
-            )
-            self.reset_reflect_counter()
-            return "Deep reflection complete."
+            if self._reflect("mindful_deep_sleep", deep=True):
+                return "Deep reflection complete."
+            return "Deep reflection was cut short; the rest follows later."
         except Exception as e:
             print(f"[bridge] Deep reflect error: {e}")
             return f"Deep reflection encountered an issue: {e}"
+
+    # ── Owner corrections ─────────────────────────────────────────────────────
+
+    def apply_corrections(self) -> int:
+        """Set corrected memories aside in MIND (ARCHIVED), so that reflection
+        cannot learn from them, and bring back those no correction hides any more.
+        The same for memories that were erased and came back with a backup, until
+        the owner keeps them. One that is being erased never comes back into use,
+        and when that can't be told, none does.
+
+        Which ones were set aside is remembered in Mindful's database: MIND also
+        archives memories of its own accord, and those must stay archived. So a
+        memory only comes back when it is still ARCHIVED (MIND may have dropped it
+        since), and MIND's log gives a correction as the last reason for that. If
+        the log gives no reason at all, it stays archived too.
+
+        Returns:
+            int: How many memories were set aside just now.
+        """
+        from mind.core.schema import get_connection
+        from mindful.memory import corrections
+        book = corrections.get()
+        with book.changing, closing(get_connection(self._db_path)) as conn:
+            noted = book.set_aside()
+            try:
+                holds = self.erasure().holds()
+            except JournalUnavailable as e:
+                print(f"[bridge] Nothing is brought back: it can't be told what is being erased ({e})")
+                holds = dict.fromkeys(noted, ERASING)
+            active = conn.execute("SELECT id, content FROM memories WHERE status='ACTIVE'").fetchall()
+            wrong = [r["id"] for r in active if holds.get(r["id"]) == RETURNED or book.hides(r["content"])]
+            free = []
+            for memory_id in noted:
+                if holds.get(memory_id):
+                    continue
+                row = conn.execute("SELECT content FROM memories WHERE id=?", (memory_id,)).fetchone()
+                if row is None or not book.hides(row["content"]):
+                    free.append(memory_id)
+            if wrong:
+                self._set_aside(book, conn, wrong)
+            if free:
+                # One pass over the log, which has no index on the memory.
+                reasons = dict(conn.execute("SELECT memory_id, detail FROM audit_log WHERE event_type='ARCHIVED' ORDER BY id").fetchall())
+                back = [i for i in free if reasons.get(i) == _BY_CORRECTION]
+                unknown = [i for i in free if i not in reasons]
+                if unknown:
+                    print(f"[bridge] Not brought back, because MIND's log does not say why they were archived: {unknown}")
+                with conn:
+                    self._move(conn, back, "ARCHIVED", "ACTIVE", "UPDATED")
+                book.forget_set_aside(free)
+        return len(wrong)
+
+    def _set_aside(self, book, conn, memory_ids: list) -> None:
+        """Hold book.changing."""
+        book.note_set_aside(memory_ids)         # first, so that none can get lost
+        with conn:
+            self._move(conn, memory_ids, "ACTIVE", "ARCHIVED", "ARCHIVED")
+
+    @staticmethod
+    def _move(conn, memory_ids: list, old: str, new: str, event: str) -> None:
+        """Only those that still have the old status; MIND may have been first."""
+        now = datetime.now(timezone.utc).isoformat()
+        for i in memory_ids:
+            if conn.execute("UPDATE memories SET status=? WHERE id=? AND status=?", (new, i, old)).rowcount:
+                conn.execute("INSERT INTO audit_log (event_type, memory_id, detail, timestamp) VALUES (?,?,?,?)",
+                             (event, i, _BY_CORRECTION, now))
+
+    def memories_matching(self, correction_id: int) -> list:
+        """Every stored memory one correction is about, also archived ones."""
+        from mind.core.schema import get_connection
+        from mindful.memory import corrections
+        book = corrections.get()
+        with closing(get_connection(self._db_path)) as conn:
+            rows = conn.execute("SELECT id, content FROM memories ORDER BY id DESC").fetchall()
+        return [dict(r) for r in rows if book.is_about(correction_id, r["content"])]
+
+    # ── Erasing for good (erasure.py) ─────────────────────────────────────────
+
+    _journal: tuple = (None, None)      # the corrections it belongs to, and the journal itself
+
+    def erasure(self) -> Erasure:
+        """The only way to erase, and what every read asks first. Made at first
+        use, so nothing can forget to. Raises JournalUnavailable, and is then
+        tried again the next time."""
+        from mindful.memory import corrections, mind_calls, recall
+        book = corrections.get()
+        if self._journal[0] is not book:
+            with book.changing:
+                if self._journal[0] is not book:
+                    def clean_chat():
+                        from mindful.companion import personality
+                        personality.apply_corrections()
+
+                    def protect():
+                        recall.forget()         # the vectors of what was erased go too
+                        self.apply_corrections()
+
+                    self._journal = (book, Erasure(
+                        book, MindStore(self._db_path), book._db,
+                        exclusive=mind_calls.no_reflection,
+                        matches=lambda correction_id: [m["id"] for m in self.memories_matching(correction_id)],
+                        before_scrub=clean_chat,
+                        protect=protect,
+                    ))
+        return self._journal[1]
+
+    def memory_condition(self) -> str:
+        """"clear", "open" while something is being erased, or "unavailable" when
+        that can't be told. Then no memory is used, which is not the same as
+        having none."""
+        try:
+            return self.erasure().condition()
+        except JournalUnavailable:
+            return "unavailable"
+
+    def recover(self) -> str:
+        """Finish erasing that was interrupted, and see whether something erased
+        came back with a backup. At start-up, before anything reads a memory or
+        apply_corrections(), and before every reflection, but never within one.
+
+        Returns:
+            str: memory_condition() after that.
+        """
+        try:
+            for outcome in self.erasure().reconcile():
+                if outcome.status != "done":
+                    print(f"[bridge] Erasing: {outcome.status}, {outcome.remaining} left ({outcome.reason or 'no error'})")
+            returned = self.erasure().check_restored()
+            if returned:
+                print(f"[bridge] {len(returned)} erased memories are back, from a backup? Not used until the owner decides.")
+        except Exception as e:
+            print(f"[bridge] No memory is used: it can't be told what is being erased ({type(e).__name__})")
+            # Also not by a later read that trusts what was known before: a new
+            # journal first has to look successfully.
+            self._journal = (None, None)
+            return "unavailable"
+        return self.memory_condition()
+
+    def erasable(self, correction_id: Optional[int] = None) -> list:
+        """What the owner gets to see before erasing: what a correction is about,
+        or, without one, what came back after it was erased. With every summary
+        made of those. start() refuses any other list."""
+        from mind.core.schema import get_connection
+        journal = self.erasure()
+        if correction_id is None:
+            direct = journal.returned()
+        else:
+            direct = {m["id"] for m in self.memories_matching(correction_id)}
+        with closing(get_connection(self._db_path)) as conn:
+            rows = [conn.execute("SELECT id, content FROM memories WHERE id=?", (i,)).fetchone()
+                    for i in sorted(journal.scope(direct), reverse=True)]
+        return [{**dict(r), "summary": r["id"] not in direct} for r in rows if r]
 
     # ── Full memory access ────────────────────────────────────────────────────
 
@@ -317,7 +562,7 @@ class MINDBridge:
         from mind.memory.store import get_active_memories
         try:
             # Get a large batch for scoring
-            return get_active_memories(self._db_path, limit=2000)
+            return self._read(lambda: get_active_memories(self._db_path, limit=2000))
         except Exception as e:
             print(f"[bridge] get_all_memories error: {e}")
             return []
@@ -348,7 +593,7 @@ class MINDBridge:
         """
         from mind.memory.store import get_beliefs
         try:
-            return get_beliefs(self._db_path)
+            return self._visible(self.erasure().visible(get_beliefs(self._db_path)))
         except Exception as e:
             print(f"[bridge] get_beliefs error: {e}")
             return []
@@ -362,7 +607,7 @@ class MINDBridge:
         """
         from mind.memory.store import get_contradictions
         try:
-            return get_contradictions(self._db_path)
+            return self._visible(self.erasure().visible(get_contradictions(self._db_path)))
         except Exception as e:
             print(f"[bridge] get_contradictions error: {e}")
             return []
@@ -376,7 +621,7 @@ class MINDBridge:
         """
         from mind.memory.store import get_patterns
         try:
-            return get_patterns(self._db_path)
+            return self._visible(self.erasure().visible(get_patterns(self._db_path)))
         except Exception as e:
             print(f"[bridge] get_patterns error: {e}")
             return []
@@ -498,7 +743,7 @@ class MINDBridge:
         """
         from mind.memory.store import get_inner_monologue_memories
         try:
-            memories = get_inner_monologue_memories(self._db_path, limit=limit)
+            memories = self._read(lambda: get_inner_monologue_memories(self._db_path, limit=limit))
             # Strip the '[inner] ' prefix from content for cleaner retrieval
             for m in memories:
                 if m.get("content", "").startswith("[inner] "):

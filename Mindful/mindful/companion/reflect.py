@@ -21,7 +21,7 @@ import time
 from typing import TYPE_CHECKING, Optional
 
 import requests
-from mindful.core.gpu import llm_post
+from mindful.core.gpu import LLMDeferred, llm_post, wait_for_own_load
 
 from mindful.core.alignment import get_alignment_preamble
 from mindful.core.config import CONVERSATION_MODEL, FATIGUE_QUICK_REFLECT_REDUCTION, OLLAMA_BASE_URL
@@ -55,16 +55,32 @@ def quick_reflect(
     start = time.time()
 
     result = mind_bridge.quick_reflect()
-    # Small relief only — quick reflect is consolidation, not full restoration
-    state.reduce_fatigue(FATIGUE_QUICK_REFLECT_REDUCTION)
-    state.increment_reflect_count()
+    complete = mind_bridge.last_reflect_complete
+    if complete:
+        # Small relief only — quick reflect is consolidation, not full restoration
+        state.reduce_fatigue(FATIGUE_QUICK_REFLECT_REDUCTION)
+        state.increment_reflect_count()
 
     elapsed = int(time.time() - start)
-    print(f"[reflect] Quick reflect complete in {elapsed}s.")
+    print(f"[reflect] Quick reflect {'complete' if complete else 'cut short'} after {elapsed}s.")
     return result
 
 
 # ── Deep sleep ────────────────────────────────────────────────────────────────
+
+
+def _pause() -> bool:
+    """Before each step of a night that may use the model: a few seconds, so that
+    a game that started meanwhile can be told from our own load. llm_post then
+    refuses the step. False when it could not be told, for example because the
+    owner keeps talking: the step has to do without the model, or wait for
+    another night."""
+    try:
+        wait_for_own_load(lambda: False)
+        return True
+    except LLMDeferred as e:
+        print(f"[sleep] Step without the model: {e}")
+        return False
 
 
 def begin_deep_sleep(
@@ -139,17 +155,15 @@ def begin_deep_sleep(
             print(f"[sleep] Updated species scores: {scores}")
 
             # Emergence: driven by reaching the hatchling stage (+ min sessions).
-            if ready_to_emerge(state):
+            if ready_to_emerge(state) and _pause():
                 print("[sleep] Emergence conditions met! Emerging...")
                 hatch_happened = True
                 try:
                     species_key, proposed_name = perform_emergence(mind_bridge, state)
-                    # The being emerges awaiting a name. The wake message uses
-                    # the proposed name; the user settles the real name via the
-                    # emergence dialog (name it, or let the being keep this one).
-                    wake_message = _emergence_first_words(
-                        species_key, proposed_name, mind_bridge
-                    )
+                    # The being emerges awaiting a name, so its first words do
+                    # not mention one. The name is settled in the emergence
+                    # dialog (name it, or let the being keep its own idea).
+                    wake_message = _emergence_first_words(species_key)
                     event_queue.put({
                         "type": "EMERGE",
                         "content": wake_message,
@@ -174,22 +188,26 @@ def begin_deep_sleep(
     try:
         from mindful.soma import being as _being
         body = _being.get()
-        dream = body.sleep() if body is not None else ""
+        dream = body.sleep(dreaming=_pause()) if body is not None else ""
         if dream:
             print(f"[sleep] Dream: {dream[:80]}...")
     except Exception as e:
         print(f"[sleep] body sleep error (continuing): {e}")
 
-    # Stage 5: Full fatigue reset — deep sleep earns this
-    state.set_fatigue(0)
-    state.increment_reflect_count()
+    # Stage 5: Full fatigue reset — deep sleep earns this. A night that was cut
+    # short (a game started, the model was off) only helps a little.
+    if mind_bridge.last_reflect_complete:
+        state.set_fatigue(0)
+        state.increment_reflect_count()
+    else:
+        state.reduce_fatigue(FATIGUE_QUICK_REFLECT_REDUCTION)
 
     # Stage 6: Session logging handled by CompanionState automatically
 
     # Stage 7: Generate wake message if no hatch
     if not hatch_happened:
         wake_message = _generate_sleep_wake_message(
-            mind_bridge, state, len(screen_obs)
+            mind_bridge, state, len(screen_obs), may_think=_pause()
         )
 
     print(f"[sleep] Deep sleep complete. Wake: {wake_message[:80]}...")
@@ -211,17 +229,22 @@ def _generate_sleep_wake_message(
     mind_bridge: "MINDBridge",
     state: "CompanionState",
     observation_count: int,
+    may_think: bool = True,
 ) -> str:
     """
     Generate a wake-from-sleep message for a non-hatch wake.
 
-    The companion references what it processed during sleep.
+    The companion references what it processed during sleep. With
+    may_think=False it uses fixed words instead of the model.
     """
     state_data = state.get()
     name = state_data.get("name") or "companion"
     species = state_data.get("species") or "unhatched"
     is_hatched = bool(state_data.get("is_hatched", 0))
 
+    from mindful.memory import corrections
+    book = corrections.get()
+    revision = book.settled_revision()
     try:
         recent = mind_bridge.retrieve_recent(5)
         snippets = [m.get("content", "")[:80] for m in recent[:3]]
@@ -245,6 +268,8 @@ def _generate_sleep_wake_message(
         )
 
     try:
+        if not may_think:
+            raise LLMDeferred("not now")
         response = llm_post(
             f"{OLLAMA_BASE_URL}/api/generate",
             json={
@@ -264,8 +289,9 @@ def _generate_sleep_wake_message(
         )
         response.raise_for_status()
         msg = response.json().get("response", "").strip()
-        if msg:
-            return msg
+        with book.unchanged_since(revision) as current:
+            if msg and current:
+                return msg
     except Exception as e:
         print(f"[sleep] Wake message error: {e}")
 
@@ -309,13 +335,13 @@ def check_hatch_during_sleep(
 # ── Growth work during sleep ─────────────────────────────────────────────────
 
 
-def _emergence_first_words(species_key: str, name: str, mind_bridge: "MINDBridge") -> str:
+def _emergence_first_words(species_key: str) -> str:
     """Thin wrapper so begin_deep_sleep doesn't import hatch at module load."""
     try:
         from mindful.companion.hatch import generate_wake_message
-        return generate_wake_message(species_key, name, mind_bridge)
+        return generate_wake_message(species_key)
     except Exception:
-        return f"...warm. light. {name}?"
+        return "...warm. light. ...hello?"
 
 
 def _run_growth_work(
@@ -335,7 +361,7 @@ def _run_growth_work(
     should be silent — that is the Transparency tenet in practice.
     """
     # Self-model revision (adolescent+).
-    if self_model is not None:
+    if self_model is not None and _pause():
         try:
             from mindful.companion.self_model import revise_during_sleep
             report = revise_during_sleep(self_model, state, mind_bridge)
@@ -364,7 +390,7 @@ def _run_growth_work(
             print(f"[sleep] self-tune error: {e}")
         try:
             from mindful.companion.autonomy import draft_proposals_during_sleep
-            saved = draft_proposals_during_sleep(autonomy, state, mind_bridge)
+            saved = draft_proposals_during_sleep(autonomy, state, mind_bridge) if _pause() else []
             if saved:
                 event_queue.put({
                     "type": "PROPOSAL_DRAFTED",

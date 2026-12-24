@@ -28,7 +28,7 @@ from mindful.core.config import (
     XP_PER_SKILL_LEARNED,
     XP_PER_SKILL_PRACTICE,
 )
-from mindful.core import growth
+from mindful.core import gpu, growth
 from mindful.skills.base import PracticeContext, PracticeResult, Skill
 from mindful.skills.expressive import WanderSkill, GazeSkill, DoodleSkill
 from mindful.skills.desktop_icons import DesktopIconsSkill
@@ -191,6 +191,8 @@ class SkillManager:
             emit=self._emit,
             window_move=self._window_move,
             services={"needs_permission": skill.needs_permission},
+            # Permission last: looking for a game can take a few seconds.
+            may_act=lambda: gpu.surely_no_game() and self.permission(key) == "granted",
         )
 
     def _emit(self, event: dict) -> None:

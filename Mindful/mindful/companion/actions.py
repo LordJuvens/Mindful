@@ -134,7 +134,7 @@ def process_url_for_memory(
     Returns a neutral fallback string on any failure.
     """
     state_data = state.get()
-    name = state_data.get("name", "companion")
+    name = state_data.get("name") or "a companion without a name yet"
 
     prompt = (
         f"You are {name}. You just read a web page (URL: {url}).\n\n"
@@ -242,9 +242,13 @@ def maybe_write_memory(
     companion_response: str,
     state: "CompanionState",
     mind_bridge: "MINDBridge",
+    revision: int | None = None,
 ) -> None:
     """
     Echo decides whether this exchange is worth explicitly retaining in MIND.
+
+    ``revision`` is that of the corrections when the reply was begun: nothing is
+    written when the owner corrected or erased something since.
 
     This is Echo's own initiative — she chooses what matters, not a mechanical
     log of everything. Only runs when `_should_run_judgment` returns True to
@@ -256,7 +260,7 @@ def maybe_write_memory(
         return
 
     state_data = state.get()
-    name = state_data.get("name", "companion")
+    name = state_data.get("name") or "a companion without a name yet"
 
     prompt = (
         f"You are {name}. You just had this exchange:\n\n"
@@ -307,7 +311,10 @@ def maybe_write_memory(
             mem_type = str(data.get("type", "SEMANTIC")).upper()
             content = str(data["content"]).strip()
             if content:
-                mind_bridge.store_self_memory(content, mem_type)
+                from mindful.memory import corrections
+                with corrections.get().unchanged_since(revision) as current:
+                    if current:
+                        mind_bridge.store_self_memory(content, mem_type)
 
     except Exception as e:
         print(f"[actions] Memory judgment error (non-fatal): {e}")

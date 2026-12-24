@@ -127,6 +127,9 @@ class TidyNestSkill(Skill):
                 real=False,
             )
 
+        if not ctx.still_allowed():
+            return PracticeResult(ok=False, detail="left the nest alone (a game, can't tell if there is one, or no permission any more)", real=False)
+
         try:
             dest_dir.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dest))

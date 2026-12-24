@@ -45,6 +45,7 @@ from mindful.core.config import (
     SELF_REFLECT_COOLDOWN,
     SKILL_PRACTICE_CHANCE,
     STARTUP_GRACE_TICKS,
+    THOUGHT_HEARTBEAT,
 )
 from mindful.core import growth
 from mindful.companion.personality import _conversation_active
@@ -162,6 +163,11 @@ class PerceptionLoop:
         # Cleared in start() when the loop restarts after sleep completes.
         self._sleep_requested: bool = False
 
+        # ── Thinking only when something happened ─────────────────────────────
+        self._observations: int = 0                       # new screen descriptions so far
+        self._last_thought: dict[str, tuple] = {}         # kind -> (when, what the world looked like)
+        self.thoughts_skipped: int = 0
+
     # ── Public interface ──────────────────────────────────────────────────────
 
     def start(self) -> None:
@@ -208,6 +214,26 @@ class PerceptionLoop:
             except Exception:
                 pass
         return default
+
+    def _worth_thinking(self, kind: str, mood: str) -> bool:
+        """True when something happened since the last thought of this kind, or
+        when THOUGHT_HEARTBEAT has passed. Costs no model call."""
+        if THOUGHT_HEARTBEAT <= 0:
+            return True
+        from mindful.core import gpu
+        from mindful.perception import window as window_mod
+        watcher = window_mod.get()
+        away = watcher is not None and watcher.away
+        world = (watcher.switches if watcher else 0, self._observations, self.last_conversation_time, mood)
+        at, seen = self._last_thought.get(kind, (0.0, None))
+        now = time.time()
+        if now - at < THOUGHT_HEARTBEAT and (away or world == seen):
+            self.thoughts_skipped += 1
+            return False
+        if gpu.gpu_busy():
+            return False        # it would be put off anyway; keep the event for later
+        self._last_thought[kind] = (now, world)
+        return True
 
     # ── Main loop ─────────────────────────────────────────────────────────────
 
@@ -293,6 +319,7 @@ class PerceptionLoop:
                         if len(self.screen_buffer) > 4:
                             self.screen_buffer = self.screen_buffer[-4:]
                         self._refresh_window_line()
+                        self._observations += 1
                         store_screen_observation(description, self.mind)
                         # New observation feeds curiosity (tuned gain).
                         gain = float(self._param("curiosity_observation_gain", CURIOSITY_OBSERVATION_GAIN))
@@ -308,8 +335,10 @@ class PerceptionLoop:
             self._check_curiosity()
 
         # ── Inner monologue (adolescent+ only) ────────────────────────────────
+        mood = str(state_data.get("mood", ""))
         if growth.CAP_INNER_MONOLOGUE in caps and self.tick_count % self.MONOLOGUE_INTERVAL == 0:
-            self._run_inner_monologue()
+            if self._worth_thinking("monologue", mood):
+                self._run_inner_monologue()
 
         # ── Play: practise a skill in a quiet moment (hatchling+) ─────────────
         if growth.CAP_PRACTISE_SKILLS in caps and self.skills is not None:
@@ -319,7 +348,8 @@ class PerceptionLoop:
         if self.tick_count % self.PERCEPTION_INTERVAL == 0:
             if growth.CAP_OBSERVE in caps:
                 # Juvenile and beyond: the full LLM decision pass.
-                self._run_full_perception()
+                if self._worth_thinking("perception", mood):
+                    self._run_full_perception()
             elif growth.CAP_SPEAK_SIMPLE in caps:
                 # Hatchling: an occasional simple, fragmentary noticing.
                 self._run_hatchling_expression()
@@ -350,6 +380,9 @@ class PerceptionLoop:
                     )
                 elif self._sleep_requested:
                     print("[loop] Quick reflect suppressed — REQUEST_SLEEP pending in queue.")
+                elif _gpu_busy():
+                    # llm_post would refuse MIND's calls anyway; don't even start.
+                    print("[loop] Quick reflect put off — the GPU is busy.")
                 else:
                     now = time.time()
                     if now - self._last_quick_reflect_time >= QUICK_REFLECT_COOLDOWN:
@@ -369,21 +402,27 @@ class PerceptionLoop:
     def _run_inner_monologue(self) -> None:
         """Generate and store an inner thought. Never surfaces to user."""
         from mindful.companion.monologue import generate_inner_thought, store_inner_thought
+        from mindful.memory import corrections
         try:
+            book = corrections.get()
+            revision = book.settled_revision()
             thought = generate_inner_thought(
                 self.state,
                 self.mind,
                 self.screen_buffer,
                 self.last_conversation_time,
             )
-            if thought:
-                store_inner_thought(thought, self.mind)
+            # A thought about something corrected or erased meanwhile is dropped.
+            with book.unchanged_since(revision) as current:
+                if thought and current:
+                    store_inner_thought(thought, self.mind)
         except Exception as e:
             print(f"[loop] Monologue error: {e}")
 
     def _run_full_perception(self) -> None:
         """Full LLM perception pass — evaluates context and may push an event."""
         try:
+            revision = _memory_revision()
             action, content, reason = self._decide()
 
             # DEEP_REFLECT: Echo self-initiates a deep reflection cycle.
@@ -396,6 +435,7 @@ class PerceptionLoop:
                     self.event_queue.put({
                         "type": EVENT_DEEP_REFLECT,
                         "content": content or "I need to consolidate what I've gathered.",
+                        "_revision": revision,
                         "timestamp": _now(),
                         "reason": reason,
                     })
@@ -421,6 +461,7 @@ class PerceptionLoop:
                     self.event_queue.put({
                         "type": EVENT_REQUEST_SLEEP,
                         "content": content or "I need to rest. Let me settle what I've gathered.",
+                        "_revision": revision,
                         "timestamp": _now(),
                         "reason": reason,
                     })
@@ -433,6 +474,7 @@ class PerceptionLoop:
                 self.event_queue.put({
                     "type": action,
                     "content": content,
+                    "_revision": revision,
                     "timestamp": _now(),
                     "reason": reason,
                 })
@@ -457,7 +499,7 @@ class PerceptionLoop:
             if not ready_to_emerge(self.state):
                 return False
             species_key, proposed_name = perform_emergence(self.mind, self.state)
-            first_words = generate_wake_message(species_key, proposed_name, self.mind)
+            first_words = generate_wake_message(species_key)
             self.event_queue.put({
                 "type": "EMERGE",
                 "content": first_words,
@@ -534,6 +576,7 @@ class PerceptionLoop:
         try:
             from mindful.companion.personality import generate_observation
             from mindful.core.species import get_species_data
+            revision = _memory_revision()
             note = generate_observation(
                 self.screen_buffer[-1], self.state, self.mind, get_species_data(None)
             )
@@ -541,6 +584,7 @@ class PerceptionLoop:
                 self.event_queue.put({
                     "type": EVENT_OBSERVE,
                     "content": note.strip(),
+                    "_revision": revision,
                     "timestamp": _now(),
                     "reason": "hatchling noticing",
                 })
@@ -560,6 +604,9 @@ class PerceptionLoop:
         if _conversation_active.is_set():
             return
         if random.random() > SKILL_PRACTICE_CHANCE:
+            return
+        from mindful.core import gpu
+        if gpu.gaming():
             return
         try:
             self.skills.practice_one()
@@ -582,11 +629,13 @@ class PerceptionLoop:
 
         try:
             from mindful.companion.personality import generate_curiosity_question
+            revision = _memory_revision()
             question = generate_curiosity_question(self.state, self.mind, self.screen_buffer)
             if question:
                 self.event_queue.put({
                     "type": EVENT_MUSE,
                     "content": question,
+                    "_revision": revision,
                     "timestamp": _now(),
                     "reason": f"curiosity threshold reached ({self._curiosity:.1f})",
                 })
@@ -805,6 +854,18 @@ What do you do?"""
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+def _memory_revision() -> int:
+    """Read before any memory. The event carries it as ``_revision``, and
+    api.app._still_right() drops what a correction has overtaken by then."""
+    from mindful.memory import corrections
+    return corrections.get().settled_revision()
+
+
+def _gpu_busy() -> bool:
+    from mindful.core import gpu
+    return gpu.gpu_busy()
 
 
 def _now() -> str:

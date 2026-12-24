@@ -24,6 +24,7 @@ import os
 import queue
 import threading
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
@@ -32,7 +33,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # Resolve the frontend directory once — used by the "/" handler and the
 # /static mount below. Mindful ships its UI as plain static files next to
@@ -490,7 +491,7 @@ async def trigger_deep_sleep():
     # frontend sees LEVEL_UP events cleanly outside the sleep window.
     try:
         gained = {
-            "deep_reflect": XP_PER_DEEP_REFLECT,
+            "deep_reflect": XP_PER_DEEP_REFLECT if _mind_bridge.last_reflect_complete else 0,
             "belief":        max(0, _safe_len(_mind_bridge.get_beliefs)        - beliefs_before)        * XP_PER_BELIEF,
             "pattern":       max(0, _safe_len(_mind_bridge.get_patterns)       - patterns_before)       * XP_PER_PATTERN,
             "contradiction": max(0, _safe_len(_mind_bridge.get_contradictions) - contradictions_before) * XP_PER_CONTRADICTION,
@@ -502,6 +503,55 @@ async def trigger_deep_sleep():
         print(f"[api] deep-reflect XP grant error: {e}")
 
     return JSONResponse({"wake_message": wake_message})
+
+
+def _still_right(event: dict) -> Optional[dict]:
+    """What may be shown of a queued event. Words based on memories from before a
+    correction are dropped; a request to sleep or reflect goes on without them.
+    Doesn't wait for a running change: this runs on the server's event loop."""
+    from mindful.memory import corrections
+    event = dict(event)
+    revision = event.pop("_revision", None)
+    if revision is None or revision == corrections.get().revision:
+        return event
+    if event.get("type") in ("REQUEST_SLEEP", "DEEP_REFLECT"):
+        return {**event, "content": "", "reason": ""}
+    return None
+
+
+# While a game is on, these are dropped: afterwards they would be out of date.
+_NOT_OVER_A_GAME = frozenset({"OBSERVE", "MUSE", "TIRED", "SLEEP", "STIR", "SKILL_PRACTICE"})
+# These wait until it is over. They start a reflection, or are about something
+# that lasts. Dropping REQUEST_SLEEP would also leave the loop waiting for it.
+# Everything else goes on: what the owner says into the microphone, for example.
+_AFTER_A_GAME = frozenset({"REFLECT", "DEEP_REFLECT", "REQUEST_SLEEP", "EMERGE", "HATCH", "STAGE_UP"})
+
+
+def _depends_on_game(event: dict) -> bool:
+    return event.get("type") in _NOT_OVER_A_GAME or event.get("type") in _AFTER_A_GAME
+
+
+def _next_event(events: queue.Queue, gaming: Optional[bool]) -> Optional[dict]:
+    """The next event that may be shown now, taken from the queue. gaming None
+    means that nobody looked: what depends on it then stays where it is."""
+    with events.mutex:
+        if gaming:
+            events.queue = type(events.queue)(e for e in events.queue if e.get("type") not in _NOT_OVER_A_GAME)
+        for i, event in enumerate(events.queue):
+            if gaming is False or not _depends_on_game(event):
+                del events.queue[i]
+                return event
+    return None
+
+
+async def _take_event(events: queue.Queue) -> Optional[dict]:
+    """Looks for a game only when it matters, and not on the event loop: asking
+    the graphics card can take seconds. Nothing is taken from the queue before
+    that, so an event can't get lost when the window disconnects meanwhile."""
+    from mindful.core import gpu
+    with events.mutex:
+        matters = any(_depends_on_game(e) for e in events.queue)
+    return _next_event(events, await asyncio.to_thread(gpu.gaming) if matters else None)
 
 
 @app.get("/api/events")
@@ -518,13 +568,10 @@ async def sse_events():
 
         while True:
             try:
-                # Non-blocking queue check
-                try:
-                    event = _event_queue.get_nowait() if _event_queue else None
-                    if event:
-                        yield "data: " + json.dumps(event) + "\n\n"
-                except queue.Empty:
-                    pass
+                event = await _take_event(_event_queue) if _event_queue else None
+                event = _still_right(event) if event else None
+                if event:
+                    yield "data: " + json.dumps(event) + "\n\n"
 
                 # Heartbeat every 15 seconds to keep connection alive
                 yield ": heartbeat\n\n"
@@ -607,6 +654,168 @@ async def memory_summary():
         "contradiction_count": contradiction_count,
         "session_count": session_count,
     })
+
+
+class CorrectionRequest(BaseModel):
+    """Body for POST /api/memory/corrections. An empty ``right`` means: forget it."""
+    wrong: str
+    right: str = ""
+
+
+@app.get("/api/memory/corrections")
+def list_corrections():
+    """What the owner has corrected, newest first.
+
+    ``erasing`` is "clear", "open" while something is being erased, or
+    "unavailable" when that can't be told and so no memory is used at all.
+    ``restored`` counts erased memories that came back with a backup.
+    """
+    from mindful.memory import corrections
+    from mindful.memory.erasure import JournalUnavailable
+    erasing, restored = "unavailable", 0
+    if _mind_bridge is not None:
+        erasing = _mind_bridge.memory_condition()
+        try:
+            restored = len(_mind_bridge.erasure().returned())
+        except JournalUnavailable:
+            erasing = "unavailable"
+    return JSONResponse({"corrections": corrections.get().all(), "erasing": erasing, "restored": restored})
+
+
+@app.post("/api/memory/corrections")
+def add_correction(request: CorrectionRequest):
+    """Hide a wrong memory from the companion, and optionally say what is right.
+
+    ``hidden`` tells how many stored memories this takes out of its sight, so the
+    owner notices when a correction was too broad.
+    """
+    from mindful.companion.personality import apply_corrections
+    from mindful.memory import corrections, mind_calls
+    book = corrections.get()
+    with book.changing:
+        try:
+            row = book.add(request.wrong, request.right)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        mind_calls.stop()       # it may be thinking about the wrong version right now
+        apply_corrections()
+        return JSONResponse({**row, "hidden": _sort_corrected_memories()})
+
+
+def _sort_corrected_memories() -> int:
+    """Bring MIND's database in line with the corrections. The correction itself
+    already counts at this point: every read is filtered."""
+    if _mind_bridge is None:
+        return 0
+    try:
+        return _mind_bridge.apply_corrections()
+    except Exception as e:
+        print(f"[api] corrections could not be applied to MIND yet: {e}")
+        raise HTTPException(status_code=503, detail="Saved. Its memory is busy, so the stored copies are sorted at its next reflection.")
+
+
+@app.delete("/api/memory/corrections/{correction_id}")
+def undo_correction(correction_id: int):
+    from mindful.memory import corrections
+    book = corrections.get()
+    with book.changing:
+        if not book.undo(correction_id):
+            raise HTTPException(status_code=404, detail="No such correction")
+        _sort_corrected_memories()
+    return JSONResponse({"ok": True})
+
+
+class EraseRequest(BaseModel):
+    """Body for POST .../erase: the memories the owner was shown and agreed to.
+
+    ``operation`` is made once per confirmation, so that a request that is sent
+    twice is carried out once."""
+    ids: list[int]
+    operation: str = Field(default_factory=lambda: uuid.uuid4().hex, pattern=r"^[A-Za-z0-9-]{8,64}$")
+
+
+_CANT_TELL = "It can't read its own notes about what is being erased, so nothing can be erased now. Until then it uses no memories."
+
+
+def _erasable(correction_id: Optional[int]) -> JSONResponse:
+    from mindful.memory.erasure import JournalUnavailable
+    if _mind_bridge is None:
+        raise HTTPException(status_code=503, detail="Not initialised")
+    try:
+        return JSONResponse({"memories": _mind_bridge.erasable(correction_id)})
+    except JournalUnavailable:
+        raise HTTPException(status_code=503, detail=_CANT_TELL)
+
+
+def _erase(correction_id: Optional[int], request: EraseRequest) -> JSONResponse:
+    """Always through the journal, see erasure.Outcome for what ``status`` means."""
+    from mindful.memory.erasure import JournalUnavailable, OperationConflict
+    if _mind_bridge is None:
+        raise HTTPException(status_code=503, detail="Not initialised")
+    try:
+        outcome = _mind_bridge.erasure().start(request.operation, request.ids, correction_id, restored=correction_id is None)
+    except JournalUnavailable:
+        raise HTTPException(status_code=503, detail=_CANT_TELL)
+    except OperationConflict:
+        raise HTTPException(status_code=409, detail="This was used for another list already. Please look at the list again.")
+    except ValueError:
+        raise HTTPException(status_code=400, detail="There is nothing to erase.")
+    if outcome.status == "unknown":
+        raise HTTPException(status_code=503, detail=_CANT_TELL)
+    if outcome.status == "not_started":
+        if outcome.reason == "no such correction":
+            raise HTTPException(status_code=404, detail="No such correction")
+        if outcome.reason == "the memories changed":
+            raise HTTPException(status_code=409, detail="Its memories changed meanwhile. Please look at the list again.")
+        raise HTTPException(status_code=503, detail="Its memory is busy. Nothing was erased; please try again in a minute.")
+    return JSONResponse({"status": outcome.status, "erased": outcome.erased, "remaining": outcome.remaining,
+                         "clean": outcome.status == "done"})
+
+
+@app.get("/api/memory/corrections/{correction_id}/matches")
+def correction_matches(correction_id: int):
+    """Exactly what "erase for good" would delete, summaries made of it included."""
+    return _erasable(correction_id)
+
+
+@app.post("/api/memory/corrections/{correction_id}/erase")
+def erase_corrected(correction_id: int, request: EraseRequest):
+    """Delete the memories behind a correction for good, and the wrong text itself.
+
+    The correction goes too, so from then on nothing would hide the fact. That is
+    why a running reflection has to end first: it could still write it back. A
+    reply that is being written now is not stored (Corrections.unchanged_since).
+    """
+    return _erase(correction_id, request)
+
+
+@app.get("/api/memory/restored/matches")
+def restored_matches():
+    """Memories that were erased, and are back since MIND's database was replaced."""
+    return _erasable(None)
+
+
+@app.post("/api/memory/restored/erase")
+def erase_restored(request: EraseRequest):
+    return _erase(None, request)
+
+
+@app.post("/api/memory/restored/keep")
+def keep_restored(request: EraseRequest):
+    """The owner wants them after all. Until then they are in no answer and no reflection."""
+    from mindful.memory.erasure import JournalUnavailable
+    if _mind_bridge is None:
+        raise HTTPException(status_code=503, detail="Not initialised")
+    try:
+        kept = _mind_bridge.erasure().keep(request.ids)
+    except JournalUnavailable:
+        raise HTTPException(status_code=503, detail=_CANT_TELL)
+    except Exception as e:
+        print(f"[api] restored memories not kept yet: {type(e).__name__}")
+        raise HTTPException(status_code=503, detail="Its memory is busy. Please try again in a minute.")
+    if not kept:
+        raise HTTPException(status_code=409, detail="Its memories changed meanwhile. Please look at the list again.")
+    return JSONResponse({"kept": len(request.ids)})
 
 
 @app.get("/api/monologue/recent")
@@ -1121,8 +1330,35 @@ async def choose_name(request: NameChoiceRequest):
     if mode == "user" and not (request.name and request.name.strip()):
         raise HTTPException(status_code=400, detail="a name is required for mode 'user'")
     from mindful.companion.hatch import resolve_emergence_name
-    final = resolve_emergence_name(_state, mode, request.name)
+    # May ask the language model for a name, so keep it off the event loop.
+    final = await asyncio.get_running_loop().run_in_executor(
+        None, resolve_emergence_name, _state, mode, request.name
+    )
+    if not final:
+        raise HTTPException(
+            status_code=503,
+            detail="It could not think of a name just now. Try again, or name it yourself.",
+        )
     return JSONResponse({"ok": True, "name": final, "named_by": mode})
+
+
+@app.post("/api/name/suggest")
+async def suggest_name():
+    """Ask an unnamed being to think of another name. Settles nothing."""
+    if _state is None:
+        raise HTTPException(status_code=503, detail="State not initialised")
+    if not _state.get().get("awaiting_name"):
+        raise HTTPException(status_code=409, detail="It already has a name.")
+    from mindful.companion.hatch import suggest_new_name
+    name = await asyncio.get_running_loop().run_in_executor(
+        None, suggest_new_name, _state, _mind_bridge
+    )
+    if not name:
+        raise HTTPException(
+            status_code=503,
+            detail="It could not think of a name just now. Try again, or name it yourself.",
+        )
+    return JSONResponse({"ok": True, "proposed_name": name})
 
 
 # ── Self-model ──────────────────────────────────────────────────────────────────
@@ -1221,6 +1457,9 @@ async def undo_skill_actions(key: Optional[str] = None):
 from mindful.core import needs as _needs_mod
 from mindful.core import gpu as _gpu
 from mindful.perception import window as _window_mod
+from mindful.platform.clickthrough import WindowShaper
+
+_shaper = WindowShaper(lambda: _window)
 
 
 def _note_chat() -> None:
@@ -1279,6 +1518,7 @@ async def pet_sense():
     return JSONResponse({
         "cursor": {"x": cur[0], "y": cur[1]} if cur else None,
         "window": _window_rect(),
+        "shaped": _shaper.shaped(),     # false: Windows made the window anew, so the page sends its shape again
         "home": {"x": home.x, "y": home.y, "w": home.width, "h": home.height},
         "work_area": {"left": area[0], "top": area[1], "right": area[2], "bottom": area[3]},
         "idle_s": int(_window_mod.idle_seconds()),
@@ -1319,38 +1559,7 @@ class WindowShapeRequest(BaseModel):
     inner_h: float
 
 
-_shape_hwnd: Optional[int] = None
-_shape_calls: int = 0
-
-
-def _pet_hwnd() -> Optional[int]:
-    global _shape_hwnd
-    if _shape_hwnd is None and _window is not None:
-        try:
-            _shape_hwnd = int(_window.native.Handle.ToInt64())
-        except Exception as e:
-            print(f"[api] could not resolve window handle: {e}")
-    return _shape_hwnd
-
-
 @app.post("/api/window/shape")
 async def window_shape(request: WindowShapeRequest):
-    """Cut the OS window to the pet's silhouette (see clickthrough.set_window_shape)."""
-    hwnd = _pet_hwnd()
-    if hwnd is None:
-        return JSONResponse({"ok": False})
-    try:
-        import win32gui
-        from mindful.platform.clickthrough import set_window_shape, disable_system_backdrop
-        global _shape_calls
-        if _shape_calls % 200 == 0:
-            disable_system_backdrop(hwnd)
-        _shape_calls += 1
-        _, _, cw, ch = win32gui.GetClientRect(hwnd)
-        sx = cw / request.inner_w if request.inner_w else 1.0
-        sy = ch / request.inner_h if request.inner_h else 1.0
-        ok = set_window_shape(hwnd, request.rects, sx, sy)
-    except Exception as e:
-        print(f"[api] window shape error: {e}")
-        ok = False
-    return JSONResponse({"ok": ok})
+    """Cut the OS window to the pet's silhouette (see clickthrough.WindowShaper)."""
+    return JSONResponse({"ok": _shaper.apply(request.rects, request.inner_w, request.inner_h)})

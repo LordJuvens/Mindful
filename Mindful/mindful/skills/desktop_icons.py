@@ -262,6 +262,9 @@ class DesktopIconsSkill(Skill):
         dy = random.randint(-reach, reach)
         nx, ny = max(0, ox + dx), max(0, oy + dy)
 
+        if not ctx.still_allowed():
+            return PracticeResult(ok=False, detail="left the icons alone (a game, can't tell if there is one, or no permission any more)", real=False)
+
         moved = be.set_position(idx, nx, ny)
         if not moved:
             return PracticeResult(

@@ -615,7 +615,7 @@
     .golem-gem            { animation: gemPulse 2.6s ease-in-out infinite; }
     .golem-gem ~ .golem-gem { animation-delay: -1.3s; }
 
-    /* STIR gestures — applied briefly to #sprite-host on a STIR event. */
+    /* STIR gestures — applied briefly to .sprite-svg-wrap on a STIR event. */
     .stir-pulse   { animation: stirPulse 1.6s ease-in-out; }
     .stir-shiver  { animation: stirShiver 0.9s ease-in-out; }
     .stir-glow    { animation: stirGlow 1.8s ease-in-out; }
@@ -825,7 +825,9 @@
           <input id="name-input" type="text" maxlength="64" placeholder="Name it yourself…" />
           <button class="action-btn primary" id="name-user-btn">Give it this name</button>
           <div class="name-or">— or —</div>
-          <button class="action-btn" id="name-self-btn">Let it keep the name it chose: <b id="name-proposed">…</b></button>
+          <button class="action-btn" id="name-self-btn">Let it keep the name it chose: <b id="name-proposed"></b></button>
+          <button class="action-btn" id="name-again-btn">Ask it to choose again</button>
+          <p id="name-status" role="status" style="font-size:12px;color:var(--text-dim);min-height:18px;margin:0;"></p>
         </div>
       </div>
     </div>
@@ -860,7 +862,8 @@
 
   <!-- Sprite assets + engine -->
   <script src="/static/sprites/species.js"></script>
-  <script src="/static/sprites/creatures.js"></script>
+  <!-- Art v4. To go back to the previous art, load creatures.js here instead. -->
+  <script src="/static/sprites/avatars.js"></script>
   <script src="/static/sprites/sprite_engine.js"></script>
   <script src="/static/soma.js"></script>
   <script src="/static/visuals/soma_fx.js"></script>
@@ -909,6 +912,18 @@
         window.pywebview.api.set_clickthrough(!!enabled);
       }
     } catch (_) { /* ignore — safe to fail */ }
+  }
+
+  // Allow normal click-to-focus only while a text panel is visible. The native
+  // bridge never forces activation, including automatically displayed naming UI.
+  let keyboardSync = Promise.resolve();
+  function syncKeyboardInput() {
+    const api = window.pywebview && window.pywebview.api;
+    if (!api || !api.set_keyboard_input) return;
+    const enabled = chatPanelOpen || nameDialogShown ||
+      !!document.getElementById('feed-overlay')?.classList.contains('active');
+    // Serialize asynchronous bridge calls so a late open cannot beat a close.
+    keyboardSync = keyboardSync.catch(() => {}).then(() => api.set_keyboard_input(!!enabled)).catch(() => {});
   }
 
   function registerInteractive(el) {
@@ -975,6 +990,7 @@
     document.getElementById('undo-skills-btn').addEventListener('click', undoSkills);
     document.getElementById('name-user-btn').addEventListener('click', () => submitName('user'));
     document.getElementById('name-self-btn').addEventListener('click', () => submitName('self'));
+    document.getElementById('name-again-btn').addEventListener('click', suggestAnotherName);
 
     installChatPanelDrag();
 
@@ -1001,17 +1017,18 @@
     // Wait for pywebview JS bridge to be ready, then sync click-through state.
     window.addEventListener('pywebviewready', () => {
       setClickthrough(true);
+      syncKeyboardInput();
     });
   });
 
   // ── Sprite engine bootstrap ─────────────────────────────────────────────────
   function initSpriteEngine() {
     const host = document.getElementById('sprite-host');
-    // Default spawn: right-ish third of the band so it enters stage-right
-    const initialX = Math.max(0, (window.innerWidth - 96) / 2);
+    const spriteSize = window.MINDFUL_SPRITE_SIZE || 96;   // set by the art file
+    const initialX = Math.max(0, (window.innerWidth - spriteSize) / 2);
     spriteEngine = new MindfulSpriteEngine({
       host,
-      spriteSize: 96,
+      spriteSize,
       species: 'egg',
       initialX,
       boundsFn: getSpriteBounds,
@@ -1185,6 +1202,7 @@
 
   function openChatPanel() {
     chatPanelOpen = true;
+    syncKeyboardInput();
     const panel = document.getElementById('chat-panel');
     panel.classList.add('open');
     panel.setAttribute('aria-hidden', 'false');
@@ -1207,6 +1225,7 @@
 
   function closeChatPanel() {
     chatPanelOpen = false;
+    syncKeyboardInput();
     const panel = document.getElementById('chat-panel');
     panel.classList.remove('open');
     panel.setAttribute('aria-hidden', 'true');
@@ -1667,7 +1686,7 @@
       const res = await fetch('/api/reflect/quick', { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
-        addSystemMessage('Reflect complete: ' + (data.summary || 'done'));
+        addSystemMessage(data.summary || 'Reflect complete.');
       }
     } catch (_) { addSystemMessage('Reflect encountered an issue.'); }
   }
@@ -1718,6 +1737,7 @@
     document.getElementById('feed-status').textContent = '';
     document.getElementById('feed-submit-btn').disabled = false;
     document.getElementById('feed-overlay').classList.add('active');
+    syncKeyboardInput();
 
     // File drag-and-drop onto the textarea
     const ta = document.getElementById('feed-content');
@@ -1745,6 +1765,7 @@
 
   function closeFeedOverlay() {
     document.getElementById('feed-overlay').classList.remove('active');
+    syncKeyboardInput();
   }
 
   async function submitFeed() {
@@ -1790,11 +1811,13 @@
     const msg = document.getElementById('hatch-message');
 
     const species = event.species || 'fennec';
-    const name = event.name || species;
+    // The species is what it is, never its name.
+    const name = event.name || null;
+    const label = ((window.MINDFUL_SPECIES_META || {})[species] || {}).label || species;
     sprite.innerHTML = (window.MINDFUL_SPRITES && window.MINDFUL_SPRITES[species])
       || window.MINDFUL_SPRITES.fennec;
-    title.textContent = `${name} has emerged.`;
-    sub.textContent = species.charAt(0).toUpperCase() + species.slice(1);
+    title.textContent = `${/^[aeiou]/i.test(label) ? 'An' : 'A'} ${label} has emerged.`;
+    sub.textContent = name ? `Its name is ${name}.` : 'It has no name yet.';
     msg.textContent = event.content || '';
 
     overlay.classList.add('active');
@@ -1828,41 +1851,81 @@
   function showNameDialog(state) {
     if (nameDialogShown) return;
     nameDialogShown = true;
+    syncKeyboardInput();
     const overlay = document.getElementById('name-overlay');
     const sprite = document.getElementById('name-sprite');
     const species = state.species || 'fennec';
     const key = (window.spriteKeyFor) ? window.spriteKeyFor(species, state.stage_index || 1) : species;
     sprite.innerHTML = (window.MINDFUL_SPRITES && window.MINDFUL_SPRITES[key]) || window.MINDFUL_SPRITES.egg;
     const meta = (window.MINDFUL_SPECIES_META && window.MINDFUL_SPECIES_META[species]) || {};
-    document.getElementById('name-title').textContent = `A ${meta.label || species} has emerged.`;
+    const label = meta.label || species;
+    document.getElementById('name-title').textContent = `${/^[aeiou]/i.test(label) ? 'An' : 'A'} ${label} has emerged.`;
     document.getElementById('name-firstwords').textContent = state.content || '';
-    document.getElementById('name-proposed').textContent = state.proposed_name || '—';
+    document.getElementById('name-status').textContent = '';
+    showNameSuggestion(state.proposed_name);
     document.getElementById('name-input').value = '';
     overlay.classList.add('active');
     setClickthrough(false);
     setTimeout(() => { const i = document.getElementById('name-input'); if (i) i.focus(); }, 200);
   }
 
+  // The companion's own idea for a name. Without one, there is nothing to keep.
+  function showNameSuggestion(name) {
+    document.getElementById('name-proposed').textContent = name || '';
+    document.getElementById('name-self-btn').style.display = name ? '' : 'none';
+    document.getElementById('name-again-btn').textContent = name ? 'Ask it to choose again' : 'Ask it to choose a name';
+  }
+
+  let namingBusy = false;
+  function setNamingBusy(on) {
+    namingBusy = on;
+    ['name-user-btn', 'name-self-btn', 'name-again-btn'].forEach(id => { document.getElementById(id).disabled = on; });
+  }
+
+  async function suggestAnotherName() {
+    if (namingBusy) return;
+    const status = document.getElementById('name-status');
+    setNamingBusy(true);
+    status.textContent = 'It is thinking of a name…';
+    try {
+      const res = await fetch('/api/name/suggest', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data.proposed_name) { showNameSuggestion(data.proposed_name); status.textContent = ''; }
+      else status.textContent = data.detail || 'It could not think of a name just now.';
+    } catch (_) {
+      status.textContent = "Couldn't reach Mindful. Try again.";
+    } finally { setNamingBusy(false); }
+  }
+
   async function submitName(mode) {
     const input = document.getElementById('name-input');
     const name = (input.value || '').trim();
+    const status = document.getElementById('name-status');
+    if (namingBusy) return;
     if (mode === 'user' && !name) { input.focus(); return; }
+    setNamingBusy(true);
+    status.textContent = '';
     try {
       const res = await fetch('/api/name', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mode, name: mode === 'user' ? name : null })
       });
-      if (res.ok) {
-        const data = await res.json();
+      const data = await res.json();
+      if (!res.ok || !data.name) {
+        status.textContent = data.detail || 'That name could not be saved. Try again.';
+      } else {
         document.getElementById('name-overlay').classList.remove('active');
         nameDialogShown = false;
+        syncKeyboardInput();
         currentState.name = data.name;
         currentState.awaiting_name = false;
         addSystemMessage(`It is named ${data.name}` + (mode === 'self' ? ' — a name it chose for itself.' : '.'));
         showSpeechBubble(`${data.name}.`, 5000, { levelUp: true });
         pollState();
       }
-    } catch (_) { addSystemMessage('Could not set the name. Try again.'); }
+    } catch (_) {
+      status.textContent = 'Could not set the name. Try again.';
+    } finally { setNamingBusy(false); }
   }
 
   // ── Stage up + capability unlocks ───────────────────────────────────────────
@@ -1885,7 +1948,9 @@
 
   // ── Embryo stir + skill practice animations ─────────────────────────────────
   function animateStir(gesture) {
-    const host = document.getElementById('sprite-host');
+    // Not on #sprite-host itself: its transform holds the pet's position, and an
+    // animation there would throw the pet to the left edge of the window.
+    const host = document.querySelector('#sprite-host .sprite-svg-wrap');
     if (!host) return;
     const cls = 'stir-' + (gesture || 'pulse');
     host.classList.remove('stir-pulse','stir-shiver','stir-glow','stir-settle','stir-lean','stir-breathe');

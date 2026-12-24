@@ -72,3 +72,12 @@ models/
 
 proposals/
 .fuse_hidden*
+
+# Local-only diagnostics, benchmark reports and backups
+benchmarks/
+qa_artifacts/
+_backup_*/
+*.bak
+*.bak-*
+*.bak.js
+.claude/

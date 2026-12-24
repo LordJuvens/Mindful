@@ -58,6 +58,14 @@ class MindfulJSAPI:
             print(f"[js-api] set_clickthrough error: {e}")
             return False
 
+    def set_keyboard_input(self, enabled: bool) -> bool:
+        """Permit input-panel clicks to activate the overlay, without forcing focus."""
+        try:
+            return bool(self._clickthrough.set_keyboard_input(bool(enabled)))
+        except Exception as e:
+            print(f"[js-api] keyboard input mode failed: {e}")
+            return False
+
     def ping(self) -> str:
         """Simple liveness check used by the frontend on load."""
         return "pong"

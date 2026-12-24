@@ -461,6 +461,11 @@
     wisp:   { label: 'Wisp',   primary: '#34d399', glow: 'rgba(52,211,153,0.45)'  },
     golem:  { label: 'Golem',  primary: '#93c5fd', glow: 'rgba(59,130,246,0.40)'  },
     wraith: { label: 'Wraith', primary: '#c4b5fd', glow: 'rgba(124,58,237,0.40)'  },
+    moonhare: { label: 'Moonhare', primary: '#c3c8ec', glow: 'rgba(138,144,198,0.40)' },
+    mossling: { label: 'Mossling', primary: '#9cc476', glow: 'rgba(125,179,92,0.40)'  },
+    frillfin: { label: 'Frillfin', primary: '#fbb9cc', glow: 'rgba(103,215,218,0.40)' },
+    duskwing: { label: 'Duskwing', primary: '#a78bd0', glow: 'rgba(122,101,159,0.45)' },
+    glowmoth: { label: 'Glowmoth', primary: '#f5ae57', glow: 'rgba(245,174,87,0.40)'  },
   };
 
   // stage 0 (embryo) → egg | stage 1 (hatchling) → young | stage 2+ → adult
@@ -479,6 +484,11 @@
     wisp:   { walkSpeed: 72, dashSpeed: 150, idleMin: 1,  idleMax: 4,  flying: true,  bobAmp: 10, dashChance: 0.60 },
     golem:  { walkSpeed: 22, dashSpeed: 40,  idleMin: 7,  idleMax: 16, flying: false, bobAmp: 2,  dashChance: 0.05 },
     wraith: { walkSpeed: 34, dashSpeed: 34,  idleMin: 3,  idleMax: 8,  flying: true,  bobAmp: 12, dashChance: 0.0  },
+    moonhare: { walkSpeed: 38, dashSpeed: 130, idleMin: 5, idleMax: 12, flying: false, bobAmp: 9,  dashChance: 0.20 },
+    mossling: { walkSpeed: 28, dashSpeed: 60,  idleMin: 6, idleMax: 14, flying: false, bobAmp: 4,  dashChance: 0.10 },
+    frillfin: { walkSpeed: 32, dashSpeed: 80,  idleMin: 4, idleMax: 9,  flying: false, bobAmp: 6,  dashChance: 0.20 },
+    duskwing: { walkSpeed: 48, dashSpeed: 125, idleMin: 3, idleMax: 9,  flying: true,  bobAmp: 9,  dashChance: 0.35 },
+    glowmoth: { walkSpeed: 36, dashSpeed: 70,  idleMin: 3, idleMax: 8,  flying: true,  bobAmp: 11, dashChance: 0.25 },
   };
   Object.keys(SPECIES_FORMS).forEach((sp) => {
     const base = PERSONALITIES[sp] || PERSONALITIES.egg;

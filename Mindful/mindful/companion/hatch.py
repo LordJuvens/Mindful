@@ -28,15 +28,17 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 import requests
-from mindful.core.gpu import llm_post
+from mindful.core.gpu import llm_post, wait_for_own_load
 
 from mindful.core.config import CONVERSATION_MODEL, OLLAMA_BASE_URL
 from mindful.core import growth
+from mindful.memory import corrections
 from mindful.core.species import (
     SPECIES,
     DEFAULT_SPECIES,
     determine_species,
     get_species_data,
+    is_species_label,
     score_hatch_profile,
 )
 
@@ -67,16 +69,23 @@ def ready_to_emerge(state: "CompanionState") -> bool:
 # ── Self-chosen name ─────────────────────────────────────────────────────────
 
 
-def generate_companion_name(species_key: str, memories_summary: str) -> str:
+_NAME_ATTEMPTS = 2
+
+
+def generate_companion_name(species_key: str, memories_summary: str, avoid: str = "") -> str:
     """Ask the being to choose a name for itself.
 
-    The name reflects its species and the themes of its life so far. Falls back
-    to the species name if generation fails.
+    The name reflects its species and the themes of its life so far. Returns an
+    empty string if it could not come up with one: its species is what it is,
+    not who it is, so the species label is never used as a stand-in.
+
+    ``avoid`` is an earlier suggestion that should not come back.
     """
     spec = SPECIES.get(species_key, SPECIES[DEFAULT_SPECIES])
     species_name = spec["name"]
     species_desc = spec["description"]
     traits = ", ".join(spec["traits"][:3])
+    avoid_rule = f"- not be '{avoid}'; choose something different\n" if avoid else ""
 
     prompt = f"""You are a newly emerged {species_name}, choosing a name for yourself.
 
@@ -90,33 +99,75 @@ Choose ONE name for yourself. It should:
 - feel like a name you would genuinely choose, fitting for a {species_name}
 - be 1-2 words, evocative, a little unusual
 - not be a generic fantasy name
+- not be "{species_name}" or any other kind of creature: that is what you are, not who you are
 - reflect who you have become
-
+{avoid_rule}
 Respond with ONLY the name, nothing else."""
 
-    try:
-        response = llm_post(
-            f"{OLLAMA_BASE_URL}/api/generate",
-            json={
-                "model": CONVERSATION_MODEL,
-                "prompt": prompt,
-                "stream": False,
-                "options": {"temperature": 0.8, "top_p": 0.9, "top_k": 40, "num_predict": 16},
-            },
-            timeout=60,
-        )
-        response.raise_for_status()
-        name = response.json().get("response", "").strip()
-        name = name.split("\n")[0].strip(" \"'.,-")
-        if name and len(name) < 40:
+    for attempt in range(_NAME_ATTEMPTS):
+        try:
+            if attempt:                     # a game may have started during the first one
+                wait_for_own_load(lambda: False)
+            response = llm_post(
+                f"{OLLAMA_BASE_URL}/api/generate",
+                json={
+                    "model": CONVERSATION_MODEL,
+                    "prompt": prompt,
+                    "stream": False,
+                    "options": {"temperature": 0.8, "top_p": 0.9, "top_k": 40, "num_predict": 16},
+                },
+                timeout=60,
+            )
+            response.raise_for_status()
+            name = response.json().get("response", "").strip()
+            name = name.split("\n")[0].strip(" \"'.,-")
+        except Exception as e:
+            print(f"[hatch] Name generation error: {e}")
+            break
+        if (
+            name and len(name) < 40
+            and not is_species_label(name)
+            and name.lower() != avoid.strip().lower()
+        ):
             return name
-    except Exception as e:
-        print(f"[hatch] Name generation error: {e}")
 
-    return species_name
+    return ""
 
 
 # ── Emergence ────────────────────────────────────────────────────────────────
+
+
+def _memory_summary(memories: list) -> str:
+    top = sorted(memories, key=lambda m: m.get("access_count", 0), reverse=True)
+    return " | ".join(m.get("content", "")[:80] for m in top[:5])
+
+
+def suggest_new_name(state: "CompanionState", mind_bridge: "Optional[MINDBridge]" = None) -> str:
+    """Let an unnamed being think of another name. Returns "" if it cannot.
+
+    Only the suggestion changes. The being stays unnamed until it or its owner
+    settles the question through ``resolve_emergence_name``.
+    """
+    row = state.get()
+    if not row.get("awaiting_name"):
+        return ""
+    summary = ""
+    book = corrections.get()
+    revision = book.settled_revision()
+    if mind_bridge is not None:
+        try:
+            summary = _memory_summary(mind_bridge.get_all_memories())
+        except Exception as e:
+            print(f"[hatch] Could not read memories for naming: {e}")
+    name = generate_companion_name(
+        row.get("species") or DEFAULT_SPECIES, summary, avoid=row.get("proposed_name") or ""
+    )
+    # The owner may have named it, or corrected a memory, while it was thinking.
+    with book.unchanged_since(revision) as current:
+        if name and current and state.get().get("awaiting_name"):
+            state.begin_naming(name)
+            return name
+    return ""
 
 
 def perform_emergence(
@@ -125,12 +176,14 @@ def perform_emergence(
 ) -> tuple:
     """Determine species, propose a self-name, and emerge (awaiting a name).
 
-    Returns (species_key, proposed_name). The being is now hatched into the
-    species, with ``awaiting_name`` set — the user resolves the name next via
+    Returns (species_key, proposed_name); the name is "" if the being could not
+    think of one. The being is now hatched into the species, with ``awaiting_name`` set — the user resolves the name next via
     ``resolve_emergence_name``.
     """
     print("[hatch] Beginning emergence...")
 
+    book = corrections.get()
+    revision = book.settled_revision()
     memories = mind_bridge.get_all_memories()
     print(f"[hatch] Scoring {len(memories)} memories...")
 
@@ -141,14 +194,14 @@ def perform_emergence(
     species_key = determine_species(scores)
     print(f"[hatch] Determined species: {species_key}")
 
-    top_memories = sorted(memories, key=lambda m: m.get("access_count", 0), reverse=True)
-    memory_summary = " | ".join(m.get("content", "")[:80] for m in top_memories[:5])
+    proposed_name = generate_companion_name(species_key, _memory_summary(memories))
 
-    proposed_name = generate_companion_name(species_key, memory_summary)
-    print(f"[hatch] Proposed self-name: {proposed_name}")
-
-    state.emerge(species_key, proposed_name)
-    print(f"[hatch] Emerged as {species_key}, awaiting name (proposed: {proposed_name}).")
+    # A name inspired by a memory that was corrected meanwhile is not proposed;
+    # the owner can ask for another one.
+    with book.unchanged_since(revision) as current:
+        proposed_name = proposed_name if current else ""
+        state.emerge(species_key, proposed_name)
+    print(f"[hatch] Emerged as {species_key}, awaiting name (proposed: {proposed_name or 'nothing yet'}).")
 
     return species_key, proposed_name
 
@@ -164,7 +217,8 @@ def resolve_emergence_name(
     mode == 'self'  → keep the name the being proposed for itself (or, if none
                       was stored, generate a fresh one now).
 
-    Returns the final name.
+    Returns the final name, or "" if none could be settled. The being then stays
+    unnamed and keeps waiting.
     """
     row = state.get()
     if mode == "user" and name and name.strip():
@@ -174,9 +228,11 @@ def resolve_emergence_name(
 
     # Self-naming: prefer the proposed name; regenerate if absent.
     proposed = (row.get("proposed_name") or "").strip()
-    if not proposed:
+    if not proposed or is_species_label(proposed):
         species_key = row.get("species") or DEFAULT_SPECIES
         proposed = generate_companion_name(species_key, "")
+    if not proposed:
+        return ""
     state.resolve_name(proposed, by="self")
     return proposed
 
@@ -184,9 +240,10 @@ def resolve_emergence_name(
 # ── First words ──────────────────────────────────────────────────────────────
 
 
-def generate_wake_message(species_key: str, name: str, mind_bridge: "MINDBridge") -> str:
+def generate_wake_message(species_key: str) -> str:
     """Generate the being's first words after emerging.
 
+    It has no name yet at this point, so its first words must not claim one.
     A freshly-emerged being is a hatchling: it does not make a speech. Its first
     words are simple, wondering fragments — a few words at most. Falls back to a
     gentle default on failure.
@@ -197,12 +254,13 @@ def generate_wake_message(species_key: str, name: str, mind_bridge: "MINDBridge"
     prompt = (
         f"You have just emerged from your egg. You are brand new — a hatchling. "
         f"You can manage only a few simple words at a time, no full sentences. "
-        f"You sense, dimly, that you are becoming a {species_name}, and that your "
-        f"name is {name}.\n\n"
+        f"You sense, dimly, that you are becoming a {species_name}. "
+        f"You do not have a name yet.\n\n"
         "Speak your very first words — wondering, simple, fragmentary. "
-        "A handful of words only. No labels, no narration."
+        "A handful of words only. Do not give yourself a name. No labels, no narration."
     )
     try:
+        wait_for_own_load(lambda: False)    # comes right after choosing a name; see there
         response = llm_post(
             f"{OLLAMA_BASE_URL}/api/generate",
             json={
@@ -220,7 +278,7 @@ def generate_wake_message(species_key: str, name: str, mind_bridge: "MINDBridge"
     except Exception as e:
         print(f"[hatch] Wake message error: {e}")
 
-    return f"...warm. light. {name}? ...{name}."
+    return "...warm. light. ...hello?"
 
 
 # ── Back-compat shim ─────────────────────────────────────────────────────────
@@ -229,11 +287,10 @@ def generate_wake_message(species_key: str, name: str, mind_bridge: "MINDBridge"
 def perform_hatch(mind_bridge: "MINDBridge", state: "CompanionState") -> tuple:
     """Compatibility wrapper for older call sites.
 
-    Emerges the being and immediately self-resolves the name (no user prompt),
-    matching the original one-shot ``perform_hatch`` contract. New code paths
-    use ``perform_emergence`` + ``resolve_emergence_name`` so the user gets the
-    naming choice.
+    Used to settle the name on the spot. It now leaves the being awaiting a
+    name, like every other path, so the owner always gets the choice: the
+    frontend opens the naming dialog when it sees ``awaiting_name``.
+
+    Returns (species_key, proposed_name).
     """
-    species_key, proposed = perform_emergence(mind_bridge, state)
-    name = resolve_emergence_name(state, "self")
-    return species_key, name
+    return perform_emergence(mind_bridge, state)

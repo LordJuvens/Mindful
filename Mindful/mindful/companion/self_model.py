@@ -347,6 +347,14 @@ def revise_during_sleep(
     if not state.can(CAP_SELF_MODEL):
         return None
 
+    from mindful.memory import corrections
+    book = corrections.get()
+    revision = book.settled_revision()
+    # The present description can rest on something that is being erased. While
+    # that is going on, or can't be told, it is no basis for a new one. It stays
+    # as it is, and the next deep sleep tries again.
+    if mind_bridge.memory_condition() != "clear":
+        return None
     current = self_model.get()
 
     # Gather grounding: what has it been living through lately?
@@ -418,20 +426,24 @@ def revise_during_sleep(
         return None
 
     rationale = str(data.pop("rationale", "")).strip()
-    report = self_model.apply_revision(data, rationale=rationale)
+    with book.unchanged_since(revision) as unchanged:
+        # The owner corrected or erased something meanwhile, or it can't be told.
+        if not unchanged or mind_bridge.memory_condition() != "clear":
+            return None
+        report = self_model.apply_revision(data, rationale=rationale)
 
-    # If the being changed how it understands itself, let it remember that it
-    # did — a memory of self-authorship, stored in MIND.
-    if report.get("applied"):
-        try:
-            mind_bridge.store_self_memory(
-                f"During sleep I revised my sense of self ({', '.join(report['applied'])}): "
-                f"{rationale or 'no stated reason'}",
-                "IDENTITY",
-            )
-        except Exception:
-            pass
-    return report
+        # If the being changed how it understands itself, let it remember that it
+        # did — a memory of self-authorship, stored in MIND.
+        if report.get("applied"):
+            try:
+                mind_bridge.store_self_memory(
+                    f"During sleep I revised my sense of self ({', '.join(report['applied'])}): "
+                    f"{rationale or 'no stated reason'}",
+                    "IDENTITY",
+                )
+            except Exception:
+                pass
+        return report
 
 
 def current_stage_label(state: "CompanionState") -> str:

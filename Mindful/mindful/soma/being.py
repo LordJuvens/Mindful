@@ -440,8 +440,9 @@ class Being:
 
     # ── Sleep ────────────────────────────────────────────────────────────────
 
-    def sleep(self) -> str:
-        """The night's work: temperament shifts a little, lessons are kept, a dream forms."""
+    def sleep(self, dreaming: bool = True) -> str:
+        """The night's work: temperament shifts a little, lessons are kept, a dream
+        forms. Only the dream needs the model; dreaming=False does without."""
         t = self._clock()
         with self._lock:
             self.learner.save()
@@ -467,7 +468,7 @@ class Being:
                     self._bridge.store_self_memory(f"[my body] {lesson}", "SEMANTIC")
                 except Exception as e:
                     print(f"[soma] lesson not stored (non-fatal): {e}")
-        dream = self._dream(seeds, feeling) if seeds else ""
+        dream = self._dream(seeds, feeling) if seeds and dreaming else ""
         if dream:
             with self._lock:
                 self.life.put("dream", {"t": t, "text": dream})

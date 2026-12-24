@@ -45,7 +45,7 @@ def generate_inner_thought(
     state_data = state.get()
     is_hatched = bool(state_data.get("is_hatched", 0))
     species = state_data.get("species", "egg")
-    name = state_data.get("name", "companion")
+    name = state_data.get("name")  # None until it or its owner has chosen one
 
     # Retrieve recent memories and beliefs for context
     try:
@@ -60,7 +60,8 @@ def generate_inner_thought(
     mins_since_conversation = int((time.time() - last_conversation_time) / 60)
 
     identity = (
-        f"You are {name}, a {species} companion."
+        (f"You are {name}, a {species} companion." if name
+         else f"You are a {species} companion. You do not have a name yet.")
         if is_hatched
         else "You are an unhatched companion, aware but not yet formed."
     )

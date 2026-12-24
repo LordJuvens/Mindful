@@ -26,7 +26,8 @@
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
   }).then((r) => r.json());
 
-  const SPRITE = 96;
+  const SPRITE = window.MINDFUL_SPRITE_SIZE || 96;   // set by the art file
+  const K = SPRITE / 96;                             // distances below were tuned at 96 px
   const LOW = { hungry: 'hungry…', lonely: 'pet me?', bored: 'play?', cold: 'brr…' };
   const EMOTE_COLOR = { '♥': '#ff7d9c', 'z': '#b9c4ff', '!': '#ffd166', '?': '#9be7ff', '✦': '#ffe08a', '♪': '#9df5c8', '@': '#d7b8ff' };
 
@@ -51,10 +52,13 @@
   .particle,.wisp{animation:mfFloat 3.2s ease-in-out infinite}
   @keyframes mfFloat{0%,100%{transform:translateY(0)}50%{transform:translateY(-4px)}}
   .golem-gem{animation:none}
-  #care-bar{position:absolute;left:50%;bottom:106px;transform:translateX(-50%);width:148px;display:none;
+  #care-bar{position:absolute;left:50%;bottom:${Math.round(SPRITE * 1.1)}px;transform:translateX(-50%);width:148px;display:none;
     background:#161b27;border:1px solid #3a3f58;border-radius:10px;padding:7px 8px 6px;
     font:10px/1.3 system-ui,sans-serif;color:#cbd5e1;cursor:default;z-index:5}
-  #sprite-host:hover #care-bar,#care-bar.pinned{display:block}
+  #sprite-host.near #care-bar,#care-bar.pinned{display:block}
+  #xp-mini{display:none;bottom:-9px !important}
+  #sprite-host.near #xp-mini{display:block}
+  #speech-bubble{width:max-content;max-width:min(320px,calc(100vw - 24px)) !important}
   .cb-m{display:flex;align-items:center;gap:6px;margin-bottom:3px}
   .cb-l{width:34px;color:#94a3b8}
   .cb-t{flex:1;height:5px;border-radius:3px;background:#2a3044;overflow:hidden}
@@ -66,13 +70,17 @@
   .cb-btns button:hover{background:#2c3450}
   .cb-wish{margin-top:5px;color:#94a3b8}
   .cb-wish.done{color:#9df5c8}
-  .mf-emote{position:absolute;bottom:92px;width:24px;height:24px;border-radius:50%;box-sizing:border-box;
+  .mf-emote{position:absolute;bottom:${Math.round(SPRITE * 0.96)}px;width:24px;height:24px;border-radius:50%;box-sizing:border-box;
     background:#161b27;border:1.5px solid #3a3f58;display:flex;align-items:center;justify-content:center;
     font:700 14px system-ui,sans-serif;pointer-events:none;animation:mfEmote 1.3s ease-out forwards}
+  .fix{display:flex;flex-direction:column;gap:5px;margin:4px 0}
+  .fix input{padding:5px 7px;border-radius:7px;border:1px solid #3a3f58;background:#161b27;color:#e2e8f0;font:inherit}
+  .erase-list{margin:4px 0;padding-left:8px;border-left:2px solid #b4545f;max-height:160px;overflow-y:auto;overflow-wrap:anywhere}
+  .fix button,.fix-undo{padding:3px 8px;border-radius:7px;border:1px solid #3a3f58;background:#20263a;color:#e2e8f0;font:inherit;cursor:pointer}
   #state-dot,#xp-mini-level{display:none !important}
   .sprite-svg-wrap svg{overflow:visible}
   @keyframes mfEmote{0%{transform:translateY(0) scale(.6)}20%{transform:translateY(-8px) scale(1.1)}100%{transform:translateY(-44px) scale(1);visibility:hidden}}
-  #mf-notice{position:absolute;bottom:118px;padding:4px 9px;border-radius:9px;background:#161b27;
+  #mf-notice{position:absolute;bottom:${Math.round(SPRITE * 1.2)}px;padding:4px 9px;border-radius:9px;background:#161b27;
     border:1px solid #3a3f58;color:#e2e8f0;font:11px system-ui,sans-serif;white-space:nowrap;
     pointer-events:none;display:none;transform:translateX(-50%)}
   .mf-treat{position:absolute;width:14px;height:14px;border-radius:50%;background:#e9a64b;
@@ -94,7 +102,40 @@
       body: q('.rig-body'), eyes: q('.rig-eyes'), pupils: q('.rig-pupils'), lids: q('.rig-lids'),
       mouth: q('.rig-mouth'), glow: q('.egg-glow'), eggFace: q('.egg-face'),
       cracks: ['.c1', '.c2', '.c3'].map(q),
+      pupilList: Array.from(svg.querySelectorAll('.rig-pupils')),
+      mouthKind: d.mouth || '',
+      parts: Rig ? Rig.bind(svg) : null,
     };
+    if (rig.parts && !rig.parts.skins.length && !rig.egg) rig.parts = null;   // older art without a full rig
+  }
+
+  // ── Limbs, eyelids and the soul crystal ───────────────────────────────────
+  const Rig = window.MindfulRig || null;
+  const isThinking = () => typeof isWaitingForResponse !== 'undefined' && isWaitingForResponse;
+  const CORE = {
+    feverish: '#FF8F78', hurt: '#FF8F78', strained: '#FFC45E', crowded: '#FFC45E', excited: '#FFE07A', proud: '#FFE07A',
+    foggy: '#BDA8FF', weary: '#BDA8FF', dreaming: '#BDA8FF', waking: '#BDA8FF', lonely: '#8DB8FF', uneasy: '#8DB8FF',
+  };
+
+  // The crystal shows how the computer feels: breathing at rest, shimmering
+  // while it thinks, beating while it speaks.
+  function stepCore(t) {
+    if (!rig || !rig.parts) return;
+    const breath = soma ? soma.now.breath : (1 + Math.sin(t / 900)) / 2;
+    let light = 0.15 + 0.45 * breath;
+    if (isThinking()) light = 0.55 + 0.45 * Math.sin(t / 170);
+    else if (engine.state === 'talking') light = 0.25 + 0.75 * Math.exp(-((t % 620) / 620) * 4);
+    else if (asleep) light = 0.05 + 0.2 * breath;
+    const live = soma && soma.now.live;
+    Rig.glow(rig.parts, light, (live && CORE[soma.now.feeling]) || Rig.MINT);
+  }
+
+  function limbMood(expr) {
+    if (expr === 'neutral' || expr === 'happy') {
+      if (jy > 2 || falling || engine.state === 'excited') return 'air';
+      if (expr === 'neutral' && isThinking()) return 'think';
+    }
+    return expr === 'startled' && drag ? 'air' : expr;
   }
 
   function expression(t) {
@@ -146,6 +187,8 @@
     rig.body.setAttribute('transform',
       `translate(0 ${(pose.dy - jy).toFixed(1)}) rotate(${(tilt + pose.tilt).toFixed(2)} 60 112) translate(60 112) scale(${((1 + squash) * pose.sx).toFixed(4)} ${((1 - squash) * pose.sy).toFixed(4)}) translate(-60 -112)`);
 
+    stepCore(t);
+
     if (rig.egg) {
       const warmth = needs ? needs.affection / 100 : 0.4;
       if (rig.glow) rig.glow.style.opacity = (0.12 + 0.78 * warmth + Math.sin(t / 700) * 0.06).toFixed(2);
@@ -156,7 +199,9 @@
     }
 
     // gaze
-    rig.pupils.setAttribute('transform', `translate(${(gaze.x * rig.er * 0.4).toFixed(2)} ${(gaze.y * rig.er * 0.4).toFixed(2)})`);
+    const mood = limbMood(expr), reach = rig.er * (rig.parts ? 0.32 : 0.4);
+    const look = mood === 'think' ? { x: 0.55, y: -0.8 } : gaze;       // eyes drift up while it thinks
+    rig.pupilList.forEach((el) => el.setAttribute('transform', `translate(${(look.x * reach).toFixed(2)} ${(look.y * reach).toFixed(2)})`));
 
     // eyes: blink / widen, or swap to lid arcs
     if (t > nextBlink) { blinkUntil = t + 120; nextBlink = t + 1600 + Math.random() * 3800; }
@@ -170,12 +215,18 @@
         return expr === 'happy' ? `M${x} ${y + 2} q${e} ${-e * 1.3} ${2 * e} 0` : `M${x} ${y} q${e} ${e * 0.75} ${2 * e} 0`;
       }).join(' '));
     } else {
-      const wide = expr === 'startled' ? 1.18 : 1, sy = t < blinkUntil ? 0.1 : (expr === 'sad' ? 0.82 : 1);
+      // Art with eyelids blinks with them; older art squashes the whole eye.
+      const wide = expr === 'startled' ? (rig.parts ? 1.09 : 1.18) : 1;
+      const sy = rig.parts ? 1 : t < blinkUntil ? 0.1 : (expr === 'sad' ? 0.82 : 1);
       rig.eyes.setAttribute('transform', `translate(60 ${rig.ey}) scale(${wide} ${wide * sy}) translate(-60 ${-rig.ey})`);
     }
 
+    if (rig.parts) Rig.apply(rig.parts, Rig.gesture(mood, t, !!(soma && soma.now.quiet), rig.parts.species), dt, t < blinkUntil ? 1 : 0);
+
     // mouth
-    if (rig.mouth) {
+    if (rig.mouth && Rig) {
+      rig.mouth.setAttribute('d', Rig.mouthPath(rig.mouthKind, mood === 'think' ? 'think' : expr, rig.my, t));
+    } else if (rig.mouth) {
       const y = rig.my;
       const o = `M56 ${y} a4 4 0 1 0 8 0 a4 4 0 1 0 -8 0`;
       const shapes = {
@@ -267,6 +318,11 @@
   }
 
   function bindTouch() {
+    // The pet and its care bar are separate islands on the desktop. Keep the
+    // bar up for a moment, so the cursor can cross the gap between them.
+    let leaving = null;
+    host.addEventListener('pointerenter', () => { clearTimeout(leaving); host.classList.add('near'); });
+    host.addEventListener('pointerleave', () => { clearTimeout(leaving); leaving = setTimeout(() => host.classList.remove('near'), 900); });
     host.addEventListener('pointerdown', (e) => {
       if (e.button !== 0 || e.target.closest('#care-bar')) return;
       drag = null;
@@ -336,7 +392,7 @@
       el.className = 'mf-treat';
       layer.appendChild(el);
       const side = Math.random() < 0.5 ? -1 : 1;
-      const x = clamp(engine.x + SPRITE / 2 + side * (40 + Math.random() * 30), 8, window.innerWidth - 22);
+      const x = clamp(engine.x + SPRITE / 2 + side * (40 + Math.random() * 30) * K, 8, window.innerWidth - 22);
       treat = { el, x, y: 150, vy: 0, landed: false };
     });
   }
@@ -346,7 +402,7 @@
     if (!treat.landed) {
       treat.vy += 900 * dt; treat.y -= treat.vy * dt;
       if (treat.y <= 0) { treat.y = 0; treat.landed = true; engine.walkTo(treat.x - SPRITE / 2 + (engine.x + SPRITE / 2 < treat.x ? -14 : 14)); }
-    } else if (!treat.eating && Math.abs(engine.x + SPRITE / 2 - treat.x) < 34) {
+    } else if (!treat.eating && Math.abs(engine.x + SPRITE / 2 - treat.x) < 34 * K) {
       treat.eating = true; eatUntil = t + 1300;
       setTimeout(() => {
         if (treat) { treat.el.remove(); treat = null; }
@@ -385,7 +441,7 @@
       engine.speed = engine.personality.dashSpeed || engine.personality.walkSpeed * 2 || 90;
       engine.walkTo(ball.x - SPRITE / 2);
     }
-    if (Math.abs(pet - ball.x) < 30 && ball.y < 24 && ball.vy <= 0) {
+    if (Math.abs(pet - ball.x) < 30 * K && ball.y < 24 * K && ball.vy <= 0) {
       ball.vx = (ball.x >= pet ? 1 : -1) * (130 + Math.random() * 110);
       if (ball.x > maxX - 30 || ball.x < 42) ball.vx = -ball.vx;
       ball.vy = 260 + Math.random() * 90; ball.hits++;
@@ -403,58 +459,118 @@
 
   // ── Window shape ──────────────────────────────────────────────────────────
   // The desktop window cannot be transparent, so instead it is CUT to the
-  // pet's outline: we rasterise the sprite once per form, turn its alpha into
-  // row spans (slightly grown, so animation stays inside), and send those —
-  // plus any bubble / bar / panel rectangles — to /api/window/shape.
+  // pet's outline. For every update we draw the pet's outline shapes, exactly
+  // as they are posed right now, plus any open bubble / bar / panel with its
+  // rounded corners, onto a hidden canvas. The covered pixels, as row spans, go
+  // to /api/window/shape. The cut runs through the pet's own dark outline, so
+  // there is no margin around it for the page background to show through.
   const inApp = () => !!window.pywebview;
   const PAGE_BG = '#161b27';
-  const RECT_UI = ['#speech-bubble.visible', '#care-bar', '#mf-notice', '#chat-panel', '.side-panel',
-    '#growth-toast', '.soma-solid', '#monologue-panel', '#xp-mini', '.modal-overlay', '#hatch-overlay', '#sleep-overlay', '#name-overlay'];
-  const ROUND_UI = ['.mf-emote', '.mf-treat', '.mf-ball'];
-  let mask = null, maskSvg = null, shapeBusy = false, lastShape = '', lastShapeAt = 0;
+  const CUT_UI = ['#speech-bubble.visible', '#care-bar', '#mf-notice', '#chat-panel', '.side-panel', '#growth-toast',
+    '.soma-solid', '#monologue-panel', '#xp-mini', '.modal-overlay', '.mf-emote', '.mf-treat', '.mf-ball'];
+  const LEAD_MS = 40;      // roughly how long a new shape takes to reach the screen
+  const cut = document.createElement('canvas');
+  let cutCtx = null, sil = [], silSvg = null, headAt = null, headV = { x: 0, y: 0 };
+  let shapeBusy = false, lastShape = '', lastShapeAt = 0;
 
-  function spans(alpha, W, H, g) {
-    const GW = W + 2 * g, GH = H + 2 * g;
-    const a = new Uint8Array(GW * GH), b = new Uint8Array(GW * GH);
-    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (alpha[(y * W + x) * 4 + 3] > 24) a[(y + g) * GW + x + g] = 1;
-    for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
-      if (!a[y * GW + x]) continue;
-      for (let k = Math.max(0, x - g); k <= Math.min(GW - 1, x + g); k++) b[y * GW + k] = 1;
-    }
-    a.fill(0);
-    for (let y = 0; y < GH; y++) for (let x = 0; x < GW; x++) {
-      if (!b[y * GW + x]) continue;
-      for (let k = Math.max(0, y - g); k <= Math.min(GH - 1, y + g); k++) a[k * GW + x] = 1;
-    }
-    const out = [];
-    for (let y = 0; y < GH; y++) {
-      let x = 0;
-      while (x < GW) {
-        if (!a[y * GW + x]) { x++; continue; }
-        const x0 = x; while (x < GW && a[y * GW + x]) x++;
-        out.push([y - g, x0 - g, x - g]);
-      }
-    }
-    return out;
+  function shapePath(el) {
+    const n = (a) => +el.getAttribute(a) || 0;
+    if (el.tagName === 'path') return new Path2D(el.getAttribute('d'));
+    const p = new Path2D();
+    if (el.tagName === 'rect') p.roundRect(n('x'), n('y'), n('width'), n('height'), n('rx'));
+    else p.ellipse(n('cx'), n('cy'), n('rx') || n('r'), n('ry') || n('r'), 0, 0, Math.PI * 2);
+    return p;
   }
 
-  function rasterise() {
-    const svg = rigSvg, wrap = host.querySelector('.sprite-svg-wrap');
-    if (!svg || !wrap || maskSvg === svg) return;
-    maskSvg = svg; mask = null;
-    const W = wrap.offsetWidth, H = wrap.offsetHeight;
-    const clone = svg.cloneNode(true);
-    clone.setAttribute('width', W); clone.setAttribute('height', H);
-    const rb = clone.querySelector('.rig-body'); if (rb) rb.removeAttribute('transform');
-    const img = new Image();
-    img.onload = () => {
-      if (maskSvg !== svg) return;
-      const c = document.createElement('canvas'); c.width = W; c.height = H;
-      const ctx = c.getContext('2d'); ctx.drawImage(img, 0, 0, W, H);
-      const data = ctx.getImageData(0, 0, W, H).data;
-      mask = { W, H, tight: spans(data, W, H, 4), fat: spans(data, W, H, 11) };
-    };
-    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(clone));
+  // The shapes that make up the outline: marked data-sil in avatars.js. Older
+  // art has no marks, so there every body shape counts.
+  function silhouette() {
+    if (silSvg === rigSvg) return sil;
+    silSvg = rigSvg; headAt = null;
+    let els = Array.from(rigSvg.querySelectorAll('[data-sil]'));
+    if (!els.length) {
+      els = Array.from(rigSvg.querySelectorAll('path,ellipse,circle,rect'))
+        .filter((el) => !el.closest('clipPath,defs,.rig-face,.egg-face,.crack'));
+    }
+    sil = els.map((el) => ({
+      el, path: shapePath(el), width: el.getAttribute('stroke') ? +el.getAttribute('stroke-width') || 1 : 0,
+      open: el.dataset.sil === 'line' || (el.dataset.sil == null && el.getAttribute('fill') === 'none'),
+    }));
+    return sil;
+  }
+
+  // Follow the head, so a hop can be cut a moment ahead of where it is.
+  function trackHead(t) {
+    const m = rig && rig.body && rig.body.getScreenCTM();
+    if (!m) return;
+    const p = { x: m.a * 60 + m.c * 45 + m.e, y: m.b * 60 + m.d * 45 + m.f, t };
+    if (headAt && t > headAt.t) {
+      const dt = t - headAt.t;
+      headV = { x: (p.x - headAt.x) / dt, y: (p.y - headAt.y) / dt };
+    } else headV = { x: 0, y: 0 };
+    headAt = p;
+  }
+
+  function paintPet(ctx, k) {
+    const dx = clamp(headV.x * LEAD_MS, -14, 14), dy = clamp(headV.y * LEAD_MS, -14, 14);
+    const steps = Math.hypot(dx, dy) < 1 ? 0 : Math.ceil(Math.hypot(dx, dy) / 3);
+    silhouette().forEach((s) => {
+      const m = s.el.getScreenCTM();
+      if (!m) return;
+      ctx.lineWidth = s.width;
+      for (let i = 0; i <= steps; i++) {
+        const f = steps ? i / steps : 0;
+        ctx.setTransform(m.a * k, m.b * k, m.c * k, m.d * k, (m.e + dx * f) * k, (m.f + dy * f) * k);
+        if (!s.open) ctx.fill(s.path);
+        if (s.width) ctx.stroke(s.path);
+      }
+    });
+  }
+
+  function corners(el, q) {
+    const cs = getComputedStyle(el);
+    const px = (v, whole) => (v.endsWith('%') ? parseFloat(v) / 100 * whole : parseFloat(v)) || 0;
+    return ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].map((c) => {
+      const r = cs[`border${c}Radius`].split(' ');
+      return { x: px(r[0], q.width), y: px(r[1] || r[0], q.height) };
+    });
+  }
+
+  function paintUi(ctx, k) {
+    ctx.setTransform(k, 0, 0, k, 0, 0);
+    CUT_UI.forEach((sel) => document.querySelectorAll(sel).forEach((el) => {
+      const q = shown(el); if (!q) return;
+      ctx.beginPath();
+      ctx.roundRect(q.left, q.top, q.width, q.height, corners(el, q));
+      ctx.fill();
+      if (el.id === 'speech-bubble') {        // its little tail
+        const cx = (q.left + q.right) / 2;
+        ctx.beginPath(); ctx.moveTo(cx - 10, q.bottom - 1); ctx.lineTo(cx, q.bottom + 9); ctx.lineTo(cx + 10, q.bottom - 1); ctx.fill();
+      }
+    }));
+  }
+
+  // Covered pixels (alpha of at least half) as [left, top, right, bottom];
+  // identical rows are merged into one band.
+  function coveredRects(pixels, w, h) {
+    const out = [];
+    let band = [], bandKey = null;
+    for (let y = 0; y < h; y++) {
+      const row = [], o = y * w;
+      let x = 0;
+      while (x < w) {
+        while (x < w && !(pixels[o + x] >>> 31)) x++;
+        if (x >= w) break;
+        const from = x;
+        while (x < w && pixels[o + x] >>> 31) x++;
+        row.push(from, x);
+      }
+      const key = row.join();
+      if (key === bandKey) { band.forEach((r) => { r[3] = y + 1; }); continue; }
+      band = []; bandKey = key;
+      for (let i = 0; i < row.length; i += 2) { const r = [row[i], y, row[i + 1], y + 1]; band.push(r); out.push(r); }
+    }
+    return out;
   }
 
   function shown(el) {
@@ -467,46 +583,34 @@
   }
 
   function reportShape(t) {
-    if (!inApp() || shapeBusy || t - lastShapeAt < 45) return;
-    rasterise();
-    const rects = [];
-    const wrap = host.querySelector('.sprite-svg-wrap');
-    const r = wrap.getBoundingClientRect();
-    if (mask) {
-      const kx = r.width / mask.W, ky = r.height / mask.H;
-      const deform = t - wobbleAt < 1200 || t - squashAt < 300 || t < eatUntil;
-      const jump = jy * 0.8 * ky, flip = engine.facing === 'left';
-      (deform ? mask.fat : mask.tight).forEach(([y, x0, x1]) => {
-        const a = flip ? mask.W - x1 : x0, b = flip ? mask.W - x0 : x1;
-        const top = Math.round(r.top + y * ky - jump);
-        rects.push([Math.floor(r.left + a * kx), top, Math.ceil(r.left + b * kx), top + Math.ceil(ky)]);
-      });
-    } else {
-      rects.push([Math.floor(r.left), Math.floor(r.top), Math.ceil(r.right), Math.ceil(r.bottom)]);
+    if (!inApp() || !rigSvg) return;
+    trackHead(t);
+    const big = window.innerWidth * window.innerHeight > 130000;      // chat is open
+    const lively = Math.hypot(headV.x, headV.y) * LEAD_MS >= 1 || expression(t) !== 'neutral';
+    if (shapeBusy || t - lastShapeAt < (big ? 90 : lively ? 20 : 45)) return;
+    lastShapeAt = t;
+
+    // Work in real screen pixels, so the edge is as fine as the display allows.
+    const k = big ? 1 : window.devicePixelRatio || 1;
+    const w = Math.round(window.innerWidth * k), h = Math.round(window.innerHeight * k);
+    if (!w || !h) return;
+    if (cut.width !== w || cut.height !== h || !cutCtx) {
+      cut.width = w; cut.height = h;
+      cutCtx = cut.getContext('2d', { willReadFrequently: true });
     }
-    RECT_UI.forEach((sel) => document.querySelectorAll(sel).forEach((el) => {
-      const q = shown(el); if (!q) return;
-      const tail = el.id === 'speech-bubble' ? 12 : 0;
-      rects.push([Math.floor(q.left) - 1, Math.floor(q.top) - 1, Math.ceil(q.right) + 1, Math.ceil(q.bottom) + 1 + tail]);
-      if (el.id === 'care-bar') {
-        const cx = Math.round(r.left + r.width / 2);
-        rects.push([cx - 16, Math.floor(q.bottom) - 2, cx + 16, Math.round(r.bottom) - 24]);
-      }
-    }));
-    ROUND_UI.forEach((sel) => document.querySelectorAll(sel).forEach((el) => {
-      const q = shown(el); if (!q) return;
-      const cy = (q.top + q.bottom) / 2, ry = q.height / 2 + 1, rx = q.width / 2 + 1, cx = (q.left + q.right) / 2;
-      for (let y = Math.floor(q.top) - 1; y <= Math.ceil(q.bottom); y++) {
-        const d = (y + 0.5 - cy) / ry; if (Math.abs(d) >= 1) continue;
-        const hw = rx * Math.sqrt(1 - d * d);
-        rects.push([Math.floor(cx - hw), y, Math.ceil(cx + hw), y + 1]);
-      }
-    }));
-    const key = rects.join(';');
+    cutCtx.setTransform(1, 0, 0, 1, 0, 0);
+    cutCtx.clearRect(0, 0, w, h);
+    cutCtx.lineJoin = cutCtx.lineCap = 'round';
+    paintPet(cutCtx, k);
+    paintUi(cutCtx, k);
+    const rects = coveredRects(new Uint32Array(cutCtx.getImageData(0, 0, w, h).data.buffer), w, h);
+    if (!rects.length) return;       // an empty list would bring the full rectangle back
+    const key = `${w}x${h}:${rects.join(';')}`;
     if (key === lastShape) return;
-    lastShape = key; lastShapeAt = t; shapeBusy = true;
-    post('/api/window/shape', { rects, inner_w: window.innerWidth, inner_h: window.innerHeight })
-      .catch(() => {}).then(() => { shapeBusy = false; });
+    lastShape = key; shapeBusy = true;
+    post('/api/window/shape', { rects, inner_w: w, inner_h: h })
+      .then((r) => r.ok, () => false)
+      .then((ok) => { shapeBusy = false; if (!ok) { lastShape = ''; lastShapeAt = now() + 500; } });   // try again shortly
   }
 
   // ── Senses, roaming, falling, napping ─────────────────────────────────────
@@ -530,6 +634,7 @@
     fitOverlays();
     fetch('/api/pet/sense').then((r) => r.json()).then((s) => {
       sense = s;
+      if (s.shaped === false) lastShape = '';      // the window was made anew: send the outline again, also when the pet sits still
       if (s.window) {
         floorY = s.home.y;
         if (!win || (!drag && !falling && roamTarget == null)) win = { x: s.window.x, y: s.window.y, w: s.home.w, h: s.home.h };
@@ -551,7 +656,7 @@
 
   function stepGaze(dt) {
     let tx = 0, ty = 0;
-    const cx = engine.x + SPRITE / 2, cy = window.innerHeight - 70;
+    const cx = engine.x + SPRITE / 2, cy = window.innerHeight - 12 - SPRITE * 0.55;
     let dx = null, dy = null;
     if (localMouse && now() - localMouse.at < 1500) { dx = localMouse.x - cx; dy = localMouse.y - cy; }
     else if (sense && sense.cursor && win) { dx = sense.cursor.x - (win.x + cx); dy = sense.cursor.y - (win.y + cy); }
@@ -632,7 +737,7 @@
       anchor.insertAdjacentElement('afterend', box);
     }
     const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-    Promise.all(['/api/routines', '/api/needs', '/api/soma/story', '/api/soma'].map((u) => fetch(u).then((r) => r.json()))).then(([r, n, story, me]) => {
+    Promise.all(['/api/routines', '/api/needs', '/api/soma/story', '/api/soma', '/api/memory/corrections'].map((u) => fetch(u).then((r) => r.json()))).then(([r, n, story, me, fixes]) => {
       const line = (s) => `<div class="log-line">${s}</div>`;
       const w = n.wish;
       let h = `<div class="sub-h">Together</div>` +
@@ -643,10 +748,23 @@
       h += r.facts.length ? r.facts.map(line).join('')
         : line(`Still learning your routine (${r.hours_observed} h watched so far).`);
       if (r.top_apps.length) h += line(r.top_apps.map((a) => `${a.app} ${a.hours} h`).join(' · '));
+      h += `<div class="sub-h">Correct its memory</div>` +
+        `<form id="fix-form" class="fix"><input name="wrong" maxlength="300" required placeholder="Wrong: my cat is called Max">` +
+        `<input name="right" maxlength="160" placeholder="Right (leave empty to forget it)"><button>Correct</button></form>` +
+        `<div id="fix-status" class="log-line" role="status"></div>` +
+        (fixes.erasing === 'open' ? line('Something is still being erased. Until that is done it stays hidden, and nothing new is learned from memories.') : '') +
+        (fixes.erasing === 'unavailable' ? line('It can\'t read its notes about what is being erased, so it uses no memories now. They are not gone.') : '') +
+        (fixes.restored ? line(`${fixes.restored} erased ${fixes.restored === 1 ? 'memory is' : 'memories are'} back, probably from a backup. Not used until you decide. ` +
+          `<button class="fix-undo" data-restored>look…</button>`) : '') +
+        fixes.corrections.map((c) => `<div class="log-line">${c.wrong ? esc(c.wrong) + ' → ' : ''}${c.right ? esc(c.right) : 'forgotten'} ` +
+          `<button class="fix-undo" data-undo="${c.id}">${c.wrong ? 'undo' : 'remove'}</button>` +
+          (c.wrong ? ` <button class="fix-undo" data-erase="${c.id}">erase for good…</button>` : '') + `</div>`).join('');
       const g = r.gpu;
       h += `<div class="sub-h">GPU manners</div>` +
         line(g.busy ? `Staying off the GPU (${g.reason}).` : g.thinking ? `Thinking right now.` : `GPU is free; nothing loaded unless it is thinking.`) +
-        line(`Thoughts put off so far: ${g.deferred} · on CPU: ${g.cpu_calls} · on GPU: ${g.gpu_calls}`);
+        line(`Thoughts put off so far: ${g.deferred} · on CPU: ${g.cpu_calls} · on GPU: ${g.gpu_calls}`) +
+        Object.entries(g.usage || {}).slice(0, 5).map(([what, u]) =>
+          line(`${esc(what.replace(/_/g, ' '))}: ${u.calls}× · ${u.seconds} s · largest prompt ${u.largest_prompt} of ${g.num_ctx} tokens`)).join('');
       if (me.live) {
         const list = (a) => a.map((x) => line(esc(x))).join('');
         h += `<div class="sub-h">Its body, this computer</div>` +
@@ -659,12 +777,85 @@
           list(past.map((e) => `${new Date(e.t * 1000).toLocaleDateString()} · ${e.text}`));
       }
       box.innerHTML = h;
+      bindFixes(box);
     }).catch(() => {});
+  }
+
+  // The owner puts a memory right, or takes such a correction back.
+  function bindFixes(box) {
+    const say = (s) => { const el = $('fix-status'); if (el) el.textContent = s; };
+    $('fix-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const f = e.target.elements;
+      fetch('/api/memory/corrections', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ wrong: f.wrong.value, right: f.right.value }),
+      }).then((r) => r.json().then((d) => {
+        if (!r.ok) { say(typeof d.detail === 'string' ? d.detail : 'That did not work.'); return; }
+        e.target.reset();
+        say(`Corrected. ${d.hidden} stored ${d.hidden === 1 ? 'memory is' : 'memories are'} now hidden from it. Reopen this panel to undo.`);
+      })).catch(() => say('That did not work.'));
+    });
+    box.querySelectorAll('[data-undo]').forEach((b) => b.addEventListener('click', () => {
+      fetch('/api/memory/corrections/' + b.dataset.undo, { method: 'DELETE' })
+        .then((r) => { if (r.ok) b.parentElement.remove(); else say('That did not work.'); }).catch(() => say('That did not work.'));
+    }));
+    box.querySelectorAll('[data-erase], [data-restored]').forEach((b) => b.addEventListener('click', () => {
+      const back = 'restored' in b.dataset;
+      b.disabled = true;
+      previewErase(b.parentElement, back ? '/api/memory/restored' : '/api/memory/corrections/' + b.dataset.erase, say, back)
+        .catch((e) => say(e.message || 'That did not work.')).finally(() => { b.disabled = false; });
+    }));
+  }
+
+  // Show exactly which memories would go. Nothing is deleted before the second click.
+  // back: memories that were erased before and came with a backup; those can also be kept.
+  async function previewErase(row, url, say, back) {
+    const old = row.querySelector('.erase-list'); if (old) { old.remove(); return; }
+    const res = await fetch(url + '/matches');
+    if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(typeof d.detail === 'string' ? d.detail : 'That did not work.'); }
+    const { memories } = await res.json();
+    const list = document.createElement('div'); list.className = 'erase-list';
+    memories.forEach((m) => {
+      const p = document.createElement('div');
+      p.textContent = '• ' + m.content + (m.summary ? ' (a summary made of these)' : ''); list.appendChild(p);
+    });
+    // One id for this list, so that clicking again after an error goes on with the same erasing.
+    const body = JSON.stringify({ ids: memories.map((m) => m.id), operation: crypto.randomUUID() });
+    const button = (text, path, done) => {
+      const b = document.createElement('button'); b.className = 'fix-undo'; b.textContent = text;
+      b.addEventListener('click', async () => {
+        const all = [...list.querySelectorAll('button')]; all.forEach((x) => { x.disabled = true; });
+        try {
+          const r = await fetch(url + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+          const d = await r.json();
+          if (!r.ok) { say(typeof d.detail === 'string' ? d.detail : 'That did not work.'); list.remove(); return; }
+          done(d, b);
+        } catch (_) { say('It is not certain whether that worked. You can try again.'); all.forEach((x) => { x.disabled = false; }); }
+      });
+      list.appendChild(b);
+    };
+    if (memories.length || !back) {
+      button(memories.length ? `Erase these ${memories.length} for good` : 'Nothing stored. Erase this note', '/erase', (d, b) => {
+        if (d.status === 'done' || d.status === 'unclean') {
+          say(`Erased ${d.erased}.` + (d.clean ? '' : ' A file was in use, so old text may still be left inside it. That is cleaned up later.'));
+          row.remove();
+        } else if (d.status === 'review') {
+          say(`Erased ${d.erased}. Meanwhile something new was stored that this correction also hides, so it stays. Please look at the list again.`);
+          list.remove();
+        } else if (d.status === 'pending') {
+          say(`Not finished: ${d.erased} erased, ${d.remaining} still to go. Those stay hidden, and it goes on by itself later. You can also try again now.`);
+          b.disabled = false;
+        } else { say('This was given up earlier. Please look at the list again.'); list.remove(); }
+      });
+    }
+    if (memories.length && back) button('Keep them', '/keep', (d) => { say(`Kept ${d.kept}. They are in use again.`); row.remove(); });
+    row.appendChild(list);
   }
 
   // ── Boot ──────────────────────────────────────────────────────────────────
   function init(opts) {
     engine = opts.engine; host = opts.host; layer = host.parentElement;
+    host.style.width = SPRITE + 'px'; host.style.height = Math.round(SPRITE * 1.1) + 'px';
     const style = document.createElement('style'); style.textContent = CSS; document.head.appendChild(style);
     bar = document.createElement('div'); bar.id = 'care-bar'; host.appendChild(bar);
     noticeEl = document.createElement('div'); noticeEl.id = 'mf-notice'; layer.appendChild(noticeEl);

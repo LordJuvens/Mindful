@@ -90,6 +90,7 @@ def _tick_n(loop: PerceptionLoop, n: int) -> None:
          patch.object(loop, "accumulate_fatigue"), \
          patch.object(loop, "_run_inner_monologue"), \
          patch.object(loop, "_run_full_perception"), \
+         patch("mindful.core.gpu.gpu_busy", return_value=False), \
          patch.object(loop, "_check_curiosity"):
         for _ in range(n):
             loop.tick()

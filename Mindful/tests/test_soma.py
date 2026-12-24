@@ -168,6 +168,15 @@ class SomaTest(unittest.TestCase):
         self.open()                                       # it is still the same being tomorrow
         self.assertGreater(self.b.affect.set["tension"], before["tension"])
 
+    def test_a_night_without_the_model(self):
+        self.run_for(1200)
+        self.run_for(3600, gpu_temp=95)
+        before = dict(self.b.affect.set)
+        with patch.object(being_mod.Being, "_dream") as dream:
+            self.assertEqual(self.b.sleep(dreaming=False), "")
+        dream.assert_not_called()
+        self.assertGreater(self.b.affect.set["tension"], before["tension"])
+
     def test_prompt_has_only_real_readings(self):
         self.run_for(60)
         text = self.b.prompt_text()

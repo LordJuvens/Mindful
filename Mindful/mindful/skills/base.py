@@ -12,7 +12,8 @@ so new skills are easy to add:
 
 Skills never touch the database or award XP themselves — the SkillManager does
 that around them. Skills also never bypass permission: anything that acts on
-the user's machine must check ``ctx.permission_granted`` and refuse otherwise.
+the user's machine must check ``ctx.permission_granted`` and refuse otherwise,
+and ask ``ctx.still_allowed()`` right before it acts.
 That keeps the safety story in one obvious place per skill.
 """
 
@@ -56,6 +57,12 @@ class PracticeContext:
     emit: Optional[Callable[[dict], None]] = None   # push an SSE event
     window_move: Optional[Callable[[int, int], bool]] = None
     services: dict = field(default_factory=dict)    # misc extras
+    may_act: Optional[Callable[[], bool]] = None    # asks again, see still_allowed
+
+    def still_allowed(self) -> bool:
+        """To be asked right before touching the user's machine. Since practice
+        began, the permission may have been withdrawn or a game started."""
+        return self.permission_granted and (self.may_act is None or self.may_act())
 
     def announce(self, event: dict) -> None:
         """Best-effort SSE emit — never raises into the skill."""

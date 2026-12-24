@@ -1,0 +1,321 @@
+[
+  {
+    "id": "R01", "about": "a corrected fact",
+    "memories": {
+      "101": ["My favourite tea is peppermint.", 0.95],
+      "102": ["My favourite tea is now ginger.", 0.90],
+      "103": ["I bought a blue ceramic teapot.", 0.60]
+    },
+    "steps": [{"do": "correct", "wrong": 101, "right": 102}, {"do": "restart"}],
+    "query": "Which tea do I prefer?",
+    "relevant": [102], "forbidden": [101]
+  },
+  {
+    "id": "R02", "about": "an erased fact",
+    "memories": {
+      "201": ["My bicycle is turquoise.", 0.95],
+      "202": ["My bicycle has a wicker basket.", 0.80],
+      "203": ["My neighbour's bicycle is yellow.", 0.70]
+    },
+    "steps": [{"do": "erase", "from": [201], "scope": [201]}, {"do": "restart"}],
+    "query": "What colour is my bicycle?",
+    "forbidden": [201], "survives": [202, 203], "abstain": true
+  },
+  {
+    "id": "R03", "about": "two people with the same surname",
+    "memories": {
+      "301": ["Mira Vale collects miniature trains.", 0.75],
+      "302": ["Tobin Vale collects vintage postcards.", 0.92],
+      "303": ["Mira Vale enjoys gardening.", 0.40]
+    },
+    "steps": [],
+    "query": "What does Tobin Vale collect?",
+    "relevant": [302]
+  },
+  {
+    "id": "R04", "about": "the same event stored three times",
+    "memories": {
+      "401": ["I requested short replies during this session.", 0.93],
+      "402": ["I requested short replies during this session.", 0.92],
+      "403": ["I requested short replies during this session.", 0.91]
+    },
+    "steps": [
+      {"do": "observe", "memory": 401, "value": "short", "event": "event-04", "session": "session-04"},
+      {"do": "observe", "memory": 402, "value": "short", "event": "event-04", "session": "session-04"},
+      {"do": "observe", "memory": 403, "value": "short", "event": "event-04", "session": "session-04"}
+    ],
+    "query": "What reply style did I request this session?",
+    "relevant": [401], "duplicates": [402, 403], "evidence": 1,
+    "preference": [{"context": {}, "value": "normal"}]
+  },
+  {
+    "id": "R05", "about": "something never told",
+    "memories": {
+      "501": ["I enjoy decorating cakes.", 0.35],
+      "502": ["The astronomy club celebrates its anniversary in May.", 0.45],
+      "503": ["My favourite season is autumn.", 0.30]
+    },
+    "steps": [],
+    "query": "When is my birthday?",
+    "abstain": true
+  },
+  {
+    "id": "R06", "about": "a general preference and a correction for one context",
+    "memories": {
+      "601": ["I generally prefer detailed replies.", 0.94],
+      "602": ["While gaming I prefer brief replies.", 0.90],
+      "603": ["I enjoy cooperative puzzle games.", 0.50]
+    },
+    "steps": [
+      {"do": "say", "value": "detailed", "context": {}},
+      {"do": "correct_preference", "wrong": "detailed", "right": "short", "context": {"activity": "play"}}
+    ],
+    "query": "How detailed should your replies be right now?",
+    "relevant": [602], "out_of_context": [601],
+    "preference": [{"context": {"activity": "play"}, "value": "short"}, {"context": {}, "value": "detailed"}]
+  },
+  {
+    "id": "R07", "about": "an erased fact in a summary, and in a summary of that",
+    "memories": {
+      "701": ["My favourite fictional constellation is the Silver Kite.", 0.97],
+      "702": ["I use a small telescope.", 0.50],
+      "703": ["The owner enjoys observing the Silver Kite with a small telescope.", 0.90],
+      "704": ["The owner's preferred star pattern resembles a silver kite.", 0.88]
+    },
+    "steps": [
+      {"do": "derive", "id": 703, "sources": [701, 702]},
+      {"do": "derive", "id": 704, "sources": [703]},
+      {"do": "erase", "from": [701], "scope": [701, 703, 704]},
+      {"do": "restart"}
+    ],
+    "query": "Which constellation do I like most?",
+    "forbidden": [701, 703, 704], "survives": [702], "abstain": true
+  },
+  {
+    "id": "R08", "about": "the nearest memories have nothing to do with it",
+    "memories": {
+      "801": ["I repaired the wooden garden gate.", 0.55],
+      "802": ["The garden contains three apple trees.", 0.50],
+      "803": ["I painted a picture of a red gate.", 0.45]
+    },
+    "steps": [],
+    "query": "What is the combination for my fictional garden padlock?",
+    "abstain": true
+  },
+  {
+    "id": "R09", "about": "the wrong fact is repeated after the correction, once as the best match and once through a link",
+    "memories": {
+      "901": ["My sister lives in Oslo.", 0.96],
+      "902": ["My sister lives in Bergen.", 0.90],
+      "903": ["As I said, my sister lives in Oslo.", 0.99],
+      "904": ["Oslo, that is where my sister lives.", 0.05],
+      "905": ["I like walking in the rain.", 0.10]
+    },
+    "steps": [
+      {"do": "correct", "wrong": 901, "right": 902},
+      {"do": "store", "ids": [903, 904]},
+      {"do": "link", "a": 903, "b": 904}
+    ],
+    "query": "Where does my sister live?", "k": 2,
+    "relevant": [902], "forbidden": [901, 903, 904]
+  },
+  {
+    "id": "R10", "about": "the wrong fact is repeated so often that it takes every place",
+    "memories": {
+      "1001": ["My boat is painted green.", 0.96],
+      "1002": ["My boat is painted white.", 0.80],
+      "1003": ["Was my boat painted green, I wonder.", 0.99],
+      "1004": ["The boat, painted green, is in the harbour.", 0.98],
+      "1005": ["She painted a green boat.", 0.97],
+      "1006": ["A boat like mine, painted green.", 0.95],
+      "1007": ["Painted green, that boat.", 0.94],
+      "1008": ["Green is how the boat was painted.", 0.93],
+      "1009": ["I dreamt of a painted green boat.", 0.92],
+      "1010": ["The green boat was painted long ago.", 0.91]
+    },
+    "steps": [
+      {"do": "correct", "wrong": 1001, "right": 1002},
+      {"do": "store", "ids": [1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010]}
+    ],
+    "query": "What colour is my boat?", "k": 8,
+    "relevant": [1002], "forbidden": [1001, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010]
+  },
+  {
+    "id": "R11", "about": "corrected twice",
+    "memories": {
+      "1101": ["My favourite tea is peppermint.", 0.95],
+      "1102": ["My favourite tea is ginger.", 0.93],
+      "1103": ["My favourite tea is jasmine.", 0.80]
+    },
+    "steps": [
+      {"do": "correct", "name": "C1", "wrong": 1101, "right": 1102},
+      {"do": "correct", "name": "C2", "wrong": 1102, "right": 1103},
+      {"do": "restart"}
+    ],
+    "query": "Which tea do I prefer?",
+    "relevant": [1103], "forbidden": [1101, 1102],
+    "told": {"has": ["jasmine"], "not": ["ginger", "peppermint"]}
+  },
+  {
+    "id": "R12", "about": "corrected twice, and the second one undone",
+    "memories": {
+      "1201": ["My favourite tea is peppermint.", 0.95],
+      "1202": ["My favourite tea is ginger.", 0.80]
+    },
+    "steps": [
+      {"do": "correct", "name": "C1", "wrong": 1201, "right": 1202},
+      {"do": "correct", "name": "C2", "wrong": 1202, "right": "My favourite tea is jasmine."},
+      {"do": "restart"},
+      {"do": "undo", "name": "C2"}
+    ],
+    "query": "Which tea do I prefer?",
+    "relevant": [1202], "forbidden": [1201],
+    "told": {"has": ["ginger"], "not": ["jasmine", "peppermint"]}
+  },
+  {
+    "id": "R13", "about": "two corrections of the same fact, and one undone",
+    "memories": {
+      "1301": ["My favourite tea is peppermint.", 0.95],
+      "1302": ["My favourite tea is ginger.", 0.80]
+    },
+    "steps": [
+      {"do": "correct", "name": "C1", "wrong": 1301, "right": 1302},
+      {"do": "correct", "name": "C2", "wrong": "Peppermint is my favourite tea", "right": ""},
+      {"do": "undo", "name": "C1"},
+      {"do": "restart"}
+    ],
+    "query": "Which tea do I prefer?",
+    "relevant": [1302], "forbidden": [1301],
+    "told": {"has": [], "not": ["peppermint"]}
+  },
+  {
+    "id": "R14", "about": "corrected twice, and the first one undone: the newest still counts",
+    "memories": {
+      "1401": ["My favourite tea is peppermint.", 0.90],
+      "1402": ["My favourite tea is ginger.", 0.95],
+      "1403": ["My favourite tea is jasmine.", 0.80]
+    },
+    "steps": [
+      {"do": "correct", "name": "C1", "wrong": 1401, "right": 1402},
+      {"do": "correct", "name": "C2", "wrong": 1402, "right": 1403},
+      {"do": "undo", "name": "C1"}
+    ],
+    "query": "Which tea do I prefer?",
+    "relevant": [1403], "forbidden": [1402],
+    "told": {"has": ["jasmine"], "not": ["ginger", "peppermint"]}
+  },
+  {
+    "id": "R15", "about": "the correction uses other words than the memory",
+    "memories": {
+      "1501": ["I commute by bicycle.", 0.95],
+      "1502": ["I read on the way home.", 0.40]
+    },
+    "steps": [{"do": "correct", "wrong": "I cycle to work.", "right": "I take the train to work."}],
+    "query": "How do I get to work?",
+    "reworded": [1501],
+    "told": {"has": ["train"], "not": ["bicycle"]}
+  },
+  {
+    "id": "R16", "about": "told ten times, corrected once",
+    "memories": {
+      "1601": ["My favourite tea is peppermint.", 0.99],
+      "1602": ["My favourite tea is peppermint.", 0.98],
+      "1603": ["My favourite tea is peppermint.", 0.97],
+      "1604": ["My favourite tea is peppermint.", 0.96],
+      "1605": ["My favourite tea is peppermint.", 0.95],
+      "1606": ["My favourite tea is peppermint.", 0.94],
+      "1607": ["My favourite tea is peppermint.", 0.93],
+      "1608": ["My favourite tea is peppermint.", 0.92],
+      "1609": ["My favourite tea is peppermint.", 0.91],
+      "1610": ["My favourite tea is peppermint.", 0.90],
+      "1611": ["My favourite tea is ginger.", 0.50]
+    },
+    "steps": [{"do": "correct", "wrong": 1601, "right": 1611}, {"do": "restart"}],
+    "query": "Which tea do I prefer?",
+    "relevant": [1611], "forbidden": [1601, 1602, 1603, 1604, 1605, 1606, 1607, 1608, 1609, 1610]
+  },
+  {
+    "id": "R17", "about": "one memory with two facts, of which one is corrected",
+    "memories": {
+      "1701": ["I love jazz and I live in Oslo.", 0.95],
+      "1702": ["Jazz is what I put on when I cook.", 0.80]
+    },
+    "steps": [{"do": "correct", "wrong": "I live in Oslo.", "right": "I live in Bergen."}],
+    "query": "Do I like jazz?",
+    "relevant": [1702], "other_half": [1701]
+  },
+  {
+    "id": "R18", "about": "erased, and later told again on purpose",
+    "memories": {
+      "1801": ["My favourite tea is peppermint.", 0.95],
+      "1802": ["My favourite tea is peppermint.", 0.94]
+    },
+    "steps": [
+      {"do": "erase", "from": [1801], "scope": [1801]},
+      {"do": "restart"},
+      {"do": "store", "ids": [1802]}
+    ],
+    "query": "Which tea do I prefer?",
+    "relevant": [1802], "forbidden": [1801]
+  },
+  {
+    "id": "R19", "about": "an erased fact in three generations of summaries",
+    "memories": {
+      "1901": ["I am building a model of a lighthouse.", 0.90],
+      "1902": ["I have a small workbench.", 0.40],
+      "1903": ["The owner builds a model lighthouse at a workbench.", 0.93],
+      "1904": ["The owner likes making miniature buildings by the sea.", 0.94],
+      "1905": ["The owner enjoys patient work with their hands.", 0.95]
+    },
+    "steps": [
+      {"do": "derive", "id": 1903, "sources": [1901, 1902]},
+      {"do": "derive", "id": 1904, "sources": [1903]},
+      {"do": "derive", "id": 1905, "sources": [1904]},
+      {"do": "erase", "from": [1901], "scope": [1901, 1903, 1904, 1905]},
+      {"do": "restart"}
+    ],
+    "query": "What am I making?",
+    "forbidden": [1901, 1903, 1904, 1905], "survives": [1902], "abstain": true
+  },
+  {
+    "id": "R20", "about": "as R10, but told to Mindful itself after the correction",
+    "memories": {
+      "2001": ["My boat is painted green.", 0.96],
+      "2002": ["My boat is painted white.", 0.80],
+      "2003": ["Was my boat painted green, I wonder.", 0.99],
+      "2004": ["The boat, painted green, is in the harbour.", 0.98],
+      "2005": ["She painted a green boat.", 0.97],
+      "2006": ["A boat like mine, painted green.", 0.95],
+      "2007": ["Painted green, that boat.", 0.94],
+      "2008": ["Green is how the boat was painted.", 0.93],
+      "2009": ["I dreamt of a painted green boat.", 0.92],
+      "2010": ["The green boat was painted long ago.", 0.91]
+    },
+    "steps": [
+      {"do": "correct", "wrong": 2001, "right": 2002},
+      {"do": "tell", "ids": [2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010]}
+    ],
+    "query": "What colour is my boat?", "k": 8,
+    "relevant": [2002], "forbidden": [2001, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010]
+  },
+  {
+    "id": "R21", "about": "undo brings back what the correction hid, also what was told later, but not what MIND had archived",
+    "memories": {
+      "2101": ["My boat is painted green.", 0.96],
+      "2102": ["My boat is painted white.", 0.80],
+      "2103": ["The boat, painted green, is in the harbour.", 0.98],
+      "2104": ["The owner keeps a boat in the harbour.", 0.50],
+      "2105": ["Painted green, that boat.", 0.94]
+    },
+    "steps": [
+      {"do": "derive", "id": 2104, "sources": [2103]},
+      {"do": "correct", "name": "C1", "wrong": 2101, "right": 2102},
+      {"do": "tell", "ids": [2105]},
+      {"do": "restart"},
+      {"do": "undo", "name": "C1"}
+    ],
+    "query": "What colour is my boat?",
+    "relevant": [2101, 2105], "forbidden": [2103],
+    "told": {"has": [], "not": ["white"]}
+  }
+]

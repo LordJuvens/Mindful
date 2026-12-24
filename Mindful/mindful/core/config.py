@@ -62,6 +62,12 @@ SCREEN_CAPTURE_INTERVAL: int = int(os.environ.get("MINDFUL_SCREEN_INTERVAL", "60
 #   Every 10th tick (5min): full LLM perception decision pass
 PERCEPTION_TICK_INTERVAL: int = int(os.environ.get("MINDFUL_TICK_INTERVAL", "30"))
 
+# Private thoughts and the "shall I say something?" pass only run when something
+# has happened since the last one: another app, a chat, a new observation, a
+# change of mood. When nothing happens, or the user is away, they still run once
+# per this many seconds. 0 = run on every interval, whatever happens.
+THOUGHT_HEARTBEAT: int = int(os.environ.get("MINDFUL_THOUGHT_HEARTBEAT", "900"))
+
 # ── Reflection thresholds ─────────────────────────────────────────────────────
 
 # Number of new memories since last quick-reflect that triggers auto-reflect

@@ -47,9 +47,11 @@ DEFAULT_OVERLAY_HEIGHT = int(os.environ.get("MINDFUL_OVERLAY_HEIGHT", "240"))
 PET_MODE = os.environ.get("MINDFUL_OVERLAY_PET", "1") == "1"
 
 # Collapsed "just the egg" window size. Tall enough that the speech bubble
-# above the sprite has some room to land.
-PET_WIDTH  = int(os.environ.get("MINDFUL_PET_WIDTH",  "220"))
-PET_HEIGHT = int(os.environ.get("MINDFUL_PET_HEIGHT", "260"))
+# above the 128 px sprite has some room to land. The window is cut to the pet's
+# outline, so the spare room is neither visible nor in the way of clicks. Keep
+# the width at 320 or less: the page takes anything wider for the chat window.
+PET_WIDTH  = int(os.environ.get("MINDFUL_PET_WIDTH",  "260"))
+PET_HEIGHT = int(os.environ.get("MINDFUL_PET_HEIGHT", "340"))
 
 # Expanded size used while the chat panel is open.
 EXPANDED_WIDTH  = int(os.environ.get("MINDFUL_EXPANDED_WIDTH",  "460"))
