@@ -43,7 +43,7 @@ After preserving owner-stated summary evidence and increasing the bounded exact-
 | Cold retrieval | 1006.94 ms | 4841.49 ms |
 | Private synthetic-worker memory | 77.4 MiB | 89.1 MiB |
 
-All 266 checks passed, including 62/62 exposure checks, with zero outdated or mixed old/new results in the tested scenarios. The run covered 194 restarts. The 50,000 erase-mark case returned the same answers and measured 58.4 ms warm p95. Worker memory is not full-app or model RSS. Previous boundary timed out, so there is no matched full-scale speed ratio. Year-five warm p95 exceeds the 500 ms target, and cold retrieval also remains slow; full 25,000-observation eight-checkpoint qualification is outstanding.
+All 266 checks passed, including 62/62 exposure checks, with zero outdated or mixed old/new results in the tested scenarios. The run covered 194 restarts. The 50,000 erase-mark case returned the same answers and measured 58.4 ms warm p95. Worker memory is not full-app or model RSS. Previous boundary timed out, so there is no matched full-scale speed ratio. Year-five warm p95 exceeds the 500 ms target, and cold retrieval also remains slow; full 25,000-observation eight-checkpoint qualification with the default backend is outstanding. The separate opt-in native BLAKE3 candidate completed an eight-checkpoint synthetic run; see [native trajectory evidence](recall_blake3_full_5y.md).
 
 The wrapper CLI now supplies the selected measurement days and progress object to the worker and records only verified guard completion; a mock CLI regression covers successful and timed-out runs. No live model or user data was used.
 
