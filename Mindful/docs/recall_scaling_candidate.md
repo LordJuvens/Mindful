@@ -1,0 +1,31 @@
+# Exact recall scaling candidate A
+
+One production-line change: increase the existing maximum compact float32 cache from 16 to 48 MiB. Allocation in `_read` already tracks the count of active rows and only allocates on a difference, capped by `KEEP_BYTES`. Thus a small library does not allocate 48 MiB. At 384 dimensions it can retain up to 32,768 valid vectors rather than 10,922. At 25,000 vectors it retains 36.62 MiB rather than 16 MiB, an incremental 20.62 MiB, and avoids decoding about 14,078 uncached rows every warm search. These are arithmetic estimates, not measured 25,000-row results.
+
+The full vector JSON still comes from the current SQLite transaction, with every row hashed. Only the matching numeric vector is reused; ranking, exact candidate reranking from current JSON, metadata, transaction retry, current file identity, erasure generation and candidate revalidation are unchanged. When the population shrinks the allocation is copied to size rather than retaining a larger backing array. It does not persist vectors, introduce an index or change dependencies. `KEEP_BYTES` limits the numeric resident matrix, not total process RSS. On replacement of a full cache, old and new matrices can coexist (up to 96 MiB in a single search, plus temporary block, row metadata and Python/NumPy overhead); parallel searches can increase transient usage. The 500 to 900 MiB application target still needs actual RSS measurements, including child/renderer processes as appropriate.
+
+## Small staged evidence
+
+Seven model-free synthetic tests passed (0.724 s). They use a disposable SQLite schema and FakeRetriever for the comparison stages, with a 384D 80-row fixture. Tests check actual allocation and cap, exact cached vs over-cap ranking, same ID and timestamp vector mutation in another connection, rollback, archive/delete/restore, replaced database file, concurrent forget during a search and refusal of malformed rows. They are not a substitute for existing MIND parity/erasure/correction tests in the final integration.
+
+A small `_read` microbenchmark used 384 independent random 384D vectors (seed 12345), seeded random query, SQLite temp database, one BLAS thread, and five warm queries per arm. To reproduce the actual cache boundary without a heavy run, it used 128 versus 384 cached vectors (192 versus 576 KiB) and repeated both arms. No model or real memory. The row list and upper/lower bounds matched to 2e-7 absolute tolerance (BLAS block order may differ); exact ranking tested separately.
+
+| Arm | Cold ms | Warm median ms | Decodes per warm query | Hashes per warm query | Matrix bytes |
+|---|---:|---:|---:|---:|---:|
+| Scaled old | 88.07 | 67.35 | 256 | 384 | 196608 |
+| Scaled new | 77.58 | 16.83 | 0 | 384 | 589824 |
+| Scaled old repeat | 87.51 | 85.61 | 256 | 384 | 196608 |
+| Scaled new repeat | 223.82 | 20.73 | 0 | 384 | 589824 |
+
+Observed 75-76% warm median reduction in this tiny decode-bound case. Timing varied under concurrent load, including the cold outlier. Neither cold performance nor full-scale throughput is established. The small test's uncached fraction is 2/3, not identical to the expected 25k fraction of 56%; do not extrapolate its speedup. Any candidate ranking/content retrieval or other benchmark phase may remain a bottleneck.
+
+## Why not skip current JSON reads yet
+
+`PRAGMA data_version` is connection-local and only compares observations within the same connection. `recall._retrieve` creates and closes a connection on each attempt. A separate observer connection cannot prove the identity of the actual read transaction's snapshot; the interval between a version observation and opening a snapshot can contain another process's write or file replacement. Even an observer held persistently would see unrelated access-count/audit writes on every successful retrieval, rendering broad invalidation ineffective. Own connection writes do not alter its `data_version`; rollback, reconnect and file replacement also need explicit semantics. Row IDs and timestamps can remain the same when vector JSON is legitimately edited. File stat size/mtime or SQLite page-header counters alone are not a safe validator. Installing a schema generation table/triggers would mutate MIND and would need to cover all writers, imports/backups, migrations, deletions and rollback. Existing MIND source agreement would need requalification. Candidate A does not assume any such invariant, and the synthetic test asserts every row is hashed even after warming.
+
+## Integrated checkpoint and next controlled profile
+
+1. The cap and seven regression tests are integrated. The frozen live full suite passed 742 Python tests (one Windows-specific symlink test skipped). Matched one-year synthetic report 20261224-213123-longevity-smoke.json recorded 190 PASS, 0 FAIL/XFAIL/XPASS, 37/37 exposure checks, 100% tested recall and prompt inclusion after 5,294 active memories, and warm p95 199.78 ms. This validates the one-year quality gate, not the larger cache boundary or full app resource usage.
+2. The 25,000-observation boundary profile completed with the 48 MiB cap; see [five-year qualification](memory_longevity_5y.md). It passed 266/266 checks and 62/62 exposure checks but missed the desired 500 ms year-five warm p95 (769.63 ms, ten queries). Earlier boundary timed out. The incomplete original run cannot establish a full-scale speed ratio, and the complete eight-checkpoint profile is not yet qualified. Retain one-thread BLAS, below-normal priority and matched profile/timeouts for further comparisons.
+3. If the identical full trajectory still times out, instrument synthetic worker phase durations (ingestion/fixture, retrieval and prompts, correction/erasure/restart checks). Before further changes, isolate cold and warm `_read` at 5k, 11k, 25k, then 32k and compare total JSON bandwidth, decoder calls, and cache allocations. Only optimize the path that dominates.
+4. Exact ranking and current row provenance are hard gates. Do not silently drop valid results with ANN or approximate top-k. Any later persisted/indexed scheme requires an independent transaction/recovery/erasure design and measured gains.

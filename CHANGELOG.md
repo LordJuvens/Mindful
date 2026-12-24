@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-24: Preserve original memory evidence and scale exact recall
+
+- Keep owner-stated facts, fed text and uncertain source material out of reflection summaries and archival, retaining original evidence in the tested scenarios. Reject stale reflection writes when the database or owner state has changed. Already archived memories are not reconstructed.
+- Promote six garden-summary checks to required regression tests. The one-year synthetic scenario now records 190 PASS, zero unexpected or expected failures, 9 unsupported checks and all 37 exposure checks passing. Day 365 replay retains 5,294 active memories including two additional preserved source rows; recall and prompt inclusion reach 100% for the 22 tested facts, with no old/new conflicting facts together in the three tested cases.
+- Increase the bounded resident float32 exact-recall cache from 16 to 48 MiB without changing ranking, transaction identity or current-row hash verification. The cache grows with actual vectors, not a fixed up-front allocation. Transient memory, repeated JSON reads and full-scale qualification remain open.
+- Isolated public checkout regression: 743 Python tests passed, one platform-specific skip, including seven scale regressions and nine five-year wrapper/structural checks; all keyboard focus, shape, avatar and seven JavaScript syntax checks passed. The matched post-integration year p95 was 199.78 ms (198.28 ms immediately before the cache change) with 615 estimated background tokens. These are synthetic metrics, not real-model quality or whole-app resource claims.
+- The first completed 25,000-observation boundary run passed 266 checks, including all 62 exposure checks, with 100% measured recall and prompt inclusion at day 1825 (26/26, 25,410 active memories). It measured only five checkpoints, not the full eight; year-five warm p95 was 769.63 ms, above the 500 ms target. The full five-year profile and desired latency remain unqualified. Bundled MIND files and public dependencies remain unchanged, and no real model trial was run.
+
+More: [memory longevity](Mindful/docs/memory_longevity.md), [cache scaling candidate](Mindful/docs/recall_scaling_candidate.md), [five-year qualification](Mindful/docs/memory_longevity_5y.md).
+
 ## 2026-12-24: Long-lived memory and model evaluation checkpoint
 
 ### Memory and learning

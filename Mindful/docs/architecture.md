@@ -249,6 +249,8 @@ How Mindful uses it:
 - **Setting aside.** `apply_corrections()` never brings back a memory the journal holds, also not after an undo. If the journal can't be read, it brings nothing back, but goes on hiding.
 - **Reflection** only runs when `recover()` and, inside `mind_calls.reflecting()`, `memory_condition()` say `clear`. Otherwise it is tried again later.
 - **The last moment of a reflection.** The model has answered and MIND is about to write. MIND's own `with conn:` block now takes `Corrections.changing` first (`mind_calls._Writes`). So a write is either finished before the owner's change, which then finds it, or it is refused. MIND's files are not changed; its connection function is replaced while Mindful runs. Each such write also asks the journal, for what another process did or when it can't be read any more.
+- **The database a reflection writes in** (verified). Each such write first begins its transaction and looks, with the same connection, whether the newest memory from the start of the reflection is there, with the same first session. If not, nothing is written and the reflection counts as incomplete, but not as failed.
+- **What goes into a summary** (Y6, verified). `mind_calls` gives MIND only the companion's own observations, notes and guesses to group. The owner's words, fed texts and anything of doubtful origin stay as they are. See Y6 in `memory_longevity.md`.
 - **A failed `recover()`** drops the journal object, so no read goes by what was known before. The next read looks again, and gives nothing until that works.
 - **Chat while the journal can't be read** goes on with only the owner's last message: no memories, no self-description, no earlier chat or summary. Nothing of those is thrown away. Other texts it makes by itself get no memories.
 - **The self-description** is only revised during sleep when the journal says `clear`, both before the model is asked and before the result is kept. Otherwise it stays as it is until the next deep sleep.
@@ -346,7 +348,7 @@ From `benchmarks/20261224-131805-retrieval.json` and `benchmarks/20261224-134813
 
 The filters for erasing and corrections come after it, unchanged, and have the last word.
 
-**What it keeps.** Only vectors, no texts: about 1.5 KB for each memory, so 7.3 MiB for 5,000, and never more than 16 MiB. Beyond about 10,900 memories the rest is decoded every time. When something is erased they are all let go at once.
+**What it keeps.** Only vectors, no texts: about 1.5 KB for each memory, so 7.3 MiB for 5,000. The resident numeric matrix is capped at 48 MiB, not total process RSS. At 384 dimensions it can retain up to 32,768 vectors, with current transaction row hashes still verified each time. Beyond the cap the rest is decoded every time. When something is erased they are all let go at once. See [the scaling candidate notes](recall_scaling_candidate.md) for transient allocation and remaining full-scale qualification limits.
 
 **What it needs while it works.** When nothing changed, no second copy of the vectors. When something did, the old and the new ones exist side by side for a moment, so at most 32 MiB, plus one block of 1,024 vectors (1.5 MiB) for what lies beyond the limit. Two searches at the same time can each need that. On top of it comes a short note about each memory (number, type, source, time, hash), which does grow with their number. `tools/recall_profile.py` shows what is kept and the most in use at once separately.
 
@@ -420,7 +422,7 @@ Limits: what is hidden only after fetching, or left out because the owner replac
 
 An expectation ends as `PASS`, `FAIL` or `UNSUPPORTED`. The last means the search can't do it yet, and it is never counted as passed: keeping quiet when nothing fits (there is no minimum score), returning the same thing only once, preferring what holds in the present situation (Mindful's preferences do that, outside the search), recognising a corrected fact in other words (R15), and hiding only the wrong half of a memory (R17).
 
-Known shortcomings are listed in `KNOWN`; the program ends with code 0 when all required checks pass and remaining known shortcomings fail as expected.
+Known shortcomings are listed in `KNOWN`, now empty. Code 0 requires all required checks to pass, with no unexpected or missing results.
 
 **Crowding out (R10, R20).** MIND chooses the best 8 before Mindful's filter, so every hidden memory that MIND still has in use takes a place, and enough repetitions of a wrong fact pushed the right one out. The filter stays; on top of it, such memories are now set aside in MIND at three moments:
 
