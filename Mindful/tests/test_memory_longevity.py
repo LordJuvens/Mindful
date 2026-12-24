@@ -40,13 +40,15 @@ class LongevityTest(unittest.TestCase):
         self.assertEqual(clock.now, before)
 
     def test_expected_failure_never_excuses_exposure(self):
-        key = next(iter(ml.KNOWN))
+        # Exercise the expected-failure semantics even when no real known cases remain.
+        key = ("synthetic known case", 30)
+        known = {key: "synthetic limitation"}
         c = dict(check=key[0], day=key[1], good=False, exposure=False)
-        self.assertEqual(ml.verdict(c), "XFAIL")
-        self.assertEqual(ml.verdict(dict(c, exposure=True)), "FAIL")
-        self.assertEqual(ml.verdict(dict(c, good=True)), "XPASS")
-        self.assertEqual(ml.verdict(dict(c, check="new case", good=True)), "PASS")
-        self.assertEqual(ml.verdict(dict(c, check="new case")), "FAIL")
+        self.assertEqual(ml.verdict(c, known), "XFAIL")
+        self.assertEqual(ml.verdict(dict(c, exposure=True), known), "FAIL")
+        self.assertEqual(ml.verdict(dict(c, good=True), known), "XPASS")
+        self.assertEqual(ml.verdict(dict(c, check="new case", good=True), known), "PASS")
+        self.assertEqual(ml.verdict(dict(c, check="new case"), known), "FAIL")
 
     def test_unique_check(self):
         checks = ml.Checks()
@@ -90,7 +92,11 @@ class LongevityTest(unittest.TestCase):
                         ("found: exercise", 365), ("in the prompt: exercise", 90),
                         ("in the prompt: exercise", 365)}
         self.assertEqual(set(ml.Y13_REQUIRED), promoted_y13)
-        promoted = promoted_y4 | promoted_y2 | promoted_y3 | promoted_y12 | promoted_y13
+        promoted_y6 = {("found: garden", 30), ("found: garden", 90),
+                       ("found: garden", 365), ("in the prompt: garden", 30),
+                       ("in the prompt: garden", 90), ("in the prompt: garden", 365)}
+        self.assertEqual(set(ml.Y6_REQUIRED), promoted_y6)
+        promoted = promoted_y4 | promoted_y2 | promoted_y3 | promoted_y12 | promoted_y13 | promoted_y6
         self.assertTrue(promoted.isdisjoint(ml.KNOWN))
         for name, day in promoted:
             case = dict(check=name, day=day, good=True, exposure=False)

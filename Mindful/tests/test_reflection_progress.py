@@ -473,6 +473,75 @@ class AnotherCopyTest(Base):
         self.assertEqual(self.start(), 0)
 
 
+class ReplacedWhileReflectingTest(Base):
+    """Y6: MIND archives the sources of a summary by number. In another database those
+    numbers can be the owner's words."""
+
+    SEEN = ["A bookcase in the hall", "A tall bookcase against a wall", "The hall has a wooden bookcase"]
+    OWNER = ["I like tea", "I live in Oslo", "My sister is called Ada"]
+
+    def setUp(self):
+        super().setUp()
+        older, newer = self.mind_db + "-older", self.mind_db + "-newer"
+        self.copy(self.mind_db, older)
+        seen = [self.bridge._save(text, "SEMANTIC", "VISUAL_OBSERVATION") for text in self.SEEN]
+        self.copy(self.mind_db, newer)
+        self.copy(older, self.mind_db)
+        self.assertEqual(self.remember(*self.OWNER), seen)      # the same numbers
+        with closing(sqlite3.connect(self.mind_db)) as c, c:
+            c.execute("UPDATE memories SET created_at='2020-01-01T00:00:00+00:00'")
+        self.copy(self.mind_db, older)
+        self.copy(newer, self.mind_db)
+        self.older = older
+        self.start()
+        self.answer = lambda prompt: "There is a bookcase in the hall."
+
+    def assertUntouched(self, texts):
+        self.assertFalse(self.bridge.last_reflect_complete)
+        self.assertEqual(self.bridge.reflect_failures, 0)
+        self.assertEqual((len(self.prompts), self.noted()), (1, []))
+        self.assertEqual(self.status(), dict.fromkeys(texts, "ACTIVE"))
+
+    def test_not_replaced(self):
+        self.assertTrue(self.reflect())
+        self.assertEqual(sorted(self.status().values()), ["ACTIVE"] + ["ARCHIVED"] * 3)
+
+    def test_an_older_copy_while_the_model_is_busy(self):
+        def answer(prompt):
+            self.copy(self.older, self.mind_db)
+            return "There is a bookcase in the hall."
+
+        self.answer = answer
+        self.reflect()
+        self.assertUntouched(self.OWNER)
+
+    def just_before_writing(self, change):
+        """MIND looks at the clock between the answer and the write."""
+        clock, done = calls.reflect._now_iso, []
+
+        def look():
+            if self.prompts and not done:
+                done.append(True)
+                change()
+            return clock()
+
+        with patch.object(calls.reflect, "_now_iso", look):
+            self.reflect()
+        self.assertEqual(done, [True])
+
+    def test_an_older_copy_just_before_it_writes(self):
+        self.just_before_writing(lambda: self.copy(self.older, self.mind_db))
+        self.assertUntouched(self.OWNER)
+
+    def test_another_database_just_before_it_writes(self):
+        def replace():
+            with closing(sqlite3.connect(self.mind_db)) as c, c:
+                c.execute("UPDATE sessions SET started_at='another start' WHERE id=(SELECT MIN(id) FROM sessions)")
+
+        self.just_before_writing(replace)
+        self.assertUntouched(self.SEEN)
+
+
 class LoopTest(Base):
     def ticks(self, loop, count, busy=False):
         """How many reflections the real loop asks for. self.opened: how often it

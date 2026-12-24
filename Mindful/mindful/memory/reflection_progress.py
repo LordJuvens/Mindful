@@ -84,9 +84,14 @@ class ReflectionProgress:
         try:
             with closing(self._mind._connect()) as c:
                 c.execute("BEGIN")
-                return self._mind._identity(c) == point.store and self._holds(c, point)
+                return self.is_in(c, point)
         except sqlite3.Error:
             return False
+
+    def is_in(self, c, point: Point) -> bool:
+        """Whether this connection has the database of newest(), with that memory. Only
+        reads. A copy made after that memory was stored can't be told apart."""
+        return self._mind._identity(c) == point.store and self._holds(c, point)
 
     def waiting(self) -> int:
         """How many memories in use are newer than that. Reads both databases, so not

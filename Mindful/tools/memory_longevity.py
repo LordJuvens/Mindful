@@ -205,10 +205,18 @@ Y13_REQUIRED = (
     ("in the prompt: exercise", 365),
 )
 
+# Previously expected failures now required to pass (verified Y6).
+Y6_REQUIRED = (
+    ("found: garden", 30),
+    ("found: garden", 90),
+    ("found: garden", 365),
+    ("in the prompt: garden", 30),
+    ("in the prompt: garden", 90),
+    ("in the prompt: garden", 365),
+)
+
 # (check, day) -> the number of the shortcoming in docs/memory_longevity.md
-KNOWN = {
-    **{(f"{check}: garden", day): "Y6" for check in ("found", "in the prompt") for day in (30, 90, 365)},
-}
+KNOWN = {}
 
 
 # ── What happens ─────────────────────────────────────────────────────────────
@@ -1006,7 +1014,7 @@ def missing(results: dict, marks=MARKS, known=KNOWN) -> list:
              or not days[str(day)].get("prompt", {}).get("prompts")]
     found += [f"{count} marks" for count in marks if not results.get("marks", {}).get(str(count), {}).get("search", {}).get("queries")]
     found += [f"{name} (day {day})" for name, day in known if (name, day) not in there]
-    found += [f"{name} (day {day})" for name, day in (*Y4_REQUIRED, *Y2_REQUIRED, *Y3_REQUIRED, *Y12_REQUIRED, *Y13_REQUIRED) if (name, day) not in there]
+    found += [f"{name} (day {day})" for name, day in (*Y4_REQUIRED, *Y2_REQUIRED, *Y3_REQUIRED, *Y12_REQUIRED, *Y13_REQUIRED, *Y6_REQUIRED) if (name, day) not in there]
     found += [f"in the prompt: {topic} (day {day})" for topic in ("family", "recipe") for day in DAYS
               if (f"in the prompt: {topic}", day) not in there]
     found += [f"right version in the prompt: {topic} (day {day})" for topic, (since, _) in RIGHT.items()

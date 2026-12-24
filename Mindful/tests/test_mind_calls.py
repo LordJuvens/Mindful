@@ -526,7 +526,7 @@ class LastMomentTest(Base):
         """MIND doesn't catch this one, so it ends the whole reflection."""
         texts = ["The cat Max sleeps, called that", "My cat is called Max", "I like tea"]
         for text in texts:
-            self.bridge._save(text, "SEMANTIC", "USER_STATED")
+            self.bridge._save(text, "SEMANTIC", "VISUAL_OBSERVATION")       # the owner's words are never in one (Y6)
         self.answer = lambda prompt: "They share a home with a feline."
         with self.just_before_writing(self.correct):
             self.assertIn("halfway", self.bridge.quick_reflect())
@@ -613,6 +613,341 @@ class LastMomentTest(Base):
             self.owner.join(timeout=20)
         self.assertEqual(waited, [True])
         self.assertEqual(self.status(), {WRONG: "ARCHIVED", "[BELIEF] The user's cat Max matters to them": "ARCHIVED"})
+
+
+class SummaryTest(Base):
+    """Y6: MIND makes one summary of memories that are alike, and archives them. The
+    owner's own words stay out of that. All vectors here are the same, so all are alike."""
+
+    OWNER = "My father built the bookcase in the hall"
+    SEEN = ["A bookcase in the hall", "A tall bookcase against a wall", "The hall has a wooden bookcase"]
+    SUMMARY = "There is a bookcase in the hall."
+    REPLACED = ("extract_beliefs", "extract_patterns", "_build_clusters", "load_embedding", "cosine_similarity")
+
+    def setUp(self):
+        super().setUp()
+        self.answer = lambda prompt: self.SUMMARY
+
+    def save(self, source, *texts):
+        return [self.bridge._save(text, "SEMANTIC", source) for text in texts]
+
+    def archived(self):
+        with closing(sqlite3.connect(self.mind_db)) as c:
+            return dict(c.execute("SELECT memory_id, detail FROM audit_log WHERE event_type='ARCHIVED'"))
+
+    def originals(self):
+        return [getattr(reflect, name) for name in self.REPLACED]
+
+    def assertNothingChanged(self, *texts):
+        self.assertEqual(self.status(), dict.fromkeys(texts, "ACTIVE"))
+        self.assertEqual(self.archived(), {})
+
+    def test_a_fact_of_the_owner_and_two_observations(self):
+        """Without the owner's there are too few for a summary."""
+        self.save("USER_STATED", self.OWNER)
+        self.save("VISUAL_OBSERVATION", *self.SEEN[:2])
+        self.bridge.quick_reflect()
+        self.assertTrue(self.bridge.last_reflect_complete)
+        self.assertEqual(self.prompts, [])
+        self.assertNothingChanged(self.OWNER, *self.SEEN[:2])
+
+    def test_the_others_are_still_summarised(self):
+        first = self.save("VISUAL_OBSERVATION", self.SEEN[0])
+        owner = self.save("USER_STATED", self.OWNER)
+        seen = first + self.save("SELF_NOTED", self.SEEN[1]) + self.save("SYSTEM_INFERRED", self.SEEN[2])
+        self.bridge.quick_reflect()
+        self.assertTrue(self.bridge.last_reflect_complete)
+        self.assertEqual(len(self.prompts), 1)
+        self.assertNotIn(self.OWNER, self.prompts[0])
+        for text in self.SEEN:
+            self.assertIn(text, self.prompts[0])
+        after = {self.OWNER: "ACTIVE", self.SUMMARY: "ACTIVE", **dict.fromkeys(self.SEEN, "ARCHIVED")}
+        self.assertEqual(self.status(), after)
+        summary, = MindStore(self.mind_db).summaries_of(seen)
+        self.assertEqual(self.archived(), dict.fromkeys(seen, f"{SUMMARISED}{summary}"))
+        self.assertEqual(MindStore(self.mind_db).summaries_of(owner), set())
+
+        self.bridge.quick_reflect()                             # and not once more
+        self.assertEqual((len(self.prompts), self.status()), (1, after))
+
+        journal = self.bridge.erasure()                         # erasing one still finds the summary
+        ids = journal.scope(seen[:1])
+        self.assertEqual(ids, {seen[0], summary})
+        self.assertEqual(journal.start("operation-1", ids).status, "done")
+        self.assertEqual(self.status(), dict.fromkeys([self.OWNER, *self.SEEN[1:]], "ACTIVE"))
+
+    def test_in_doubt_it_stays(self):
+        """Three alike of each kind, so each would be summarised if it could."""
+        texts = []
+        for source in ("USER_STATED", "DOCUMENT_FED", "DOC_EXTRACTED", "SOMETHING_NEW", "unknown", "visual_observation", ""):
+            texts += [f"{source} {n}" for n in range(3)]
+            self.save(source, *texts[-3:])
+        for text in ("[companion] said {}", "[inner] thought {}"):                      # a wrong label
+            texts += [text.format(n) for n in range(3)]
+            self.save("USER_STATED", *texts[-3:])
+        for text in ("2026-01-01 12:00 [user] {}", "[Owner] {}", "noted: [ USER ] {}"):  # a wrong source
+            texts += [text.format(n) for n in range(3)]
+            self.save("SYSTEM_INFERRED", *texts[-3:])
+        self.bridge.quick_reflect()
+        self.assertTrue(self.bridge.last_reflect_complete)
+        self.assertEqual(self.prompts, [])
+        self.assertNothingChanged(*texts)
+
+    def test_rows_that_make_no_sense(self):
+        import copy
+        def row(**other):
+            return {"type": "SEMANTIC", "source": "VISUAL_OBSERVATION", "status": "ACTIVE", "content": "a", "_vec": [1.0, 0.0], **other}
+
+        good = [row(id=1), row(id=2, source="SELF_NOTED"), row(id=3, source="SYSTEM_INFERRED")]
+        del good[1]["status"]
+        bad = [None, "text", {}, row(source=None), row(source=["VISUAL_OBSERVATION"]), row(source={}), row(source=5), row(content=None),
+               row(content=" \n"), row(content=5), row(type="EPISODIC"), row(type=None), row(status="ARCHIVED"), row(status=None)]
+        missing = row()
+        del missing["source"]
+        rows = [good[0], *bad, good[1], missing, good[2]]
+        before = copy.deepcopy(rows)
+        with mind_calls.reflecting():
+            cluster, = reflect._build_clusters(memories=rows)
+            self.assertEqual(reflect._build_clusters(bad), [])
+            self.assertEqual(reflect._build_clusters([]), [])
+        self.assertEqual([id(m) for m in cluster], [id(m) for m in good])       # the same ones, in the same order
+        self.assertEqual(rows, before)
+
+    def test_mind_is_put_back(self):
+        import inspect
+        before = self.originals()
+        for error in (None, RuntimeError, LLMDeferred, KeyboardInterrupt):
+            with self.subTest(error=error):
+                try:
+                    with mind_calls.reflecting():
+                        now = self.originals()
+                        self.assertEqual([a is b for a, b in zip(before, now)], [False] * 4 + [True])
+                        self.assertEqual([inspect.signature(f) for f in now], [inspect.signature(f) for f in before])
+                        if error:
+                            raise error
+                except (RuntimeError, LLMDeferred, KeyboardInterrupt) as e:
+                    self.assertIsInstance(e, error)
+                self.assertEqual(self.originals(), before)
+
+    def test_mind_is_put_back_after_an_error_while_comparing(self):
+        self.save("VISUAL_OBSERVATION", *self.SEEN)
+        with patch.object(reflect, "cosine_similarity", side_effect=ValueError) as compare:
+            before = self.originals()
+            with mind_calls.reflecting():
+                with self.assertRaises(ValueError):
+                    reflect._build_clusters([{"type": "SEMANTIC", "source": "SELF_NOTED", "content": "a", "_vec": []}] * 2)
+                self.assertIs(reflect.cosine_similarity, compare)       # also before the reflection is over
+            self.bridge.quick_reflect()
+            self.assertEqual(self.originals(), before)
+        self.assertEqual((self.bridge.last_reflect_complete, self.bridge.reflect_failures), (False, 1))
+        self.assertNothingChanged(*self.SEEN)
+
+    def test_a_version_of_mind_without_it(self):
+        """Then there is no reflection, rather than one without this protection."""
+        self.save("USER_STATED", *self.SEEN)
+        before = self.originals()
+        with patch.object(reflect, "_build_clusters"):
+            del reflect._build_clusters
+            self.bridge.quick_reflect()
+        self.assertEqual(self.originals(), before)
+        self.assertEqual((self.bridge.last_reflect_complete, self.bridge.reflect_failures), (False, 1))
+        self.assertFalse(mind_calls._running.locked())
+        self.assertEqual(self.prompts, [])
+        self.assertNothingChanged(*self.SEEN)
+
+    def test_a_summary_that_cannot_be_stored(self):
+        """All of it is taken back."""
+        class NoCommit:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+            def __enter__(self):
+                return self._conn.__enter__()
+
+            def __exit__(self, *error):
+                self._conn.rollback()
+                raise sqlite3.OperationalError("disk is full")
+
+        self.save("VISUAL_OBSERVATION", *self.SEEN)
+        self.save("USER_STATED", self.OWNER)
+        before = self.originals()
+        for times, broken in enumerate((patch.object(reflect, "embed", side_effect=OSError),
+                                        patch.object(mind_calls, "_get_connection", lambda path: mind_calls._Writes(NoCommit(schema.get_connection(path))))), 1):
+            with self.subTest(times=times), broken:
+                self.bridge.quick_reflect()
+            self.assertEqual((len(self.prompts), self.bridge.reflect_failures), (times, times))
+            self.assertFalse(self.bridge.last_reflect_complete)
+            self.assertNothingChanged(*self.SEEN, self.OWNER)
+            self.assertEqual(self.originals(), before)
+        self.bridge.quick_reflect()
+        self.assertEqual((self.status()[self.SUMMARY], self.status()[self.OWNER]), ("ACTIVE", "ACTIVE"))
+
+    def during(self, name, change):
+        """change() happens at MIND's first call of this function."""
+        original, self.calls = getattr(reflect, name), 0
+
+        def call(*args):
+            self.calls += 1
+            if self.calls == 1:
+                change()
+            return original(*args)
+
+        return patch.object(reflect, name, call)
+
+    def test_stopped_while_it_compares(self):
+        """At the next step, not after all of them."""
+        self.save("VISUAL_OBSERVATION", *self.SEEN)
+        for name in ("load_embedding", "cosine_similarity"):
+            with self.subTest(name), self.during(name, mind_calls.stop):
+                before = self.originals()
+                self.bridge.quick_reflect()
+                self.assertEqual(self.calls, 1)
+                self.assertEqual(self.originals(), before)
+            self.assertEqual((self.bridge.last_reflect_complete, self.bridge.reflect_failures), (False, 0))
+        self.assertEqual((self.prompts, self.bridge.count_since_reflect()), ([], 3))
+        self.assertNothingChanged(*self.SEEN)
+
+    def test_a_game_starts_while_it_compares(self):
+        self.save("VISUAL_OBSERVATION", *self.SEEN)
+        for name in ("load_embedding", "cosine_similarity"):
+            game = []
+            with self.subTest(name), self.during(name, lambda: game.append(True)), patch.object(mind_calls, "LOOK_EVERY", 0), \
+                    patch("mindful.core.gpu.gaming", side_effect=lambda: bool(game)):
+                self.bridge.quick_reflect()
+                self.assertEqual(self.calls, 1)
+            self.assertEqual((self.bridge.last_reflect_complete, self.bridge.reflect_failures), (False, 0))
+        self.assertEqual((self.prompts, self.bridge.count_since_reflect()), ([], 3))
+        self.assertNothingChanged(*self.SEEN)
+
+    def test_it_does_not_look_for_a_game_at_every_step(self):
+        self.save("VISUAL_OBSERVATION", *self.SEEN)
+        with patch.object(mind_calls, "LOOK_EVERY", 3600), patch("mindful.core.gpu.gaming", return_value=False) as look:
+            self.bridge.quick_reflect()
+        self.assertEqual(look.call_count, 1)                    # the one before it begins
+        self.assertTrue(self.bridge.last_reflect_complete)
+
+    def test_corrected_while_it_compares(self):
+        texts = [WRONG, *self.SEEN]
+        self.save("VISUAL_OBSERVATION", *texts)
+
+        def correct():
+            with patch.object(api, "_mind_bridge", self.bridge):
+                api.add_correction(api.CorrectionRequest(wrong=WRONG))
+
+        with self.during("cosine_similarity", correct):
+            self.bridge.quick_reflect()
+        self.assertEqual((self.calls, self.prompts), (1, []))
+        self.assertEqual(self.status(), {WRONG: "ARCHIVED", **dict.fromkeys(self.SEEN, "ACTIVE")})
+        self.assertEqual(set(self.archived().values()), {"owner correction"})
+
+    def test_erased_while_it_compares(self):
+        ids, outcomes = self.save("VISUAL_OBSERVATION", *self.SEEN), []
+
+        def erase():
+            self.eraser = threading.Thread(target=lambda: outcomes.append(self.bridge.erasure().start("operation-1", ids[:1]).status), daemon=True)
+            self.eraser.start()
+            for _ in range(1000):
+                if mind_calls._stopped:
+                    return
+                threading.Event().wait(0.01)
+
+        with self.during("cosine_similarity", erase):
+            self.bridge.quick_reflect()
+        self.eraser.join(timeout=20)
+        self.assertEqual((self.calls, self.prompts, outcomes), (1, [], ["done"]))
+        self.assertEqual(self.status(), dict.fromkeys(self.SEEN[1:], "ACTIVE"))
+
+    def test_the_store_is_looked_at_in_the_transaction_that_writes(self):
+        def unreadable(c):
+            raise sqlite3.OperationalError("no such table: sessions")
+
+        def begin_elsewhere():
+            with closing(sqlite3.connect(self.mind_db, timeout=0, isolation_level=None)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("ROLLBACK")
+
+        for same, failed in ((lambda c: False, False), (unreadable, True)):
+            with self.subTest(failed=failed), mind_calls.reflecting(same_store=same):
+                with closing(mind_calls._get_connection(self.mind_db)) as conn:
+                    with self.assertRaises(LLMDeferred if not failed else sqlite3.OperationalError):
+                        with conn:
+                            self.fail("it may not write")
+                    self.assertFalse(conn.in_transaction)
+                    begin_elsewhere()                           # nothing is kept from others
+                self.assertEqual((mind_calls.was_cut_short(), mind_calls.failed()), (True, failed))
+        with mind_calls.reflecting(same_store=lambda c: c.in_transaction):
+            with closing(mind_calls._get_connection(self.mind_db)) as conn:
+                with conn:
+                    with self.assertRaises(sqlite3.OperationalError):
+                        begin_elsewhere()                       # so nobody can replace it now
+                self.assertFalse(conn.in_transaction)
+            self.assertFalse(mind_calls.was_cut_short())
+
+    def test_which_database_it_is_cannot_be_told(self):
+        """Codex's case: no session, so nothing to recognise it by."""
+        self.save("VISUAL_OBSERVATION", *self.SEEN)
+        with closing(sqlite3.connect(self.mind_db)) as c, c:
+            c.execute("DELETE FROM sessions")
+        progress = type(self.bridge._progress())
+        self.assertIsNone(self.bridge._progress().newest())
+        self.bridge.quick_reflect()
+        self.assertEqual(self.prompts, [])                      # MIND isn't even called
+        self.assertFalse(self.bridge.last_reflect_complete)
+        self.assertNothingChanged(*self.SEEN)
+        with patch.object(progress, "waiting", return_value=0), patch.object(progress, "save") as save:
+            self.bridge.quick_reflect()                         # and if it were, it could not write
+        save.assert_not_called()
+        self.assertEqual(len(self.prompts), 1)
+        self.assertFalse(self.bridge.last_reflect_complete)
+        self.assertEqual(self.bridge.count_since_reflect(), 3)
+        self.assertNothingChanged(*self.SEEN)
+
+    def test_stopped_while_it_waits_to_write(self):
+        """Codex's case: another program is writing, and the owner starts erasing meanwhile."""
+        test, blocked = self, []
+
+        class Waits:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+            def __enter__(self):
+                return self._conn.__enter__()
+
+            def __exit__(self, *error):
+                return self._conn.__exit__(*error)
+
+            def execute(self, sql, *args):
+                if sql == "BEGIN IMMEDIATE" and not blocked:    # _stopped has been looked at by now
+                    test.assertFalse(mind_calls._stopped)
+                    other = sqlite3.connect(test.mind_db, check_same_thread=False, isolation_level=None)
+                    other.execute("BEGIN IMMEDIATE")
+
+                    def finish():
+                        threading.Event().wait(0.2)
+                        mind_calls.stop()
+                        other.execute("ROLLBACK")
+                        other.close()
+
+                    blocked.append(threading.Thread(target=finish, daemon=True))
+                    blocked[0].start()
+                return self._conn.execute(sql, *args)
+
+        self.save("VISUAL_OBSERVATION", *self.SEEN)
+        with patch.object(mind_calls, "_get_connection", lambda path: mind_calls._Writes(Waits(schema.get_connection(path)))):
+            self.bridge.quick_reflect()
+        self.assertEqual((len(blocked), len(self.prompts)), (1, 1))
+        blocked[0].join(timeout=20)
+        self.assertEqual((self.bridge.last_reflect_complete, self.bridge.reflect_failures), (False, 0))
+        self.assertEqual(self.bridge.count_since_reflect(), 3)
+        self.assertNothingChanged(*self.SEEN)
+        self.assertTrue(self.book.changing.acquire(timeout=5))
+        self.book.changing.release()
 
 
 class JournalTest(Base):

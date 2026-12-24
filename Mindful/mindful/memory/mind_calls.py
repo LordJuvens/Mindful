@@ -6,9 +6,11 @@ Here its calls are sent through `llm_post`, which refuses background work while
 the GPU is busy, unloads the model soon after, and counts what each call costs.
 
 MIND's files are not changed. Four names inside MIND are replaced while Mindful
-runs. Its two extraction functions are wrapped only for the duration of a
-Mindful reflection to accept the owner's own episodic evidence; see
-tests/test_mind_calls.py for the contract and restoration checks.
+runs. Four more are wrapped only for the duration of a Mindful reflection
+(_owner_evidence): the two extraction functions, to accept only the owner's own
+episodic evidence, and _build_clusters and load_embedding, to keep the owner's
+words out of summaries and to stop in between. See tests/test_mind_calls.py for
+the contract and restoration checks.
 
 Two moments decide whether a reflection may store what it made of memories the
 owner just changed: when the model answers (memory_reflection), and when MIND
@@ -19,18 +21,23 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from contextlib import contextmanager
 from functools import wraps
 from types import SimpleNamespace
 
+from mindful.core import gpu
 from mindful.core.gpu import LLMDeferred, llm_post, wait_for_own_load
 from mindful.memory import corrections
+
+LOOK_EVERY = 5.0            # seconds between two looks for a game while MIND compares memories
 
 _running = threading.Lock()
 _cut_short = False          # no more model calls in this run, whatever the reason
 _stopped = False            # and nothing more is written, because memories changed
 _failed = False             # it was cut short by an error, not by a game or the owner
 _may_write = lambda: True   # noqa: E731  see reflecting()
+_same_store = None          # the same
 
 
 def memory_reflection(url: str, json: dict, **kwargs):
@@ -101,12 +108,32 @@ class _Writes:
             if _stopped:
                 raise LLMDeferred("the memories changed meanwhile")
             self._conn.__enter__()
+            if _same_store is not None:
+                self._look_at_the_store()
         except BaseException as e:
             if not isinstance(e, LLMDeferred):
                 _fail()
             self._changing.release()
             raise
         return self
+
+    def _look_at_the_store(self):
+        """Whether this still is the database that was read. In the transaction that
+        writes, so another one can't be put in its place through SQLite after this."""
+        c = self._conn
+        if not c.in_transaction:
+            c.execute("BEGIN IMMEDIATE")
+        try:
+            # Getting the transaction can take seconds, and an erasure doesn't wait for
+            # Corrections.changing before it calls stop(). So look at that again.
+            if _stopped:
+                raise LLMDeferred("the memories changed meanwhile")
+            if not _same_store(c):
+                stop()
+                raise LLMDeferred("another database took its place")
+        except BaseException:
+            c.rollback()
+            raise
 
     def __exit__(self, *error):
         try:
@@ -165,6 +192,42 @@ def _owner_episodic(memories: list) -> list:
     return accepted
 
 
+# What the companion saw or thought of by itself. Only this may disappear into a
+# summary. A text the owner fed (DOCUMENT_FED, DOC_EXTRACTED) can be their own.
+_MAY_BE_SUMMARISED = frozenset({"SYSTEM_INFERRED", "VISUAL_OBSERVATION", "SELF_NOTED"})
+_OWNER_TAG = re.compile(r"\[\s*(?:user|owner)\s*\]", re.IGNORECASE)
+
+
+def _may_be_summarised(row) -> bool:
+    """In doubt no: the other way round from _owner_episodic. There a doubtful row is
+    no evidence, here it stays as it is. An owner label anywhere in the text counts,
+    whatever source the row claims."""
+    if not isinstance(row, dict) or row.get("type") != "SEMANTIC" or row.get("status", "ACTIVE") != "ACTIVE":
+        return False
+    source, text = row.get("source"), row.get("content")
+    return (isinstance(source, str) and source in _MAY_BE_SUMMARISED
+            and isinstance(text, str) and bool(text.strip()) and not _OWNER_TAG.search(text))
+
+
+def _go_on_or_stop():
+    """A function to call between small steps of MIND's own work on the processor,
+    which makes no model call that could be refused. It raises LLMDeferred when the
+    run was cut short, or when a game started; it looks for that now and then."""
+    looked = time.monotonic()
+
+    def check() -> None:
+        global _cut_short
+        nonlocal looked
+        if not _cut_short and time.monotonic() - looked >= LOOK_EVERY:
+            if gpu.gaming():
+                _cut_short = True
+            looked = time.monotonic()           # after it: a look can take seconds itself
+        if _cut_short:
+            raise LLMDeferred("stopped while comparing memories")
+
+    return check
+
+
 @contextmanager
 def _owner_evidence():
     """Scope extraction adapters to our reflection lock, then restore MIND.
@@ -173,11 +236,40 @@ def _owner_evidence():
     duplicate-avoidance purpose, not put into the new evidence list. The
     original extractors' thresholds, prompts, model guards and write paths
     remain intact.
+
+    What may not be summarised is left out before MIND groups memories, not kept
+    from being archived afterwards: a summary would then hold the owner's words
+    without the line in MIND's log by which erasing finds it (summaries_of).
     """
     from mind.memory import reflect
 
+    # All of them first. If MIND lacks one, nothing has been replaced or read yet.
     original_beliefs = reflect.extract_beliefs
     original_patterns = reflect.extract_patterns
+    original_clusters = reflect._build_clusters
+    original_load = reflect.load_embedding
+    original_compare = reflect.cosine_similarity
+    check = _go_on_or_stop()
+
+    @wraps(original_load)
+    def load_embedding(*args, **kwargs):
+        check()
+        return original_load(*args, **kwargs)
+
+    @wraps(original_compare)
+    def compare(*args, **kwargs):
+        check()
+        return original_compare(*args, **kwargs)
+
+    @wraps(original_clusters)
+    def build_clusters(memories: list[dict]) -> list[list[dict]]:
+        check()
+        # Only here: MIND compares beliefs with the same function.
+        reflect.cosine_similarity = compare
+        try:
+            return original_clusters([m for m in memories if _may_be_summarised(m)])
+        finally:
+            reflect.cosine_similarity = original_compare
 
     @wraps(original_beliefs)
     def extract_beliefs(memories: list, existing_beliefs: list) -> list:
@@ -190,25 +282,33 @@ def _owner_evidence():
     try:
         reflect.extract_beliefs = extract_beliefs
         reflect.extract_patterns = extract_patterns
+        reflect._build_clusters = build_clusters
+        reflect.load_embedding = load_embedding
         yield
     finally:
         reflect.extract_beliefs = original_beliefs
         reflect.extract_patterns = original_patterns
+        reflect._build_clusters = original_clusters
+        reflect.load_embedding = original_load
 
 
 @contextmanager
-def reflecting(may_write=lambda: True):
+def reflecting(may_write=lambda: True, same_store=None):
     """Around a whole reflection, from choosing the memories to the last write.
     Afterwards `was_cut_short` tells whether it got to the end. The first refused
     write can end it with LLMDeferred.
 
     may_write: asked before each write, while holding Corrections.changing. For
-    what another process did, or a journal that can't be read any more."""
-    global _cut_short, _stopped, _failed, _may_write
+    what another process did, or a journal that can't be read any more.
+
+    same_store: asked after that, with the connection that is about to write and
+    already holds the write transaction: whether it is the database that was read.
+    It may only read, and only with that connection."""
+    global _cut_short, _stopped, _failed, _may_write, _same_store
     with _running:
         install()
         _cut_short = _stopped = _failed = False
-        _may_write = may_write
+        _may_write, _same_store = may_write, same_store
         with _owner_evidence():
             yield
 

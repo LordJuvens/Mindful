@@ -415,7 +415,9 @@ class MINDBridge:
         from mindful.memory import mind_calls
         self.last_reflect_complete = False
         condition = self.recover()      # not inside reflecting(): it waits for that to end
-        with mind_calls.reflecting(may_write=lambda: self.memory_condition() == "clear"):
+        progress = newest = None        # known below, before anything is written
+        with mind_calls.reflecting(may_write=lambda: self.memory_condition() == "clear",
+                                   same_store=lambda c: newest is not None and progress.is_in(c, newest)):
             # A game may have started since this was asked for. The model calls would
             # be refused, but MIND also compares memories on the processor before those.
             if gpu.gaming():
@@ -432,6 +434,11 @@ class MINDBridge:
             # Before anything is read: what is stored from here on counts for the next.
             progress = self._progress()
             newest = progress.newest()
+            # None means that there are no memories, or that it can't be told which
+            # database this is. Then nothing could be written safely or noted as done.
+            if newest is None and progress.waiting():
+                print("[bridge] No reflection: it can't be told which database this is.")
+                return False
             # Corrected memories have to be out of the way before, and what it
             # wrote from them meanwhile afterwards.
             self.apply_corrections()
@@ -446,7 +453,7 @@ class MINDBridge:
                 )
                 ended = True
             except gpu.LLMDeferred:
-                pass                    # the owner changed something
+                pass                    # the owner changed something, a game started, or the database was replaced
             finally:
                 self.apply_corrections()
             if mind_calls.failed():
