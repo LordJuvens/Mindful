@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-24: Reduce passive startup memory and strengthen resource gates
+
+- Probe optional microphone packages without importing their native or ML dependency graphs until needed; retain explicit capability, import status, failure and retry semantics. The ten microphone checks are mock-only, without activating the recorder or transcription.
+- Reduce unnecessary sprite draw and body polling cadence when the display is idle or hidden, preserve active interaction and serialized updates. Body cadence, shape and existing avatar/UI checks pass. No real visual acceptance or active-use performance guarantee is implied by those tests.
+- Passive process-tree comparison after a separately authorized graceful restart measured private memory median 1,408.1 MB before and 353.8 MB after, sampled maxima 1,595.0 and 362.1 MB; CPU medians 15.054% and 8.011% of the whole CPU. A second post-restart window at age 142 seconds (13 samples over 24 seconds) measured private median 365.2 MB and sampled maximum 406.9 MB, CPU median 12.257% and sampled maximum 19.699%. RAM reduction persisted in the measured window; CPU remains variable. Ordinary video use continued, but the activity windows are not guaranteed matched. No inference or microphone was activated, and samples do not establish peak, active-use or post-inference memory.
+- Add a standalone, mock-tested game-gate decision prototype and extend gaming protections and model adapter preflight. Unknown or unsafe state refuses inference; a separately authorized real preflight returned unsafe, so no model generation began. 28 game-gate, 56 gaming and 45 builder/adapter mock tests passed. The full independent live game gate is not integrated into all application modes, and actual app/resource qualification remains incomplete.
+- Add a 75,000-vector source-only feasibility experiment. Five warm controls per cap gave median 7.81 s at the default 48 MiB and 1.063 s at the experimental 120 MiB, with exact oracle parity and correction/erasure gates. Sampled synthetic warm worker memory increased about 67.4 MiB. This is not a p95 qualification or full app memory; the default cap remains 48 MiB and optional backend remains disabled by default.
+- Isolated public checkout regression: 890 Python tests passed, one platform-specific symlink skip with the default fallback. All body cadence, keyboard focus, four shape tests, eleven avatar checks, thirty mock-nest tests and eight frontend syntax checks passed. No raw benchmark reports, dependency installation, live data or bundled MIND changes are included.
+
+More: [lazy microphone probe](Mindful/docs/mic_lazy_probe.md), [game gate prototype](Mindful/docs/game_gate.md), [model preflight](Mindful/docs/model_quality_live.md), [75k feasibility](Mindful/docs/recall_hash_stress_75k.md).
+
 ## 2026-12-24: Optional exact-recall acceleration and safe desktop prototypes
 
 - Add an optional pinned BLAKE3 fingerprint backend, with version and self-test checks, single-thread hashing and unchanged exact current-row validation. Default remains standard-library BLAKE2b-128. No live dependency installation or backend activation is required. The Windows-oriented source-only synthetic profilers and documented guarded reproduction workflow are included; the machine-specific native full-trajectory controller and raw reports are not included.
