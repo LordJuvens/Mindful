@@ -29,6 +29,7 @@ from mindful.memory import corrections
 _running = threading.Lock()
 _cut_short = False          # no more model calls in this run, whatever the reason
 _stopped = False            # and nothing more is written, because memories changed
+_failed = False             # it was cut short by an error, not by a game or the owner
 _may_write = lambda: True   # noqa: E731  see reflecting()
 
 
@@ -47,8 +48,17 @@ def memory_reflection(url: str, json: dict, **kwargs):
             raise LLMDeferred("stopped before the next call")
         response = llm_post(url, json=json, **kwargs)
         response.raise_for_status()
-    except Exception:
+        # MIND takes an answer it can't read for "nothing found". Then the reflection
+        # would count as complete, and its memories as looked at.
+        answer = response.json()
+        text = answer.get("response") if isinstance(answer, dict) and "error" not in answer else None
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("no usable answer from the model")
+    except LLMDeferred:
         _cut_short = True
+        raise
+    except Exception:
+        _fail()
         raise
     if _cut_short:
         # The owner corrected or erased something while the model was busy with
@@ -64,6 +74,11 @@ def stop() -> None:
     running this does nothing."""
     global _cut_short, _stopped
     _cut_short = _stopped = True
+
+
+def _fail() -> None:
+    global _cut_short, _failed
+    _cut_short = _failed = True
 
 
 class _Writes:
@@ -86,14 +101,21 @@ class _Writes:
             if _stopped:
                 raise LLMDeferred("the memories changed meanwhile")
             self._conn.__enter__()
-        except BaseException:
+        except BaseException as e:
+            if not isinstance(e, LLMDeferred):
+                _fail()
             self._changing.release()
             raise
         return self
 
     def __exit__(self, *error):
         try:
+            if error[0] is not None:
+                _fail()                 # MIND goes on after some of these, as if it was stored
             return self._conn.__exit__(*error)      # commits, or takes everything back
+        except Exception:
+            _fail()
+            raise
         finally:
             self._changing.release()
 
@@ -182,10 +204,10 @@ def reflecting(may_write=lambda: True):
 
     may_write: asked before each write, while holding Corrections.changing. For
     what another process did, or a journal that can't be read any more."""
-    global _cut_short, _stopped, _may_write
+    global _cut_short, _stopped, _failed, _may_write
     with _running:
         install()
-        _cut_short = _stopped = False
+        _cut_short = _stopped = _failed = False
         _may_write = may_write
         with _owner_evidence():
             yield
@@ -193,6 +215,11 @@ def reflecting(may_write=lambda: True):
 
 def was_cut_short() -> bool:
     return _cut_short
+
+
+def failed() -> bool:
+    """Whether that was an error, which may well come back the next time."""
+    return _failed
 
 
 @contextmanager

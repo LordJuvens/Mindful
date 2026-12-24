@@ -52,6 +52,7 @@ class Base(unittest.TestCase):
 
         for p in (patch.object(corrections, "_instance", self.book), patch.object(mind_calls, "llm_post", side_effect=model),
                   patch.object(store, "embed", embed), patch.object(reflect, "embed", embed),
+                  patch("mindful.core.gpu.gaming", return_value=False),     # whatever runs on this PC now
                   # install() replaces these for good; put MIND back after each test.
                   patch.object(local_model, "requests", local_model.requests),
                   patch.object(reflect, "_suggest_focus", reflect._suggest_focus),

@@ -25,6 +25,9 @@ One difference on purpose: a vector that can't be right (unreadable, another
 length, not a number, infinite) is left out. In MIND the first two make every
 search fail, and the others count as a perfect match.
 
+Another one only when asked for (standing, see retrieve()): what was said more than
+once takes one place.
+
 It leans on how MIND works inside, so only on the exact files it was written for
 (_KNOWN). With another version MIND's own retrieve() does the work. An error of
 the database itself is passed on, as MIND would.
@@ -36,13 +39,23 @@ compared in blocks, so one search never holds more than twice that and one block
 from __future__ import annotations
 
 import hashlib
+import heapq
 import importlib
 import json
 import math
 import os
+import re
 import threading
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
+
+from mindful.memory.owner_updates import _moment
+
+MOST = 512                          # texts read at most, to find enough different ones
+LOOK = 4                            # and at least this many for each place, so that a newer repeat a little lower is seen
+_STAMP = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}) ")
+_SPEAKERS = {"USER_STATED": "[user] ", "SYSTEM_INFERRED": "[companion] ", "INNER_MONOLOGUE": "[inner] "}      # as the bridge stores them
 
 TRIES = 3
 KEEP_BYTES = 16 * 1024 * 1024       # about 10,900 vectors of 384 numbers; the rest is decoded every time
@@ -98,11 +111,22 @@ def _say(what: str) -> None:
         print(f"[recall] {what}")
 
 
-def retrieve(db_path: str, query: str, top_k: int = 5, query_type: str = "GENERAL") -> list[dict]:
-    """MIND's retrieve() with check_conflicts=False."""
+def retrieve(db_path: str, query: str, top_k: int = 5, query_type: str = "GENERAL", standing=None, noted=None) -> list[dict]:
+    """MIND's retrieve() with check_conflicts=False.
+
+    With standing, what was said more than once takes one place instead of several:
+    the same words, of the same type and source. standing(number, text) gives None
+    for a memory that may be used, and otherwise anything true. Only equal ones are
+    put together, so one that will be left out later never takes the place of one
+    that won't, and only the use of those with None is noted. It is called in a
+    transaction on MIND's database: no locks, and no reading there.
+
+    noted: a set, for who searches twice for one question. The use of a memory with
+    its number in there isn't noted again; the ones that are noted now are added.
+    When MIND searches by itself, neither of the two counts."""
     retriever = importlib.import_module("mind.retrieval.retriever")
     try:
-        return _retrieve(retriever, db_path, query, top_k, query_type)
+        return _retrieve(retriever, db_path, query, top_k, query_type, standing, noted)
     except Unsupported as e:
         _say(f"MIND searches by itself, which is slower: {e}")
     return retriever.retrieve(db_path, query, top_k=top_k, query_type=query_type, check_conflicts=False)
@@ -136,7 +160,7 @@ def _file(path: str):
         return None
 
 
-def _retrieve(retriever, db_path: str, query: str, top_k: int, query_type: str) -> list[dict]:
+def _retrieve(retriever, db_path: str, query: str, top_k: int, query_type: str, standing=None, noted=None) -> list[dict]:
     _check_version(retriever)
     try:
         import numpy as np
@@ -173,10 +197,10 @@ def _retrieve(retriever, db_path: str, query: str, top_k: int, query_type: str) 
                 continue
             if not rows:
                 return []
-            best = _best(np, conn, retriever, rows, low, high, question, query_type, top_k)
+            best = _best(np, conn, retriever, rows, low, high, question, query_type, top_k, standing)
             if left:
                 conn.rollback()
-            found = _take(conn, retriever, best, query_type, top_k, lambda: _version(conn) == version and same_file())
+            found = _take(conn, retriever, best, query_type, top_k, lambda: _version(conn) == version and same_file(), standing, noted)
         if found is not None:
             return found
     forget()
@@ -302,22 +326,21 @@ def _read(np, conn, asked) -> tuple:
 
 # ── Comparing exactly ────────────────────────────────────────────────────────
 
-def _best(np, conn, retriever, rows: list, low, high, question: list, query_type: str, top_k: int) -> list:
+def _best(np, conn, retriever, rows: list, low, high, question: list, query_type: str, top_k: int, standing=None) -> list:
     """[(score, number, what it was)], best first, exactly as MIND would choose them.
 
     A memory whose highest possible score is below the lowest possible score of
-    top_k others can't be one of the best."""
+    top_k others can't be one of the best. With standing: see _distinct()."""
     def weigh(score, about):
         return retriever._apply_weight(score, {"type": about[0], "source": about[1]}, query_type)
 
     weights = {kind: weigh(1.0, kind) for kind in {about[:2] for _, about in rows}}
     weight = np.array([weights[about[:2]] for _, about in rows])
     low, high = low * weight, high * weight
-    enough = np.partition(low, len(rows) - top_k)[len(rows) - top_k] if len(rows) > top_k else 0.0
 
     exact: dict = {}                        # the same text gives the same score
-    scored = []
-    for n in np.flatnonzero(high >= enough).tolist():
+
+    def score(n: int) -> float:
         number, about = rows[n]
         if low[n] == high[n]:               # certainly past one of the ends, where MIND cuts it off
             raw = 1.0 if low[n] > 0 else 0.0
@@ -325,19 +348,97 @@ def _best(np, conn, retriever, rows: list, low, high, question: list, query_type
             if about[3] not in exact:
                 exact[about[3]] = retriever.cosine_similarity(question, json.loads(conn.execute(_ONE, (number,)).fetchone()[4]))
             raw = exact[about[3]]
-        scored.append((weigh(raw, about), number, about))
+        return weigh(raw, about)
+
+    if standing is not None:
+        return _distinct(np, conn, rows, low, high, score, top_k, standing)
+    enough = np.partition(low, len(rows) - top_k)[len(rows) - top_k] if len(rows) > top_k else 0.0
+    scored = [(score(n), *rows[n]) for n in np.flatnonzero(high >= enough).tolist()]
     # MIND leaves equal scores in the order the database gives them: by number.
     scored.sort(key=lambda s: (-s[0], s[1]))
     return scored[:top_k]
 
 
+# ── Each thing once ──────────────────────────────────────────────────────────
+
+def _bare(text: str, source: str) -> str:
+    """What was said, without the time and speaker the bridge puts in front of it.
+    Only that exact form, with a real time and the speaker that fits the source:
+    any other time or name can be what the memory is about. Capitals stay."""
+    speaker = _SPEAKERS.get(source)
+    if speaker:
+        found = _STAMP.match(text)
+        if found and text.startswith(speaker, found.end()):
+            try:
+                datetime.strptime(found[1], "%Y-%m-%d %H:%M")
+                text = text[found.end():]
+            except ValueError:
+                pass
+        text = text.removeprefix(speaker)
+    return " ".join(text.split())
+
+
+def _distinct(np, conn, rows: list, low, high, score, top_k: int, standing) -> list:
+    """As _best(), but what was said more than once takes one place: that of its
+    best score, which is also the score it gets, filled by the newest of them.
+
+    Walks down from the highest possible score and reads the texts on the way, in
+    the transaction of the comparison. It ends when nothing further down can still
+    be better than the top_k different ones it has, or after MOST. In that last
+    case there can be fewer than top_k. No text is kept."""
+    numbers = np.array([number for number, _ in rows])
+    order = np.lexsort((numbers, -high))[:MOST].tolist()
+    groups: dict = {}                       # what was said -> [lowest its best score can be, its places in rows]
+    last = None
+    for seen, n in enumerate(order):
+        # Within equal highest scores the answer can't change, so it isn't worked out again.
+        if seen >= LOOK * top_k and len(groups) >= top_k and (seen == LOOK * top_k or high[n] != last):
+            if heapq.nlargest(top_k, (floor for floor, _ in groups.values()))[-1] > high[n]:
+                break
+        last = high[n]
+        number, (kind, source, _, _) = rows[n]
+        text = conn.execute("SELECT content FROM memories WHERE id = ?", (number,)).fetchone()[0]
+        said = _bare(text, source)
+        # Without words there is nothing to compare, so that one stands alone.
+        group = groups.setdefault((kind, source, said, standing(number, text)) if said else number, [low[n], []])
+        group[0] = max(group[0], low[n])
+        group[1].append(n)
+
+    enough = heapq.nlargest(top_k, (floor for floor, _ in groups.values()))[-1] if len(groups) >= top_k else 0.0
+    found = []
+    for floor, places in groups.values():
+        if high[places[0]] >= enough:       # the first one has the highest
+            best = min((-score(n), rows[n][0], n) for n in places if high[n] >= floor)
+            found.append((-best[0], best[1], _newest(rows, places, best[2])))
+    found.sort(key=lambda f: (-f[0], f[1]))
+    return [(points, *rows[n]) for points, _, n in found[:top_k]]
+
+
+def _newest(rows: list, places: list, best: int) -> int:
+    """The last time it was said, because what the owner says now goes before what
+    was said in between. When one of the times can't be read, the best match."""
+    moments = [_moment({"id": rows[n][0], "created_at": rows[n][1][2]}) for n in places]
+    return max(zip(moments, places))[1] if all(moments) else best
+
+
 # ── Fetching, and noting the use ─────────────────────────────────────────────
 
-def _take(conn, retriever, best: list, query_type: str, top_k: int, unchanged):
+def _take(conn, retriever, best: list, query_type: str, top_k: int, unchanged, standing=None, noted=None):
     """The whole rows, as the second half of MIND's retrieve() does it. None, and
     nothing noted, when something changed since they were compared. unchanged():
     is it the same file, and did nobody else write to it? Any write counts: also
-    one to a memory that wasn't among the best can make it the best."""
+    one to a memory that wasn't among the best can make it the best. standing and
+    noted: see retrieve()."""
+    used = set()
+
+    def note(row: dict, detail: str) -> None:
+        number = row["id"]
+        if standing is not None and standing(number, row["content"]) or noted is not None and number in noted:
+            return
+        used.add(number)
+        retriever._update_access(conn, number)
+        retriever._log_retrieval(conn, number, detail)
+
     with conn:
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")     # nobody erases or archives from here on
@@ -353,8 +454,7 @@ def _take(conn, retriever, best: list, query_type: str, top_k: int, unchanged):
             row = retriever._get_memory_row(conn, number)
             row["_score"] = score
             results.append(row)
-            retriever._update_access(conn, number)
-            retriever._log_retrieval(conn, number, f"query_type={query_type} score={score:.4f}")
+            note(row, f"query_type={query_type} score={score:.4f}")
 
         # Linked memories come along for their link, so whether their own vector
         # can be used doesn't matter. As with MIND, they only have to be in use.
@@ -363,8 +463,12 @@ def _take(conn, retriever, best: list, query_type: str, top_k: int, unchanged):
             row = retriever._get_memory_row(conn, hop)
             row["_score"], row["_via_association"] = 0.0, True
             results.append(row)
-            retriever._update_access(conn, hop)
-            retriever._log_retrieval(conn, hop, f"association_hop from {first}")
+            # What only came along with a hidden one is gone when the bridge has set
+            # that one aside and searches again.
+            if standing is None or not standing(first, results[0]["content"]):
+                note(row, f"association_hop from {first}")
             if len(results) >= top_k + 3:
                 break
-        return results
+    if noted is not None:
+        noted |= used                           # only now it is really stored
+    return results

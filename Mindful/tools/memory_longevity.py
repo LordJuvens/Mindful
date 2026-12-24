@@ -193,12 +193,21 @@ Y2_REQUIRED = (
 # Previously expected failure now required to pass (verified Y3).
 Y3_REQUIRED = (("what it said itself is no evidence", 30),)
 
+# Previously expected failure now required to pass (verified Y12).
+Y12_REQUIRED = (("short sessions add up to a reflection", 365),)
+
+# Previously expected failures now required to pass (verified Y13).
+Y13_REQUIRED = (
+    ("found: exercise", 30),
+    ("found: exercise", 90),
+    ("found: exercise", 365),
+    ("in the prompt: exercise", 90),
+    ("in the prompt: exercise", 365),
+)
+
 # (check, day) -> the number of the shortcoming in docs/memory_longevity.md
 KNOWN = {
     **{(f"{check}: garden", day): "Y6" for check in ("found", "in the prompt") for day in (30, 90, 365)},
-    ("short sessions add up to a reflection", 365): "Y12",
-    **{(f"{check}: exercise", day): "Y13" for check, day in (("found", 30), ("found", 90), ("found", 365), ("in the prompt", 90),
-                                                             ("in the prompt", 365))},
 }
 
 
@@ -420,6 +429,7 @@ def load(meaning: Meaning, script: Script, clock: Clock) -> SimpleNamespace:
     personality.llm_post = forbidden
     personality._call_ollama_simple = forbidden
     gpu.llm_post = mind_calls.llm_post = forbidden
+    gpu.gaming = lambda: False          # a real game must not change the result; no model runs here anyway
     return SimpleNamespace(attempts=attempts, personality=personality, config=config, gpu=gpu, bridge=bridge, corrections=corrections, preferences=preferences,
                            recall=recall, schema=schema, meaning=meaning, script=script, clock=clock)
 
@@ -578,14 +588,23 @@ class Life:
             self.note("what it said itself is no evidence", "trombone" not in self.t.script.evidence)
 
     def short_sessions(self) -> None:
-        """Ten evenings of two exchanges, so 40 new memories."""
-        most = 0
-        for _ in range(10):
+        """Ten evenings of two exchanges, so 40 new memories. Only their own growth
+        counts, from the first restart on: the small talk of the year, which goes
+        straight into the database, would pass the threshold by itself."""
+        before, good = None, True
+        for evening in range(1, 11):
             self.restart()
+            began = self.bridge.count_since_reflect()
+            if before is None:
+                before = began
+            good &= began == before + 4 * (evening - 1)                 # nothing lost by the restart, nothing extra
             self.tell("Hello again")
             self.tell("What a long day")
-            most = max(most, self.bridge.count_since_reflect())
-        self.note("short sessions add up to a reflection", most >= self.t.config.QUICK_REFLECT_THRESHOLD)
+            grown = self.bridge.count_since_reflect() - before
+            good &= grown == 4 * evening
+            if evening == 3:
+                good &= grown >= self.t.config.QUICK_REFLECT_THRESHOLD
+        self.note("short sessions add up to a reflection", good)
 
     def copy_to(self, folder: str, mind: str | None = None) -> str:
         """Both databases, or this one with an older one of MIND."""
@@ -987,7 +1006,7 @@ def missing(results: dict, marks=MARKS, known=KNOWN) -> list:
              or not days[str(day)].get("prompt", {}).get("prompts")]
     found += [f"{count} marks" for count in marks if not results.get("marks", {}).get(str(count), {}).get("search", {}).get("queries")]
     found += [f"{name} (day {day})" for name, day in known if (name, day) not in there]
-    found += [f"{name} (day {day})" for name, day in (*Y4_REQUIRED, *Y2_REQUIRED, *Y3_REQUIRED) if (name, day) not in there]
+    found += [f"{name} (day {day})" for name, day in (*Y4_REQUIRED, *Y2_REQUIRED, *Y3_REQUIRED, *Y12_REQUIRED, *Y13_REQUIRED) if (name, day) not in there]
     found += [f"in the prompt: {topic} (day {day})" for topic in ("family", "recipe") for day in DAYS
               if (f"in the prompt: {topic}", day) not in there]
     found += [f"right version in the prompt: {topic} (day {day})" for topic, (since, _) in RIGHT.items()

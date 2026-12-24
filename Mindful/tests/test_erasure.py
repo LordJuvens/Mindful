@@ -152,6 +152,136 @@ class Base(unittest.TestCase):
             return [c.execute(f"SELECT * FROM {t}").fetchall() for t in ("erasure_operations", "erasure_memories")]
 
 
+class LookUpTest(Base):
+    """I56: holds() with numbers gives for those what it gives without, and doesn't read the rest."""
+
+    STATES = {2: erasure.RETURNED, 3: erasure.ERASED, 5: erasure.ERASING, 6: erasure.ERASING, 7: erasure.RETURNED, 8: erasure.ERASED}
+
+    def setUp(self):
+        super().setUp()
+        self.remember(*(f"memory {i}" for i in range(1, 9)))
+        self.rows = [{"id": i, "created_at": stamp} for i, (_, stamp) in self.store.memories.items()]
+        del self.store.memories[8]                                       # read just before it was erased
+
+        def mark(i, stamp=None):
+            return erasure._mark("this one", i, stamp or f"stored {i}")
+
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("INSERT INTO erasure_operations (id, store, started_at) VALUES ('open', 'this one', 0)")
+            c.execute("INSERT INTO erasure_operations (id, state, store, started_at) VALUES ('ended', 'done', 'this one', 0)")
+            c.executemany("INSERT INTO erasure_memories (operation, memory_id, stamp, gone) VALUES (?,?,?,?)",
+                          [("open", 5, "stored 5", 0), ("open", 6, "stored 6", 1), ("ended", 1, "", 1)])
+            c.executemany("INSERT INTO erased_marks (memory_id, mark, back) VALUES (?,?,?)",
+                          [(2, mark(2), 1), (3, mark(3, "another time"), 0),      # 3 is another memory now
+                           (5, mark(5, "another time"), 0), (7, mark(7), 1), (7, mark(7, "another time"), 0), (8, mark(8), 0)])
+
+    def asked(self, call):
+        """(what it gives, the questions, how many lines each one gave)"""
+        questions, sizes, ask = [], [], self.erasure._ask
+
+        def counted(question, values=()):
+            lines = ask(question, values)
+            questions.append((question, values))
+            sizes.append(len(lines))
+            return lines
+
+        with patch.object(self.erasure, "_ask", counted):
+            return call(), questions, sizes
+
+    def both(self, rows):
+        """visible(), looking up and reading everything, each without what was remembered."""
+        found, holds = [], self.erasure.holds
+        for how in (holds, lambda ids=None: holds()):
+            self.erasure._others = set()
+            with patch.object(self.erasure, "holds", how):
+                found.append(self.erasure.visible(rows))
+        self.assertEqual(found[0], found[1])
+        return found[0]
+
+    def test_the_same_for_every_state(self):
+        self.assertEqual(self.erasure.holds(), self.STATES)
+        for ids in ([], [1], [2, 1], [3], [5, 6], [7, 7], [8, 99, -1], list(range(1, 9))):
+            with self.subTest(ids=ids):
+                self.assertEqual(self.erasure.holds(ids), {i: how for i, how in self.STATES.items() if i in ids})
+
+    def test_the_same_is_visible(self):
+        self.assertEqual([m["id"] for m in self.both(self.rows)], [1, 3, 4])
+        for row in self.rows:
+            self.both([row])
+        self.assertEqual(self.both([]), [])
+        self.assertEqual(self.both([{"content": "no number"}, self.rows[0]]), [self.rows[0]])    # it could be any of them
+
+    def test_what_cannot_be_looked_up_reads_everything(self):
+        many = list(range(1, erasure.LOOK_UP + 1))
+        for ids, everything in ((many, False), (many + [1000], True), ([1, None], True), (["2"], True), ([2.0], True), ([True], True), ([2 ** 63], True)):
+            with self.subTest(size=len(ids), last=ids[-1]):
+                found, questions, _ = self.asked(lambda: self.erasure.holds(ids))
+                self.assertEqual((len(questions), len(questions[0][1]) == 0), (1, everything))
+                self.assertEqual(found, self.STATES)
+        rows = self.rows + [{"id": i, "created_at": "x"} for i in range(100, 100 + erasure.LOOK_UP)]
+        self.assertEqual([m["id"] for m in self.both(rows)][:4], [1, 3, 4, 100])
+
+    def test_many_other_marks_are_not_read(self):
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.executemany("INSERT INTO erased_marks (memory_id, mark, back) VALUES (?,?,0)", [(1000 + n, f"mark {n}") for n in range(10_000)])
+        rows = [{"id": i, "created_at": "x"} for i in range(20, 28)]
+        found, questions, sizes = self.asked(lambda: self.erasure.visible(rows))
+        self.assertEqual((found, sizes), (rows, [0]))                    # one question, and no line came back
+        with closing(sqlite3.connect(self.db)) as c:
+            plan = " / ".join(line[3] for line in c.execute("EXPLAIN QUERY PLAN " + questions[0][0], questions[0][1]))
+        self.assertRegex(plan, "SEARCH (TABLE )?erased_marks")
+        self.assertNotRegex(plan, "SCAN (TABLE )?erased_marks")
+
+    def test_no_gap_while_it_goes_from_one_to_the_other(self):
+        """As I36, with another connection that really does it: being erased, or back, and never neither."""
+        ended, wrong, seen = threading.Event(), [], set()
+
+        def look():
+            try:
+                while not ended.is_set():
+                    how = self.erasure.holds([5]).get(5)
+                    seen.add(how)
+                    if how not in (erasure.ERASING, erasure.RETURNED):
+                        wrong.append(how)
+            except Exception as e:
+                wrong.append(e)
+
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("DELETE FROM erased_marks WHERE memory_id=5")
+        reader = threading.Thread(target=look, daemon=True)
+        reader.start()
+        try:
+            with closing(sqlite3.connect(self.db, timeout=10)) as c:
+                for n in range(40):
+                    with c:
+                        c.execute("BEGIN IMMEDIATE")
+                        if n % 2:
+                            c.execute("DELETE FROM erased_marks WHERE memory_id=5")
+                            c.execute("UPDATE erasure_operations SET state='pending' WHERE id='open'")
+                        else:
+                            c.execute("UPDATE erasure_operations SET state='done' WHERE id='open'")
+                            c.execute("INSERT INTO erased_marks (memory_id, mark, back) VALUES (5, 'x', 1)")
+        finally:
+            ended.set()
+            reader.join(timeout=20)
+        self.assertFalse(reader.is_alive())
+        self.assertEqual(wrong, [])
+        self.assertTrue(seen)                                            # it did look
+
+    def test_a_journal_that_cannot_be_read(self):
+        """Nothing is remembered from before: the next read fails, whatever it is about."""
+        self.both(self.rows)
+        for table in ("erased_marks", "erasure_memories"):
+            with self.subTest(table=table):
+                with closing(sqlite3.connect(self.db)) as c, c:
+                    c.execute(f"ALTER TABLE {table} RENAME TO away")
+                for rows in ([], [{"id": 1, "created_at": "stored 1"}], self.rows):
+                    with self.assertRaises(JournalUnavailable):
+                        self.erasure.visible(rows)
+                with closing(sqlite3.connect(self.db)) as c, c:
+                    c.execute(f"ALTER TABLE away RENAME TO {table}")
+
+
 class CrashTest(Base):
     def test_a_crash_at_any_point_ends_the_same(self):
         """I01, I02"""

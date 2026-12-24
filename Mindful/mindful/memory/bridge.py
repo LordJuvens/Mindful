@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from contextlib import closing
 from datetime import datetime, timezone
 from typing import Optional
 
 from mindful.core.config import MIND_PATH, DB_PATH
-from mindful.memory.erasure import ERASING, RETURNED, Erasure, JournalUnavailable, MindStore
+from mindful.memory.erasure import ERASED, ERASING, RETURNED, AnotherStore, Erasure, JournalUnavailable, MindStore
+from mindful.memory.reflection_progress import Overtaken, ReflectionProgress
 
 
 def _inject_mind_path() -> None:
@@ -97,6 +99,7 @@ class MINDBridge:
         self._session_id: Optional[int] = None
         self._memories_since_reflect: int = 0
         self._open_session()
+        self.recount()                  # what earlier sessions left for a reflection
 
     # ── Session management ────────────────────────────────────────────────────
 
@@ -154,7 +157,8 @@ class MINDBridge:
         except Exception as e:
             print(f"[bridge] Save error: {e}")
             return None
-        self._memories_since_reflect += 1
+        with self._counting:
+            self._memories_since_reflect += 1
         self._sort_new_memory(mem_id, content)
         return mem_id
 
@@ -285,12 +289,32 @@ class MINDBridge:
             list[dict]: Memory rows with _score field. Without what the owner has
             replaced since, unless the query is about the past (owner_updates.py).
         """
-        from mindful.memory import owner_updates, recall
+        from mindful.memory import corrections, owner_updates, recall
+
+        noted: set = set()                  # _read may search twice, and that is one use
+
+        def search() -> list:
+            # Asked before the search, so that it waits for nothing during it. What
+            # is erased or corrected meanwhile is still left out by _read.
+            holds, book = self.erasure().holds(), corrections.get()
+
+            def standing(number, text):
+                """None: may be used. Repeats only stand for each other when this is
+                equal. An erased number that is there again may be another memory:
+                that takes a closer look (visible()), so it stands for itself only."""
+                how, hidden = holds.get(number), book.hides(text)
+                if how is None and not hidden:
+                    return None
+                return how, number if how == ERASED else None, hidden
+
+            return recall.retrieve(self._db_path, query, top_k=k, query_type="GENERAL", standing=standing, noted=noted)
+
         try:
             # Mindful never shows conflict notes, and checking for them would put
             # up to ten model calls per memory in front of every reply. So recall
-            # leaves them out; otherwise it answers as MIND's retrieve() does.
-            rows = self._read(lambda: recall.retrieve(self._db_path, query, top_k=k, query_type="GENERAL"))
+            # leaves them out. What was said more than once takes one place;
+            # otherwise it answers as MIND's retrieve() does.
+            rows = self._read(search)
             return rows if replaced else owner_updates.current(rows, query)
         except Exception as e:
             print(f"[bridge] Retrieve error: {e}")
@@ -317,13 +341,29 @@ class MINDBridge:
             print(f"[bridge] Recent retrieve error: {e}")
             return []
 
-    def count_since_reflect(self) -> int:
-        """Return number of memories stored since last reflection."""
-        return self._memories_since_reflect
+    def _progress(self) -> ReflectionProgress:
+        from mindful.memory import corrections
+        return ReflectionProgress(corrections.get()._db, self._db_path)
 
-    def reset_reflect_counter(self) -> None:
-        """Reset the since-reflect counter after a reflection run."""
-        self._memories_since_reflect = 0
+    # Held while the count changes. A memory is stored first and counted then, so one
+    # that recount() was too early for is added after it, and never lost. One it did
+    # see may be counted twice, until the next recount().
+    _counting = threading.Lock()
+
+    def recount(self) -> None:
+        """Count again in the databases what waits for a reflection: at the start,
+        after a reflection, and before the loop asks for one. When that can't be told,
+        the count stays as it is."""
+        with self._counting:
+            try:
+                self._memories_since_reflect = self._progress().waiting()
+            except Exception as e:
+                print(f"[bridge] Reflection progress error, count not renewed: {type(e).__name__}")
+
+    def count_since_reflect(self) -> int:
+        """Return number of memories stored since last reflection, also in earlier
+        sessions. From memory: the loop asks this at every tick."""
+        return self._memories_since_reflect
 
     # ── Reflection ────────────────────────────────────────────────────────────
 
@@ -331,13 +371,56 @@ class MINDBridge:
     # a game started. The counter is then kept, so it is tried again later.
     last_reflect_complete: bool = True
 
+    # How often in a row it failed, or couldn't be noted as done. A game or a change by
+    # the owner is no failure. The loop waits longer after each.
+    reflect_failures: int = 0
+
+    def _finish(self, progress: ReflectionProgress, newest) -> bool:
+        """After MIND got to the end: note it, and tell whether it counts as complete.
+        newest: None when there was no memory at all, so nothing to note.
+
+        Not complete when the owner changed something, also at the last moment, or
+        when MIND's database was replaced. When only the note fails, the reflection was
+        done all the same. In all these cases the count stays, so it is done again."""
+        from mindful.memory import corrections, mind_calls
+
+        def still_right() -> bool:
+            # Not memory_condition(): that can make a new journal, which writes, and
+            # would wait here for our own transaction.
+            journal = self._journal[1]
+            return not mind_calls.was_cut_short() and journal is not None and journal.condition() == "clear"
+
+        with corrections.get().changing:                    # no correction between looking and noting
+            self.memory_condition()                         # so that there is a journal, if there can be
+            if not still_right():
+                return False
+            try:
+                if newest is not None:
+                    progress.save(newest, still_right)
+            except Overtaken:
+                return False
+            except Exception as e:
+                print(f"[bridge] Reflection progress error, it will be done again: {type(e).__name__}")
+                if not still_right():
+                    return False
+                self.reflect_failures += 1
+                return not isinstance(e, AnotherStore)
+            self.reflect_failures = 0
+            self.recount()                                  # those stored meanwhile still count
+            return True
+
     def _reflect(self, triggered_by: str, deep: bool) -> bool:
         from mind.memory.reflect import run_reflection
-        from mindful.core.gpu import LLMDeferred
+        from mindful.core import gpu
         from mindful.memory import mind_calls
         self.last_reflect_complete = False
         condition = self.recover()      # not inside reflecting(): it waits for that to end
         with mind_calls.reflecting(may_write=lambda: self.memory_condition() == "clear"):
+            # A game may have started since this was asked for. The model calls would
+            # be refused, but MIND also compares memories on the processor before those.
+            if gpu.gaming():
+                print("[bridge] Reflection put off: a game, or the GPU is busy.")
+                return False
             # In here no erasure can begin, but one may have begun just before.
             # MIND reads its database itself, also what is being erased or came
             # back with a backup, so without a clear answer it has to wait.
@@ -346,10 +429,13 @@ class MINDBridge:
             if condition != "clear":
                 print(f"[bridge] No reflection: erasing is {condition}")
                 return False
-            counted = self._memories_since_reflect
+            # Before anything is read: what is stored from here on counts for the next.
+            progress = self._progress()
+            newest = progress.newest()
             # Corrected memories have to be out of the way before, and what it
             # wrote from them meanwhile afterwards.
             self.apply_corrections()
+            ended = False
             try:
                 run_reflection(
                     self._db_path,
@@ -358,15 +444,15 @@ class MINDBridge:
                     deep=deep,
                     auto_confirm=True,
                 )
-            except LLMDeferred:
-                pass                    # the owner changed something; was_cut_short() is true
+                ended = True
+            except gpu.LLMDeferred:
+                pass                    # the owner changed something
             finally:
                 self.apply_corrections()
-            complete = not mind_calls.was_cut_short()
-            if complete:
-                self._memories_since_reflect -= counted     # those stored meanwhile still count
-            self.last_reflect_complete = complete
-            return complete
+            if mind_calls.failed():
+                self.reflect_failures += 1                  # and the count stays
+            self.last_reflect_complete = ended and self._finish(progress, newest)
+            return self.last_reflect_complete
 
     def quick_reflect(self) -> str:
         """
@@ -380,6 +466,7 @@ class MINDBridge:
                 return "Memory consolidation complete."
             return "I had to stop halfway. I'll sort the rest out later."
         except Exception as e:
+            self.reflect_failures += 1
             print(f"[bridge] Reflect error: {e}")
             return f"Reflection encountered an issue: {e}"
 
@@ -395,6 +482,7 @@ class MINDBridge:
                 return "Deep reflection complete."
             return "Deep reflection was cut short; the rest follows later."
         except Exception as e:
+            self.reflect_failures += 1
             print(f"[bridge] Deep reflect error: {e}")
             return f"Deep reflection encountered an issue: {e}"
 

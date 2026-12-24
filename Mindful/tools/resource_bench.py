@@ -598,7 +598,7 @@ def games() -> list:
         w.posts.append(json["options"].get("num_gpu"))
         w.now += 10
         w.own_until = w.now + 2
-        return SimpleNamespace(json=dict, raise_for_status=lambda: None)
+        return SimpleNamespace(json=lambda: {"response": "[]"}, raise_for_status=lambda: None)
 
     def wait(seconds):
         w.now += seconds

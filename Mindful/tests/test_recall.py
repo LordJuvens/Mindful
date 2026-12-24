@@ -19,6 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import recall_bench as bench  # noqa: E402  (also makes MIND importable)
 from mindful.memory import recall  # noqa: E402
+from mindful.memory.erasure import ERASED, RETURNED, JournalUnavailable  # noqa: E402
 from mind.core import schema  # noqa: E402
 from mind.retrieval import retriever  # noqa: E402
 
@@ -378,6 +379,246 @@ class ChangeTest(Base):
 
                 with patch.object(recall, "_take", changing):
                     self.assertEqual(w.search("question", [1.0, 0.0], 8), [2])
+
+
+class OnceTest(Base):
+    """Y13: with standing, what was said more than once takes one place. D numbers:
+    see "Each thing once" in docs/architecture.md."""
+
+    def said(self, rows, links=()):
+        """rows: (text, vector, day or None when the time can't be read, type, source); the last two may be left out."""
+        path = self.database("said", [row[1] for row in rows], links)
+        with closing(schema.get_connection(path)) as c, c:
+            for i, (text, _, day, *kind) in enumerate(rows, 1):
+                stamp = "some day" if day is None else f"2026-01-{day:02} 10:00:00+00:00"
+                c.execute("UPDATE memories SET content=?, created_at=?, type=?, source=? WHERE id=?",
+                          (text, stamp, *(kind or ("EPISODIC", "USER_STATED")), i))
+        return path
+
+    def once(self, path, k=2, question=(1.0, 0.0), kind="GENERAL", standing=lambda number, text: None):
+        with patch.object(retriever, "embed", lambda text: list(question)), \
+                patch.object(retriever, "retrieve", side_effect=AssertionError("left to MIND")):
+            return recall.retrieve(path, "question", top_k=k, query_type=kind, standing=standing)
+
+    def ids(self, *args, **kwargs):
+        return [m["id"] for m in self.once(*args, **kwargs)]
+
+    def test_repeats_at_other_times_with_other_vectors(self):
+        """D01: one place, for the newest, with the best score, and only that one is noted as used."""
+        path = self.said([(f"2026-01-0{day} 09:1{day} [user] I like  my kettle", bench.vector(0.9 - day / 100), day) for day in (1, 3, 2)]
+                         + [("2026-01-04 09:00 [user] My knee hurts", bench.vector(0.5), 4)])
+        found = self.once(path)
+        self.assertEqual([m["id"] for m in found], [2, 4])
+        self.assertAlmostEqual(found[0]["_score"], 0.89)
+        self.assertEqual([line[1] for line in self.written(path)[0]], [2, 4])
+        self.assertEqual([line[1] for line in self.written(path)[1]], [0, 1, 0, 1])
+
+    def test_without_asking_for_it_repeats_stay(self):
+        """D02: MIND's own answer."""
+        path = self.said([("the same", [1.0, 0.0], 1), ("the same", [1.0, 0.0], 2), ("other", [0.6, 0.8], 3)])
+        self.assertEqual([m["id"] for m in self.of_recall(path, [1.0, 0.0], 2)], [1, 2])
+        self.assertEqual(self.ids(path), [2, 3])
+
+    def test_what_only_looks_the_same(self):
+        """D03: one vector for all, and still each of them is something else."""
+        user, companion = ("EPISODIC", "USER_STATED"), ("EPISODIC", "SYSTEM_INFERRED")
+        texts = [("I have 2 cats", *user), ("I have 3 cats", *user), ("I like Polish", *user), ("I like polish", *user), ("Do I like polish?", *user),
+                 ("I like polish", *companion), ("I like polish", "SEMANTIC", "USER_STATED"),
+                 ("[companion] I like polish", *user),                                      # the speaker doesn't fit the source
+                 ("2026-99-99 10:00 [user] I like polish", *user),                          # no real time
+                 ("2026-01-01 10:00 dentist", *user), ("2026-01-08 10:00 dentist", *user),  # what it is about
+                 ("", *user), ("", *user)]
+        path = self.said([(text, [1.0, 0.0], 1, *kind) for text, *kind in texts])
+        self.assertEqual(self.ids(path, k=20), list(range(1, len(texts) + 1)))
+
+    def test_the_prefix_the_bridge_writes(self):
+        """D03"""
+        for source, name in (("USER_STATED", "user"), ("SYSTEM_INFERRED", "companion"), ("INNER_MONOLOGUE", "inner")):
+            for text in ("Hello there", f"[{name}] Hello there", f"2026-01-02 10:00 [{name}] Hello \n there "):
+                self.assertEqual(recall._bare(text, source), "Hello there")
+
+    def test_the_same_as_going_through_all_of_them(self):
+        """D04: against MIND's complete list, of which each text is used once."""
+        chance = random.Random(9)
+        for size, kinds, kind in ((60, 5, "GENERAL"), (300, 40, "GENERAL"), (300, 40, "FACTUAL")):
+            with self.subTest(size=size, kind=kind), tempfile.TemporaryDirectory() as self.folder:
+                rows = [(f"text {chance.randrange(kinds)}", direction(chance, 32), None, TYPES[i % 2], SOURCES[i % 3]) for i in range(size)]
+                path = self.said(rows)
+                for _ in range(5):
+                    question, expected, known = direction(chance, 32), [], set()
+                    for m in self.of_mind(path, question, size, kind):
+                        if (what := (m["type"], m["source"], m["content"])) not in known:
+                            known.add(what)
+                            expected.append((m["id"], m["_score"]))
+                    self.assertEqual([(m["id"], m["_score"]) for m in self.once(path, 8, question, kind)], expected[:8])
+
+    def test_a_time_that_cannot_be_read(self):
+        """D05: then which one is newer isn't known, and the best match stays."""
+        path = self.said([("the same", [1.0, 0.0], 1), ("the same", [0.8, 0.6], None), ("the same", [0.6, 0.8], 9)])
+        self.assertEqual(self.ids(path), [1])
+
+    def test_very_many_repeats(self):
+        """D06: it looks through a limited number, and rather gives fewer than a repeat."""
+        for repeats, expected in ((recall.MOST - 1, 2), (recall.MOST, 1)):
+            with self.subTest(repeats=repeats), tempfile.TemporaryDirectory() as self.folder:
+                asked = []
+                path = self.said([("the same", [1.0, 0.0], 1)] * repeats + [("other", [0.6, 0.8], 1)] * 2)
+                self.assertEqual(len(self.once(path, standing=lambda number, text: asked.append(number))), expected)
+                self.assertEqual(len(set(asked)), recall.MOST)               # some once more, to note their use
+
+    def test_asked_for_more_than_it_reads(self):
+        """D06: the limit also holds then. Without standing there is none."""
+        many, asked = recall.MOST + 10, []
+        path = self.said([(f"text {i}", [1.0, 0.0], 1) for i in range(many)])
+        found = self.ids(path, k=many, standing=lambda number, text: asked.append(number))
+        self.assertEqual((found, len(set(asked))), (list(range(1, recall.MOST + 1)), recall.MOST))
+        self.assertEqual(len(self.of_recall(path, [1.0, 0.0], many)), many)
+
+    def test_hidden_ones_take_no_more_places_than_before(self):
+        """D10: a hidden memory still takes a place, until the bridge has set it
+        aside and searched again. Its repeats don't take more."""
+        with bench.world() as w:
+            w.remember([(i, "My boat is painted green", [1.0, 0.0]) for i in range(1, 10)]
+                       + [(10, "My boat is painted white", [0.8, 0.6]), (11, "My knee hurts", [0.6, 0.8])])
+            w.book.add("My boat is painted green")
+            with patch.object(w.bridge, "apply_corrections", side_effect=OSError("busy")):
+                self.assertEqual(w.search("question", [1.0, 0.0], 2), [10])
+            self.assertEqual(w.search("question", [1.0, 0.0], 2), [10, 11])
+
+    def test_no_more_exact_comparisons_than_needed(self):
+        """D07: a repeat that can't be the best of its kind isn't calculated exactly."""
+        path = self.said([("the same", bench.vector(0.9 - i / 1000), 1) for i in range(200)] + [("other", bench.vector(0.3), 1)])
+        with patch.object(retriever, "cosine_similarity", wraps=retriever.cosine_similarity) as exact:
+            self.assertEqual(self.ids(path), [200, 201])
+        self.assertEqual(exact.call_count, 2)
+
+    def test_linked_memories_come_with_the_one_that_is_shown(self):
+        """D08"""
+        path = self.said([("the same", [1.0, 0.0], 1), ("the same", [0.9, 0.1], 2), ("other", [0.6, 0.8], 1), ("linked", [0.0, 1.0], 1)], [(2, 4, 0.9)])
+        self.assertEqual([(m["id"], m.get("_via_association")) for m in self.once(path)], [(2, None), (3, None), (4, True)])
+
+    def test_changed_in_between(self):
+        """D09: archived, or no longer the same words, right after comparing."""
+        for change, expected in (("UPDATE memories SET status='ARCHIVED' WHERE id=2", [1, 3]), ("UPDATE memories SET content='new' WHERE id=2", [1, 2])):
+            with self.subTest(change), tempfile.TemporaryDirectory() as self.folder:
+                path = self.said([("the same", [1.0, 0.0], 1), ("the same", [0.8, 0.6], 2), ("other", [0.6, 0.8], 1)])
+                real, times = recall._take, []
+
+                def take(*args, **kwargs):
+                    times.append(1)
+                    if len(times) == 1:
+                        self.change(path, change)
+                    return real(*args, **kwargs)
+
+                with patch.object(recall, "_take", take):
+                    self.assertEqual((self.ids(path), len(times)), (expected, 2))
+                self.assertEqual([line[1] for line in self.written(path)[0]], expected)
+
+    def test_only_equal_standing_is_put_together(self):
+        """D10: the newest may not be used, so it doesn't stand for the others."""
+        path = self.said([("the same", [1.0, 0.0], day) for day in (1, 2, 3)])
+        self.assertEqual(self.ids(path, standing=lambda number, text: number == 3), [2, 3])
+
+    def dated(self, w, *days):
+        w.change("UPDATE memories SET created_at=? WHERE id=?", [(f"2026-01-{day:02}T10:00:00+00:00", i) for i, day in enumerate(days, 1)])
+
+    def test_through_the_bridge(self):
+        """D11: nine repeats took all eight places."""
+        with bench.world() as w:
+            w.remember([(i, f"2026-01-0{i} 10:00 [user] I like my kettle", [1.0, 0.0]) for i in range(1, 10)]
+                       + [(10, "2026-01-01 10:00 [user] My knee hurts", [0.6, 0.8])])
+            self.dated(w, *range(1, 10), 1)
+            self.assertEqual(w.search("question", [1.0, 0.0], 8), [9, 10])
+
+    def test_a_correction_that_hides_only_one_of_them(self):
+        """D10: by a word of its time. The other one says the same and may be seen."""
+        with bench.world() as w:
+            w.remember([(1, "2026-01-01 10:00 [user] I like my kettle", [1.0, 0.0]), (2, "2026-01-02 11:37 [user] I like my kettle", [1.0, 0.0])])
+            self.dated(w, 1, 2)
+            w.book.add("kettle 37")
+            with patch.object(w.bridge, "apply_corrections", side_effect=OSError("busy")):
+                self.assertEqual(w.search("question", [1.0, 0.0], 8), [1])
+
+    def test_erased_ones_do_not_stand_for_others(self):
+        """D10: being erased, or erased and there again. What is erased never shows, and the one that isn't does."""
+        with bench.world() as w:
+            w.remember([(1, "I like my kettle", [0.8, 0.6]), (2, "I like my kettle", [1.0, 0.0])])
+            self.dated(w, 1, 2)
+            with patch.object(bench.MindStore, "erase", side_effect=OSError("busy")):
+                self.assertEqual(w.bridge.erasure().start("x", [2]).status, "pending")
+            self.assertEqual(w.search("question", [1.0, 0.0], 8), [1])
+        for how in (ERASED, RETURNED):
+            with self.subTest(how=how), bench.world() as w:
+                w.remember([(1, "I like my kettle", [0.8, 0.6]), (2, "I like my kettle", [1.0, 0.0])])
+                self.dated(w, 1, 2)
+                journal = w.bridge.erasure()
+                with patch.object(journal, "holds", lambda: {2: how}), \
+                        patch.object(journal, "visible", lambda rows: [m for m in rows if m["id"] != 2]):
+                    self.assertEqual(w.search("question", [1.0, 0.0], 8), [1])
+
+    def noted(self, w):
+        """(the numbers in MIND's log of searches, number -> count of use for those above 0)"""
+        log, rows = self.written(w.mind)
+        return [line[1] for line in log if line[0] == "RETRIEVED"], {row[0]: row[1] for row in rows if row[1]}
+
+    def with_a_hidden_one(self, w):
+        """The third place only comes in reach because the first two are one."""
+        w.remember([(1, "I like my kettle", [1.0, 0.0]), (2, "I like my kettle", [1.0, 0.0]),
+                    (3, "My boat is painted green", [0.8, 0.6]), (4, "My knee hurts", [0.6, 0.8]), (5, "My boat, painted green", [0.0, 1.0])])
+        self.dated(w, 1, 2, 3, 4, 5)
+        w.change("INSERT INTO associations (memory_id_a, memory_id_b, strength) VALUES (?,?,?)", [(2, 5, 0.9)])
+
+    def test_the_use_of_a_corrected_one_is_not_noted(self):
+        """D12: also not of a linked one. And after setting them aside, the second search counts nothing twice."""
+        for busy in (True, False):
+            with self.subTest(busy=busy), bench.world() as w:
+                self.with_a_hidden_one(w)
+                w.book.add("My boat is painted green")
+                with patch.object(w.bridge, "apply_corrections", side_effect=OSError("busy") if busy else w.bridge.apply_corrections):
+                    self.assertEqual(w.search("question", [1.0, 0.0], 2), [2] if busy else [2, 4])
+                self.assertEqual(self.noted(w), ([2], {2: 1}) if busy else ([2, 4], {2: 1, 4: 1}))
+                if not busy:                                         # another question is another use
+                    w.search("question", [1.0, 0.0], 2)
+                    self.assertEqual(self.noted(w)[1], {2: 2, 4: 2})
+
+    def test_what_came_along_with_a_hidden_one_is_not_noted(self):
+        """D12: the best match is hidden, and linked to one that isn't found by itself."""
+        for busy in (True, False):
+            with self.subTest(busy=busy), bench.world() as w:
+                w.remember([(1, "My boat is painted green", [1.0, 0.0]), (2, "I like my kettle", [0.8, 0.6]),
+                            (3, "My knee hurts", [0.6, 0.8]), (4, "The harbour is quiet", [0.0, 1.0])])
+                w.change("INSERT INTO associations (memory_id_a, memory_id_b, strength) VALUES (?,?,?)", [(1, 4, 0.9)])
+                w.book.add("My boat is painted green")
+                with patch.object(w.bridge, "apply_corrections", side_effect=OSError("busy") if busy else w.bridge.apply_corrections):
+                    self.assertEqual(w.search("question", [1.0, 0.0], 2), [2, 4] if busy else [2, 3])
+                self.assertEqual(self.noted(w), ([2], {2: 1}) if busy else ([2, 3], {2: 1, 3: 1}))
+
+    def test_the_use_of_one_being_erased_is_not_noted(self):
+        """D12"""
+        with bench.world() as w:
+            self.with_a_hidden_one(w)
+            with patch.object(bench.MindStore, "erase", side_effect=OSError("busy")):
+                self.assertEqual(w.bridge.erasure().start("x", [3, 5]).status, "pending")
+            self.assertEqual(w.search("question", [1.0, 0.0], 2), [2])
+            self.assertEqual(self.noted(w), ([2], {2: 1}))
+
+    def test_all_marks_are_read_once_for_a_search(self):
+        """D13: before it. The filter after it only asks about what was found."""
+        with bench.world() as w:
+            w.remember([(1, "I like my kettle", [1.0, 0.0]), (2, "My knee hurts", [0.6, 0.8])])
+            journal = w.bridge.erasure()
+            with patch.object(journal, "holds", wraps=journal.holds) as holds:
+                self.assertEqual(w.search("question", [1.0, 0.0], 8), [1, 2])
+            self.assertEqual([call.args for call in holds.call_args_list], [(), ([1, 2],)])
+
+    def test_a_journal_that_cannot_be_read(self):
+        """D10: then nothing is used, and nothing is noted as used."""
+        with bench.world() as w:
+            w.remember([(1, "I like my kettle", [1.0, 0.0])])
+            with patch.object(w.bridge.erasure(), "holds", side_effect=JournalUnavailable("x")), redirect_stdout(io.StringIO()), \
+                    patch.object(retriever, "embed", lambda text: [1.0, 0.0]):
+                self.assertEqual(w.bridge.retrieve_for_context("question"), [])
+            self.assertEqual(self.written(w.mind)[0], [])
 
 
 class TrustTest(Base):

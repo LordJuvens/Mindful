@@ -84,7 +84,13 @@ class LongevityTest(unittest.TestCase):
         self.assertEqual(set(ml.Y2_REQUIRED), promoted_y2)
         promoted_y3 = {("what it said itself is no evidence", 30)}
         self.assertEqual(set(ml.Y3_REQUIRED), promoted_y3)
-        promoted = promoted_y4 | promoted_y2 | promoted_y3
+        promoted_y12 = {("short sessions add up to a reflection", 365)}
+        self.assertEqual(set(ml.Y12_REQUIRED), promoted_y12)
+        promoted_y13 = {("found: exercise", 30), ("found: exercise", 90),
+                        ("found: exercise", 365), ("in the prompt: exercise", 90),
+                        ("in the prompt: exercise", 365)}
+        self.assertEqual(set(ml.Y13_REQUIRED), promoted_y13)
+        promoted = promoted_y4 | promoted_y2 | promoted_y3 | promoted_y12 | promoted_y13
         self.assertTrue(promoted.isdisjoint(ml.KNOWN))
         for name, day in promoted:
             case = dict(check=name, day=day, good=True, exposure=False)

@@ -57,6 +57,7 @@ from mindful.memory.corrections import clean_file
 KEEP_DAYS = 30              # finished operations are remembered this long, for a repeated request
 SUMMARISED = "consolidated into schema "      # MIND's note about a memory it made a summary of, before its number
 ERASED, RETURNED, ERASING = 0, 1, 2           # see Erasure.holds(); the first two are erased_marks.back
+LOOK_UP = 400               # numbers in one question of holds(). Each is in it twice, and older versions of SQLite allow 999
 NOT_CLEAN, CLEAN, OWN_CLEAN = 0, 1, 2         # erasure_operations.clean; the last: our file is done, MIND's isn't
 
 # name: (the columns it must have, how it is made)
@@ -252,10 +253,10 @@ class Erasure:
         except sqlite3.Error as e:
             raise JournalUnavailable(type(e).__name__) from None
 
-    def _ask(self, question: str) -> list:
+    def _ask(self, question: str, values=()) -> list:
         try:
             with closing(sqlite3.connect(self._db, timeout=10)) as c:
-                return c.execute(question).fetchall()
+                return c.execute(question, values).fetchall()
         except sqlite3.Error as e:
             raise JournalUnavailable(type(e).__name__) from None
 
@@ -564,16 +565,28 @@ class Erasure:
         """Reflection and learning have to wait."""
         return self.condition() != "clear"
 
-    def holds(self) -> dict:
+    def holds(self, ids=None) -> dict:
         """number -> ERASING, RETURNED or ERASED (gone, as far as known). Nothing
         may use the first two. One question to the journal, so that a memory
         that goes from one to the other is never seen as neither.
 
         All memories of an open operation are ERASING, also those already gone:
-        a backup can bring them back before it is finished."""
+        a backup can bring them back before it is finished.
+
+        ids: only these numbers matter. They are looked up by index, however many
+        marks there are. What it gives for them is the same as without, but it can
+        hold others too: with more than LOOK_UP, or with anything that is no
+        ordinary number, it reads them all."""
+        ids = None if ids is None else list(ids)
+        only_open = only_marks = ""
+        numbers: list = []
+        if ids is not None and len(ids) <= LOOK_UP and all(type(i) is int and abs(i) < 2 ** 63 for i in ids):
+            numbers = ids
+            these = f"memory_id IN ({','.join('?' * len(ids))})"
+            only_open, only_marks = f" AND m.{these}", f" WHERE {these}"
         found: dict = {}
         for i, how in self._ask(f"SELECT m.memory_id, {ERASING} FROM erasure_operations o JOIN erasure_memories m ON m.operation=o.id "
-                                f"WHERE o.state='pending' UNION ALL SELECT memory_id, back FROM erased_marks"):
+                                f"WHERE o.state='pending'{only_open} UNION ALL SELECT memory_id, back FROM erased_marks{only_marks}", numbers * 2):
             found[i] = max(how, found.get(i, ERASED))
         return found
 
@@ -589,7 +602,8 @@ class Erasure:
         that one is erased too, so it isn't looked up at the next read. It only
         holds for that database: in another one, the same number and time can be
         an erased memory. So a read with an erased number also asks which it is."""
-        holds, store = self.holds(), ""
+        ids = [m.get("id") for m in memories]       # one without a number (None) needs them all, see free()
+        holds, store = self.holds(ids), ""
         rows = {(m.get("id"), m.get("created_at")) for m in memories if holds.get(m.get("id")) == ERASED}
         if rows:
             try:
@@ -601,7 +615,7 @@ class Erasure:
                 # One look for all questions: which database, is it an erased one, and is
                 # this row what is there now? With more, a backup could come in between.
                 back, stamps, store = self._compare()
-                holds = self.holds()
+                holds = self.holds(ids)
                 self._others |= {(i, stamp, store) for i, stamp in rows if i not in back and i in stamps and stamps[i] == stamp}
 
         def free(m) -> bool:

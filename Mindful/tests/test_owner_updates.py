@@ -249,6 +249,26 @@ class BridgeTest(unittest.TestCase):
         for unfound in (self.OLD, self.NEW):
             self.assertEqual(self.in_prompt("Where did I live?", unfound), "old new")
 
+    def test_repeats_leave_room_in_the_prompt(self):
+        """Y13: said twelve times, all more like the question than the new home."""
+        kettle = "I like my green kettle " + "very much " * 20
+        for _ in range(12):
+            self.bridge.store_conversation(kettle, "Noted.")
+        rows = self.bridge.retrieve_for_context("Where do I live?")
+        self.assertEqual(sum("kettle" in m["content"] for m in rows), 1)
+        prompt = self.prompt("Where do I live?", not_recent=(self.NEW,))
+        self.assertIn(self.NEW, prompt)
+        self.assertEqual(prompt.count("green kettle"), 1)
+        self.assertLessEqual(len(personality._format_memories(rows, adaptive=True)), 1200)
+
+    def test_going_back_to_what_it_was(self):
+        """Y13: coffee, tea, coffee. The newest repeat is the one that is compared."""
+        coffee, tea = "I drink coffee now, no more tea", "I drink tea now, no more coffee"
+        for text in (coffee, tea, coffee):
+            self.bridge.store_conversation(text, "Noted.")
+        said = [m["content"].split("[user] ")[-1] for m in self.bridge.retrieve_for_context("What do I drink?")]
+        self.assertEqual((said.count(coffee), said.count(tea)), (1, 0))
+
     def test_the_prompt_after_a_correction(self):
         """M21: the older one is back, and what was corrected doesn't show."""
         self.book.add(self.NEW)

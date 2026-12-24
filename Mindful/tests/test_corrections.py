@@ -192,6 +192,7 @@ class GamingTest(unittest.TestCase):
         events, state, mind = queue.Queue(), MagicMock(), MagicMock()
         state.get.return_value = {"fatigue": 0, "is_hatched": 1, "mood": "content"}
         mind.count_since_reflect.return_value = QUICK_REFLECT_THRESHOLD
+        mind.reflect_failures = 0
         loop = loop_mod.PerceptionLoop(state=state, mind_bridge=mind, event_queue=events)
         loop._ticks_since_start = STARTUP_GRACE_TICKS + 1
         with patch.object(loop, "should_capture_screen", return_value=False), patch.object(loop, "_maybe_emerge", return_value=False):

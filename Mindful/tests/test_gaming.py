@@ -62,7 +62,9 @@ class Base(unittest.TestCase):
     def answer(self, url, **kwargs):
         self.now += 10                      # the model takes its time
         self.own_load_until = self.now + 2
-        return MagicMock()
+        reply = MagicMock()
+        reply.json.return_value = {"response": "[]"}        # a reflection takes only text for an answer
+        return reply
 
     def think(self):
         """One background call. True when it went to the model."""

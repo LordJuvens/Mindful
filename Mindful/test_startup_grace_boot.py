@@ -63,6 +63,8 @@ def _make_loop(memories_since_reflect: int = 20) -> tuple[PerceptionLoop, queue.
     mind.retrieve_recent.return_value = []
     mind.get_beliefs.return_value = []
     mind.count_since_reflect.return_value = memories_since_reflect
+    # Model a healthy reflection checkpoint; the scheduler uses numeric backoff.
+    mind.reflect_failures = 0
 
     eq: queue.Queue = queue.Queue()
     loop = PerceptionLoop(state=state, mind_bridge=mind, event_queue=eq)

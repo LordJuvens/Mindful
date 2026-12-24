@@ -384,8 +384,17 @@ class PerceptionLoop:
                     # llm_post would refuse MIND's calls anyway; don't even start.
                     print("[loop] Quick reflect put off — the GPU is busy.")
                 else:
+                    # The cooldown doubles with every failure after the first, up to
+                    # 16 times, so that what always fails isn't tried all day.
                     now = time.time()
-                    if now - self._last_quick_reflect_time >= QUICK_REFLECT_COOLDOWN:
+                    wait = QUICK_REFLECT_COOLDOWN * 2 ** min(max(self.mind.reflect_failures - 1, 0), 4)
+                    if now - self._last_quick_reflect_time < wait:
+                        remaining = int(wait - (now - self._last_quick_reflect_time))
+                        print(f"[loop] Quick reflect cooldown active ({remaining}s remaining), skipping.")
+                        return
+                    # Only now look in the databases: some may be erased or corrected since.
+                    self.mind.recount()
+                    if self.mind.count_since_reflect() >= QUICK_REFLECT_THRESHOLD:
                         self._last_quick_reflect_time = now
                         self.event_queue.put({
                             "type": EVENT_REFLECT,
@@ -393,9 +402,6 @@ class PerceptionLoop:
                             "timestamp": _now(),
                             "reason": "quick reflect threshold reached",
                         })
-                    else:
-                        remaining = int(QUICK_REFLECT_COOLDOWN - (now - self._last_quick_reflect_time))
-                        print(f"[loop] Quick reflect cooldown active ({remaining}s remaining), skipping.")
         except Exception:
             pass
 
