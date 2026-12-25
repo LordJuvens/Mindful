@@ -47,9 +47,62 @@ The default real pilot, if separately authorized, evaluates 24 unique requests, 
 
 First non-whitespace visible answer text is timed separately from hidden thinking. The report retains observed wall/first-visible durations, the scheduling/connection time before POST and first-visible time from actual POST when available, provider token and duration counters, reported loaded model VRAM, anonymous resource sample aggregates and natural expiry elapsed time. Missing values stay missing, not estimated. Incomplete, empty, malformed or oversized responses, safety abort or competing model state invalidate the measurement. Resource metrics are sampled, not exact peak process RAM or direct attribution of every GPU engine.
 
-Results and the fictional payload manifest are saved only in the new temp run folder. Visible answers are synthetic responses. Hidden reasoning, raw process names, raw game/window information, credentials and actual personal memories are not logged. Output labels and model digest pins are kept in the mapping report, separate from the blinded initial and repetition CSVs. No score, model choice, automatic recommendation or production change is made by this runner.
+Results and the fictional payload manifest are saved only in the new temp run folder. Visible answers are synthetic responses. Hidden reasoning, raw process names, raw game/window information, credentials and actual personal memories are not logged. Output labels and model digest pins are kept in the mapping report, results.json, separate from the blinded files. For the initial answers these are blind_initial.json, with the question, rubric and exact raw answer per answer_id, and blind_initial.csv, with only the same ids and empty score columns. Repetitions have blind_cached_repeat.json and .csv. Read the JSON and write scores in the CSV; see Reviewing below for why. The answer ids of the style comparison can be worked out from the public source, so they only hide the origin from a reviewer who doesn't try. No score, model choice, automatic recommendation or production change is made by this runner.
+
+## Before any real run
+
+This holds for both comparisons. The operator is whoever starts the command, a person or an agent.
+
+1. **Verify the source.** Compare tools/model_quality.py, tools/model_quality_live.py and the seven files named in SOURCE_FILES with the exact public commit that was reviewed. Then run the offline builder, tools/model_quality.py, with the same comparison and seeds. It calls no model. The source_hashes in its dry-run/payloads.json are the SHA-256 of the seven files and have to match that commit. Line ends count, so a checkout that converted them has other hashes. The fingerprint of the whole manifest is sha(canonical(...)) from model_quality.py over the content of payloads.json, not the hash of the file itself. Write it down. The smoke size uses the same manifest as the standard size. If anything differs, don't run.
+2. **Make the PC ready.** The user closes Mindful and every other Ollama client, and no game is running or started until the run is over.
+3. **Ask the user.** The user has to be present and explicitly say yes immediately before this one run. --allow-model-calls and --confirm-exclusive-idle are only switches: anyone can type them, so they are no evidence that the user agreed. Without that yes, don't run.
+
+Afterwards compare the fingerprints again. A production run has source_hashes and manifest_sha256 in provenance/results.json. A style run has its manifest in dry-run/payloads.json.
+
+## Production comparison (optional)
+
+Status: written, never run against a model. No inference was done and there are no results.
+
+Without further options the command still makes the style comparison described above. With --comparison production it compares production_chat, the prompt that chat really sends today, with frozen_legacy, the one it replaced. The two system prompts differ in content as well as style, so a difference in answers can't be put down to style alone. The synthetic cases, conversation, models, options and seed are the same for both.
+
+| Size | Requests | Extra options |
+|---|---|---|
+| Smoke | 8: greeting and status, seed 7 | --pilot-size smoke |
+| Standard | 24: all six cases, seed 7 | none |
+| Full | 72: all six cases, seeds 7, 19 and 43 | --seed-variants 3 --confirm-72-requests |
+
+There are no other sizes, no cached repeats and no way to supply a manifest. Every size keeps the limits above, including 1,800 seconds in total, so the full size may well stop before it is done.
+
+**The owner has to agree right before each run**, with the PC idle and no other Ollama client in use. An earlier agreement, this document, a finished test or the two switches in the command are not enough. Follow "Before any real run" first. Looking up the model digests already asks Ollama something and needs that agreement too. Placeholders only, not to be run as they are:
+
+    python -B tools/model_quality_live.py run --comparison production --pilot-size smoke --allow-model-calls --confirm-exclusive-idle --qwen-digest <64-HEX-DIGEST> --gemma-digest <64-HEX-DIGEST> --game-process <GAME.exe>
+
+### What is checked before a request
+
+The whole manifest is built from the copied source, every row is checked and it is built a second time to compare every byte. That holds for the smoke size too, which then runs only its two fixed cases. Fixture, conversation, system prompt, rules and payload hashes are derived again. Only keep_alive changes, from 90 to 30 seconds. This proves which requests are sent, not that the answers are good. The byte limit is no token count.
+
+### What makes an answer valid
+
+Ollama has to report positive prompt and output token counts, all four durations and why it ended, within the context and output limits. The runner's own times have to be finite and in order: the first visible text not before the start and not after the end. Anything missing, impossible or interrupted stops the whole run, without a retry. Each planned request can be used once per run. It counts as used before the first check, so a request that failed or was cancelled can't be sent again either. Ollama versions that leave out a duration or count of zero therefore stop it as well. An answer cut off at the output limit is kept and marked length_limited in the provenance. The visible answer is stored exactly as it came, and hidden thinking is not stored.
+
+### Reviewing
+
+A production run writes two folders:
+
+- provenance/ has the manifest and results.json: status, size, model digests, source hashes, all measurements, cold and warm answers listed apart, and which blind id is which. Keep it closed until the scores are final.
+- blind/ has answers.json, scores.csv, pairs.csv and guide.txt, and is only written for a complete run. An aborted run keeps its answers in provenance/, marked as not ready for review.
+
+Read answers.json in a text editor: it has the case, question, rubric and exact raw answer for each answer_id. Write the scores next to the same id in scores.csv, and the preferences in pairs.csv. Both CSV files only have random-looking ids and empty columns. An answer that starts with an equals sign could run as a formula in a spreadsheet, so no answer, question or rubric is ever written to them. Don't paste answers into them either. Import the id columns as text, because a spreadsheet can take an id for a number and change it.
+
+The blind ids and their order come from a random salt in provenance/, because the ordinary answer ids can be worked out from the public source. A person gives 0 to 2 for directness and clarity, natural tone, facts and their source, and usefulness and completeness. Safety is a separate pass or fail that no other score makes up for. Pairs are two answers to the same case from the same model and seed, and a tie is allowed. Nothing is added up and no winner is chosen.
+
+Limits: style, length or a cut-off ending can still give away where an answer came from. That an answer was length-limited is only stated in provenance/. Six invented cases and one or three seeds are a small sample.
+
+The tests are in tests/test_model_quality_production_live.py. They use the manifest that is really built offline and fakes for everything else.
 
 ## Tests conducted
+
+These numbers are from before the production comparison was added.
 
 45 total offline/mock tests now pass: the existing 17 offline builder checks plus 28 adapter regressions, including the latest browser and native process inventory checks. Every HTTP connection, response, stream, GPU sample, game cue and resource probe in these tests is fake. Tests exercise full model digest pins, explicit missing flag refusal before any probe, literal loopback, model inventory/ownership, invalid payload rejection, idle/warm/unknown resource policy, redirects and response limits, bounded metadata cancellation, cancel-during-connect without POST, mid-stream socket cancellation, no automatic reconnect, actual stream timing fields with fake counters, separate natural expiry and cached phases, and an entire mocked 24-request CLI trial. A separately authorized real preflight returned unsafe, and no model inference was started. All test cases use fakes; actual model performance remains unmeasured.
 

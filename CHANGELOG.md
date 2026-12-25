@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-25: Reproducible, opt-in conversational model evaluation
+
+- Add an optional comparison of the current production chat prompts against the frozen legacy prompts, with fixed smoke (8), standard (24) and full (72) request counts. The existing style comparison remains the default. These compare synthetic prompts, not actual owner memories.
+- Rebuild and verify request provenance, exact source and payload digests, one-use request guards, required timing and token counters, and fixed model/resource bounds. Explicit model-call flags are not owner assent; the operator must obtain separate, immediate authorization before any real Ollama probe or run. Existing native process, CPU, RAM and GPU safety limits remain unchanged.
+- Keep exact raw visible synthetic answers in JSON and use only IDs and empty score columns in CSV. Production blind-review files exist only for a complete run; aborted results remain in provenance and are not ready for review. The legacy style comparison may retain safe partial JSON/CSV, with deterministic IDs providing only informal anonymity. No answer corpus, raw benchmark logs or private data is distributed.
+- The independently reviewed frozen source passed 1,287 Python tests, one platform-specific skip, 1,544 subtests and all five JavaScript suites. Targeted checks passed 98 tests and 273 subtests. The existing reflection mock-thread warning is unchanged. No real model was called or probed; conversational quality, latency and resource usage remain unmeasured.
+
+More: [model evaluation protocol](Mindful/docs/model_quality_live.md).
 ## 2026-12-25: Grounded conversational context and bounded replies
 
 - Use age-appropriate direct chat instructions, ordinary grounded language, and request-sensitive reply modes rather than sending all personality, sensor and owner context indiscriminately. Keep the existing young-stage and autonomous behavior boundaries.
