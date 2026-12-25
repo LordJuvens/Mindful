@@ -23,7 +23,7 @@ from mind.memory import reflect, store  # noqa: E402
 from mind.retrieval import embedder, retriever  # noqa: E402
 from mindful.companion import actions, monologue, personality, self_model  # noqa: E402
 from mindful.memory import embedding_service as es, embedding_transport, mind_calls  # noqa: E402
-from mindful.memory.embedding_supervisor import DIMENSIONS, EmbeddingUnavailable, Response  # noqa: E402
+from mindful.memory.embedding_supervisor import DIMENSIONS, EmbeddingUnavailable, ReleaseAttempt, Response  # noqa: E402
 from mindful.perception.loop import PerceptionLoop  # noqa: E402
 
 WRONG = calls.WRONG
@@ -233,6 +233,128 @@ class ServiceTest(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertTrue(self.world.workers[0].dead)
         self.assertFalse(service._watching)
+
+
+class ReleaseDiagnosticsTest(unittest.TestCase):
+    """Why a worker was ended, and that finding out changes nothing."""
+
+    def setUp(self):
+        self.make()
+
+    def make(self, diagnostics=True):
+        """With one worker that has just answered."""
+        self.world, test = World(), self
+
+        class Answer:
+            def __bool__(self):
+                test.converted += 1
+                return test.world.playing
+
+        def game():
+            self.games += 1
+            return Answer()
+
+        def clock():
+            self.reads += 1
+            return self.world.now
+
+        self.games = self.converted = self.reads = 0
+        self.service = es.EmbeddingService(self.world.launch, game=game, cold=60, warm=15, idle=60, clock=clock,
+                                           sleep=lambda s: None, watch=False, diagnostics=diagnostics)
+        self.service.embed("private text")
+        self.assertEqual(self.games, 0)
+        self.reads = 0
+
+    def seen(self, *expected):
+        self.assertEqual(self.service.release_diagnostics, tuple(ReleaseAttempt(*e) for e in expected))
+
+    def test_idle_for_too_long(self):
+        self.world.now = 59.999
+        self.assertTrue(self.service.look())
+        self.seen()
+        self.world.now = 60.0
+        for _ in range(3):
+            self.assertFalse(self.service.look())
+            self.seen(("idle_ttl", 60.0, True))
+        self.assertEqual(len(self.world.workers), 1)
+
+    def test_a_game(self):
+        self.world.now = 1.5
+        for n in range(1, 4):                           # none yet
+            self.assertTrue(self.service.look())
+            self.assertEqual((self.games, self.converted), (n, n))
+            self.seen()
+        self.games = self.converted = 0
+        self.world.playing = True
+        for _ in range(3):                              # and without a worker it isn't asked any more
+            self.assertFalse(self.service.look())
+            self.assertEqual((self.games, self.converted), (1, 1))
+            self.seen(("fullscreen_guard", 1.5, True))
+
+    def test_a_game_while_the_clock_is_broken(self):
+        self.world.now, self.world.playing = float("nan"), True
+        self.assertFalse(self.service.look())
+        self.assertTrue(self.world.workers[0].dead)
+        self.seen(("fullscreen_guard", None, True))
+
+    def test_what_goes_before_the_game(self):
+        for call, reason in (("close", "explicit_close"), ("forget", "invalidation")):
+            with self.subTest(call=call):
+                self.make()
+                self.world.now, self.world.playing = 2.0, True
+                getattr(self.service, call)()
+                self.assertEqual(self.games, 0)
+                self.seen((reason, 2.0, True))
+                self.assertTrue(self.world.workers[0].dead)
+
+    def test_one_that_does_not_end(self):
+        self.world.now, self.world.playing, self.world.stuck = 2.0, True, True
+        self.service.forget()
+        self.seen(("invalidation", 2.0, False))
+        with self.assertRaises(EmbeddingUnavailable):
+            self.service.embed("private text")
+        self.assertEqual(set(self.service.release_diagnostics[1:]), {ReleaseAttempt("quarantine_retry", None, False)})
+        self.world.stuck = False
+        self.assertFalse(self.service.look())
+        self.assertEqual(self.service.release_diagnostics[-1], ReleaseAttempt("quarantine_retry", None, True))
+        self.assertEqual((self.games, len(self.world.workers)), (0, 1))
+
+    def test_the_next_text_after_an_erasure(self):
+        """invalidate() leaves the worker, and the next request ends it."""
+        self.world.now = 3.0
+        self.service.invalidate()
+        self.seen()
+        self.service.embed("private too")
+        self.seen(("invalidation", 3.0, True))
+        self.assertEqual((self.games, [w.dead for w in self.world.workers]), (0, [True, False]))
+
+    def test_an_erasure_during_a_request(self):
+        """The guard of the supervisor sees that one first."""
+        def once():
+            self.world.during = lambda: None
+            self.service.forget()
+
+        self.world.during = once
+        with self.assertRaises(es.Invalidated):
+            self.service.embed("private too")
+        self.seen(("resource_guard", None, True))
+
+    def test_off(self):
+        self.assertEqual(es.EmbeddingService(self.world.launch)._boss._releases, None)
+        self.make(diagnostics=False)
+        self.world.now, self.world.playing = 1.5, True
+        self.assertFalse(self.service.look())
+        self.assertEqual((self.games, self.converted, self.reads), (1, 1, 0))
+        self.seen()
+        self.assertIsNone(self.service._boss._releases)
+
+    def test_looking_reads_the_clock_as_often_as_before(self):
+        for diagnostics in (False, True):
+            with self.subTest(diagnostics=diagnostics):
+                self.make(diagnostics)
+                for reads, self.world.now in enumerate((1.0, 59.999, 60.0, 61.0), 1):
+                    self.service.look()
+                    self.assertEqual(self.reads, reads)
 
 
 class Base(calls.Base):

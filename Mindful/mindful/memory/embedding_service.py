@@ -35,7 +35,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 
-from mindful.memory.embedding_supervisor import EmbeddingSupervisor, EmbeddingUnavailable
+from mindful.memory.embedding_supervisor import EmbeddingSupervisor, EmbeddingUnavailable, ReleaseAttempt
 
 COLD = 60.0                 # seconds for the first answer of a new worker. None of these are measured yet
 WARM = 15.0                 # and for the next ones
@@ -77,7 +77,7 @@ class EmbeddingService:
     """The supervisor, one caller at a time, and somebody who looks at the clock."""
 
     def __init__(self, launch, *, game=lambda: False, cold=COLD, warm=WARM, idle=IDLE,
-                 clock=time.monotonic, sleep=time.sleep, watch=True):
+                 clock=time.monotonic, sleep=time.sleep, watch=True, diagnostics=False):
         self.cold, self.warm = cold, warm
         self._game, self._sleep, self._may_watch = game, sleep, watch
         self._lock = threading.Lock()
@@ -86,7 +86,13 @@ class EmbeddingService:
         self._held = 0              # the one of the last text the worker got
         self._watching = False
         self._boss = EmbeddingSupervisor(launch, clock, lambda: not self._closed and self._held == self._generation,
-                                         timeout=cold, idle_ttl=idle)
+                                         timeout=cold, idle_ttl=idle, diagnostics=diagnostics)
+
+    @property
+    def release_diagnostics(self) -> tuple[ReleaseAttempt, ...]:
+        """Why the last workers were ended. Empty unless made with diagnostics=True.
+        Needs no lock."""
+        return self._boss.release_diagnostics
 
     @property
     def generation(self) -> int:
@@ -124,7 +130,7 @@ class EmbeddingService:
     def _ask(self, text: str, generation: int, may_start: bool) -> list:
         boss = self._boss
         if self._held != generation:
-            boss.cancel()
+            boss.cancel("invalidation")
             self._held = generation
         boss.tick(generation)                       # ends one that was idle for too long
         boss.timeout = self.warm if boss.running else self.cold
@@ -163,8 +169,15 @@ class EmbeddingService:
         want to end. True while there is one. Hold _lock."""
         boss = self._boss
         try:
-            if boss.quarantined or self._closed or self._held != self._generation or boss.running and self._playing():
-                boss.cancel()
+            # In this order: the game is only asked about when nothing else decides.
+            if boss.quarantined:
+                boss.cancel("quarantine_retry")
+            elif self._closed:
+                boss.cancel("explicit_close")
+            elif self._held != self._generation:
+                boss.cancel("invalidation")
+            elif boss.running and self._playing():
+                boss.cancel("fullscreen_guard")
             else:
                 boss.tick(self._generation)
         except EmbeddingUnavailable:

@@ -8,6 +8,23 @@ from typing import Callable, Protocol
 
 DIMENSIONS = 384
 MAX_TEXT_CHARS = 16_384
+MAX_RELEASES = 32
+
+# What _fail() says, and the code that a diagnostic keeps of it.
+_FAIL_REASONS = {
+    "clock unavailable": "clock_unavailable",
+    "resource guard blocked": "resource_guard",
+    "worker startup or send failed": "start_or_send_failed",
+    "embedding timed out": "timed_out",
+    "stale memory generation": "stale_generation",
+    "worker response failed": "response_failed",
+    "invalid or stale embedding response": "invalid_response",
+    "invalid embedding values": "invalid_response",
+}
+RELEASE_REASONS = frozenset(_FAIL_REASONS.values()) | {
+    "idle_ttl", "fullscreen_guard", "explicit_close", "invalidation",
+    "cancelled", "quarantine_retry", "other",
+}
 
 
 class EmbeddingUnavailable(RuntimeError):
@@ -28,6 +45,14 @@ class Response:
     vector: tuple[float, ...]
 
 
+@dataclass(frozen=True)
+class ReleaseAttempt:
+    """One terminate() of an owned worker. Holds nothing private."""
+    reason: str                     # one of RELEASE_REASONS
+    idle_seconds: float | None      # None: it wasn't idle, or that isn't known
+    confirmed: bool                 # False: terminate() raised
+
+
 class Worker(Protocol):
     """Only an owned worker. All methods, including factory, must return promptly."""
     def send(self, request: Request) -> None: ...
@@ -42,6 +67,8 @@ class EmbeddingSupervisor:
 
     The caller drives poll/tick even without UI activity. A future adapter
     must honor nonblocking I/O and bounded process startup/termination.
+
+    diagnostics=True: remembers the last MAX_RELEASES release attempts, in memory only.
     """
 
     def __init__(
@@ -52,6 +79,7 @@ class EmbeddingSupervisor:
         *,
         timeout: float = 30.0,
         idle_ttl: float = 60.0,
+        diagnostics: bool = False,
     ):
         for value in (timeout, idle_ttl):
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
@@ -66,6 +94,13 @@ class EmbeddingSupervisor:
         self._idle_since: float | None = None
         self._next_id = 0
         self._quarantined = False
+        # A tuple that is replaced as a whole, so a reader needs no lock. None: off.
+        self._releases: tuple[ReleaseAttempt, ...] | None = () if diagnostics is True else None
+
+    @property
+    def release_diagnostics(self) -> tuple[ReleaseAttempt, ...]:
+        """The last release attempts, oldest first. Always empty when it is off."""
+        return () if self._releases is None else self._releases
 
     @property
     def running(self) -> bool:
@@ -76,21 +111,56 @@ class EmbeddingSupervisor:
     def quarantined(self) -> bool:
         return self._quarantined
 
-    def _stop(self) -> None:
+    def _stop(self, reason: str, now: float | None = None) -> None:
+        """reason and now are only for the diagnostics."""
+        if self._quarantined:
+            reason = "quarantine_retry"
+        idle = None if self._releases is None else self._idle_age(now)
+        owned = self._worker is not None
         self._pending = None
         self._idle_since = None
-        if self._worker is not None:
+        if owned:
             try:
                 self._worker.terminate()
             except Exception:
                 # Do not start a second worker while death is unconfirmed.
                 self._quarantined = True
+                self._record(reason, idle, False)
                 raise EmbeddingUnavailable("worker cleanup unconfirmed") from None
         self._worker = None
         self._quarantined = False
+        if owned:
+            self._record(reason, idle, True)
+
+    def _idle_age(self, now: float | None) -> float | None:
+        if now is None or self._idle_since is None:
+            return None
+        age = now - self._idle_since
+        return age if math.isfinite(age) and age >= 0 else None
+
+    def _record(self, reason: str, idle: float | None, confirmed: bool) -> None:
+        """After the outcome is settled. Never raises: a diagnostic changes nothing."""
+        if self._releases is None:
+            return
+        try:
+            known = reason if type(reason) is str and reason in RELEASE_REASONS else "other"
+            self._releases = (self._releases + (ReleaseAttempt(known, idle, confirmed),))[-MAX_RELEASES:]
+        except Exception:
+            pass
+
+    def _diagnostic_now(self) -> float | None:
+        """For cancel(), which has no time of its own. Not _now(): that one would end
+        the worker itself when the clock fails."""
+        if self._releases is None or self._worker is None or self._idle_since is None:
+            return None
+        try:
+            now = self.clock()
+            return float(now) if type(now) in (float, int) and math.isfinite(now) else None
+        except Exception:
+            return None
 
     def _fail(self, reason: str) -> None:
-        self._stop()
+        self._stop(_FAIL_REASONS.get(reason, "other"))
         raise EmbeddingUnavailable(reason)
 
     def _now(self) -> float:
@@ -125,7 +195,7 @@ class EmbeddingSupervisor:
         if type(generation) is not int or generation < 0:
             raise EmbeddingUnavailable("invalid generation")
         if self._idle_since is not None and now - self._idle_since >= self.idle_ttl:
-            self._stop()
+            self._stop("idle_ttl", now)
         if self._worker is None and not may_start:
             raise EmbeddingUnavailable("there is no worker running")
         self._next_id += 1
@@ -187,7 +257,7 @@ class EmbeddingSupervisor:
 
     def _expire_idle(self, now: float) -> None:
         if self._idle_since is not None and now - self._idle_since >= self.idle_ttl:
-            self._stop()
+            self._stop("idle_ttl", now)
 
     def tick(self, generation: int) -> None:
         """Enforce deadlines, generation, guard and idle TTL without consuming results."""
@@ -201,6 +271,7 @@ class EmbeddingSupervisor:
         else:
             self._expire_idle(now)
 
-    def cancel(self) -> None:
-        """Also usable to retry quarantined cleanup; no guard required to stop."""
-        self._stop()
+    def cancel(self, reason: str = "cancelled") -> None:
+        """Also usable to retry quarantined cleanup; no guard required to stop.
+        reason: one of RELEASE_REASONS, only for the diagnostics."""
+        self._stop(reason, self._diagnostic_now())
