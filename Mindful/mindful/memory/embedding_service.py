@@ -78,8 +78,11 @@ class EmbeddingService:
 
     def __init__(self, launch, *, game=lambda: False, cold=COLD, warm=WARM, idle=IDLE,
                  clock=time.monotonic, sleep=time.sleep, watch=True, diagnostics=False):
+        """game: whether an idle worker has to end. If it has a prepare(), that does the slow
+        part of finding out, and the watcher calls it while it holds no lock."""
         self.cold, self.warm = cold, warm
         self._game, self._sleep, self._may_watch = game, sleep, watch
+        self._prepare = getattr(game, "prepare", None)
         self._lock = threading.Lock()
         self._closed = False
         self._generation = 0        # goes up when something is erased
@@ -200,10 +203,27 @@ class EmbeddingService:
     def _watch(self) -> None:
         while True:
             time.sleep(LOOK_EVERY)
+            if self._prepare is not None:
+                with self._lock:                    # also waits for a request that is under way
+                    if not self._game_decides():
+                        if not self.look():
+                            self._watching = False
+                            return
+                        continue
+                    sampled = self._boss._worker, self._generation
+                self._prepare()                     # without the lock: a text, maybe of who holds the database, goes first
             with self._lock:
+                if self._prepare is not None and (sampled[0] is not self._boss._worker or sampled[1] != self._generation or not self._game_decides()):
+                    self._game.discard_prepared()
+                    if self._game_decides():
+                        continue                    # a replacement must get its own fresh look
                 if not self.look():
                     self._watching = False
                     return
+
+    def _game_decides(self) -> bool:
+        """Whether look() would come to asking about the game. Hold _lock."""
+        return self._boss.running and not self._closed and self._held == self._generation
 
 
 # ── In the place of MIND's own function ──────────────────────────────────────
@@ -384,13 +404,25 @@ _active: Hook | None = None
 _stamp = threading.local()
 
 
-def start() -> bool:
-    """At the start of the bridge. Loads nothing and starts no process."""
+def start(*, idle_retention=None) -> bool:
+    """At the start of the bridge. Loads nothing and starts no process.
+
+    idle_retention: a session that the owner agreed to (desktop_session.grant). It takes
+    the place of the usual look for a fullscreen window when an idle worker may stay, and
+    changes nothing else. Mindful itself never gives one. It is only taken when the worker
+    is switched on here: what runs already keeps what it has, and then this is False."""
     global _active
+    if _active is not None and idle_retention is not None:
+        return _active.service._game is idle_retention
     if os.environ.get("MINDFUL_EMBED_WORKER") != "1" or _active is not None:
         return _active is not None
-    why = "MIND isn't the version or the model it was written for"
+    why = "what was given for an idle worker isn't a session that is going on"
     try:
+        if idle_retention is not None:
+            from mindful.core import desktop_policy
+            if not desktop_policy.usable(idle_retention):
+                raise EmbeddingUnavailable(why)
+        why = "MIND isn't the version or the model it was written for"
         from mind.core.config import get_config
         from mind.retrieval import embedder, retriever
         from mindful.core import gpu
@@ -409,8 +441,8 @@ def start() -> bool:
         why = "its vectors were not compared with MIND's, or not with this model and this worker, see tools/embedding_bench.py"
         transport.check_parity(manifest)
         why = "MIND or Windows is not as expected"
-        hook = Hook(EmbeddingService(transport.Launcher(manifest, place), game=gpu._fullscreen_foreground),
-                    lambda: transport.check_here(manifest))
+        game = gpu._fullscreen_foreground if idle_retention is None else idle_retention
+        hook = Hook(EmbeddingService(transport.Launcher(manifest, place), game=game), lambda: transport.check_here(manifest))
         hook.install()
     except Exception as e:
         print(f"[embedding] The separate worker stays off: {why} ({type(e).__name__}).")

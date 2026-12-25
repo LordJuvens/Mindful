@@ -15,6 +15,7 @@ import copy
 import csv
 import ctypes
 import http.client
+import importlib.util
 import json
 import math
 import os
@@ -27,12 +28,30 @@ import sys
 import tempfile
 import threading
 import time
-from ctypes import wintypes
 from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import model_quality as q
+
+
+def load_geometry(file="window_geometry"):
+    """A file of mindful/core that imports nothing of Mindful, under a name of its own: the
+    offline builder refuses to run in a process that has imported anything of Mindful."""
+    name=f"model_quality_{file}"
+    if name not in sys.modules:
+        spec=importlib.util.spec_from_file_location(name,Path(__file__).resolve().parents[1]/"mindful"/"core"/f"{file}.py")
+        module=sys.modules[name]=importlib.util.module_from_spec(spec)  # a dataclass looks its module up here
+        try:spec.loader.exec_module(module)
+        except BaseException:
+            del sys.modules[name];raise
+    return sys.modules[name]
+
+
+geometry=load_geometry()
+native=load_geometry("window_geometry_windows")  # the reading itself, shared with Mindful. Reads nothing yet
+ProcessEntry,Inventory,Foreground,merge_inventory=native.ProcessEntry,native.Inventory,native.Foreground,native.merge_inventory
+frame_calls,windows_frame_calls,SHELL_CLASSES=native.frame_calls,native.windows_frame_calls,native.SHELL_CLASSES
 
 MAX_METADATA = 1_000_000
 MAX_REQUEST = 32_768
@@ -61,15 +80,10 @@ VRAM_IDLE_MIB = 3072
 VRAM_RUN_MIB = 256
 SAFE_FOREGROUND = frozenset(("explorer.exe","windowsterminal.exe","powershell.exe",
                              "pwsh.exe","cmd.exe","openconsole.exe"))
-SHELL_CLASSES = frozenset(("Progman","WorkerW","Shell_TrayWnd"))
 # Only with --allow-browser, one by one, and never fullscreen. The window class has
 # to fit too: a program that merely carries a browser's name is not enough.
 BROWSERS = {"chrome.exe":"Chrome_WidgetWin_1","msedge.exe":"Chrome_WidgetWin_1","firefox.exe":"MozillaWindowClass"}
 INVENTORY_TRIES = 3
-MAX_PROCESSES = 20_000
-# (Toolhelp32, psutil): two names for the same thing, not an exemption. Both are
-# still compared with the watched games.
-SAME_PROCESS = frozenset((("[system process]","system idle process"),("memory compression","memcompression")))
 OLLAMA_PROCESS_NAMES = frozenset(("ollama.exe","ollama_llama_server.exe","ollama_runner.exe"))
 # Arms and answer id version of each comparison.
 CONTRACTS = {"style":(q.ARMS,"mindful-model-quality-v1"),"production":(q.PRODUCTION_ARMS,q.PRODUCTION_VERSION)}
@@ -192,150 +206,20 @@ class Resources:
     gpu_own: float
 
 
-class ProcessEntry(ctypes.Structure):
-    """PROCESSENTRY32W, as documented by Microsoft."""
-    _fields_=[("dwSize",wintypes.DWORD),("cntUsage",wintypes.DWORD),("th32ProcessID",wintypes.DWORD),
-              ("th32DefaultHeapID",ctypes.c_size_t),("th32ModuleID",wintypes.DWORD),("cntThreads",wintypes.DWORD),
-              ("th32ParentProcessID",wintypes.DWORD),("pcPriClassBase",wintypes.LONG),("dwFlags",wintypes.DWORD),
-              ("szExeFile",wintypes.WCHAR*260)]
-
-
 def read_toolhelp(kernel,last_error):
-    """{pid: name} of one Toolhelp32 snapshot. It needs no access to the processes
-    themselves, so protected ones have a name too. Anything odd raises."""
-    snapshot=kernel.CreateToolhelp32Snapshot(0x2,0)  # TH32CS_SNAPPROCESS
-    if snapshot in (None,0,ctypes.c_void_p(-1).value):
-        raise Stop("native process inventory unavailable","native_probe_unavailable")
-    try:
-        entry=ProcessEntry();entry.dwSize=ctypes.sizeof(ProcessEntry)
-        found={}
-        more=kernel.Process32FirstW(snapshot,ctypes.byref(entry))
-        while more:
-            pid,name=entry.th32ProcessID,entry.szExeFile
-            if pid in found or not name or len(found)>=MAX_PROCESSES:
-                raise Stop("native process inventory malformed","incomplete_inventory")
-            found[pid]=name
-            more=kernel.Process32NextW(snapshot,ctypes.byref(entry))
-        if last_error()!=18 or not found:  # ERROR_NO_MORE_FILES: the only good end
-            raise Stop("native process inventory incomplete","incomplete_inventory")
-        return found
-    finally:
-        kernel.CloseHandle(snapshot)
+    return native.read_toolhelp(kernel,last_error,Stop)
 
 
-@dataclass(frozen=True)
-class Inventory:
-    """names: every name seen in any of the looks, also when they don't agree, so
-    that a game is never lost with a discarded try. identities: (pid, started, name)
-    of all readable processes, or None when the looks don't agree on every PID."""
-    names: list
-    identities: frozenset | None
-    # In ordinary mode only: exact readable identities shared by both complete
-    # native snapshots, after reconciling all observed process names. This is
-    # NOT a complete process identity set and is never used for GPU attribution.
-    ordinary_identities: frozenset | None = None
+def read_foreground(gui,api,process,who,errors=(),calls=None):
+    return native.read_foreground(geometry,gui,api,process,who,errors,calls)
 
 
-@dataclass(frozen=True)
-class Foreground:
-    cls: str
-    name: str
-    fullscreen: bool
-    pid: int
-    started: float
-    stable: bool = True  # False: it changed or failed while reading. Then it can only be a reason to stop.
-    later: str = ""      # another name that the same PID had at the end
-
-
-def ordinary_inventory_identities(before,rows,after):
-    """Known-name reconciliation despite unrelated PID churn. No snapshot retry.
-    Native readers must have completed; every snapshot must have named entries.
-    A foreground identity must still be readable and shared by all three looks."""
-    if not before or not after or not rows:
-        return None
-    if any(type(pid) is not int or pid<0 or type(name) is not str or not name.strip()
-           for snapshot in (before,after) for pid,name in snapshot.items()):
-        return None
-    shared=before.keys() & after.keys()
-    if any(before[pid].casefold()!=after[pid].casefold() for pid in shared):
-        return None
-    pids=[row[0] for row in rows]
-    if any(type(pid) is not int or pid<0 for pid in pids) or len(set(pids))!=len(pids):
-        return None
-    identities=set()
-    for pid,name,started in rows:
-        native=[snapshot[pid] for snapshot in (before,after) if pid in snapshot]
-        if name is None or (type(name) is str and name==""):
-            # Protected process name can only be supplied by both agreeing native snapshots.
-            if pid not in shared:
-                return None
-            continue
-        if type(name) is not str or not name.strip():
-            return None
-        name=name.casefold()
-        for value in native:
-            pair=(value.casefold(),name)
-            if pair[0]!=pair[1] and pair not in SAME_PROCESS:
-                return None
-        readable_start=type(started) in (int,float) and math.isfinite(started) and started>=0
-        if pid not in shared and not readable_start:
-            return None  # any transient psutil row needs a known readable identity
-        if pid in shared and readable_start:
-            identities.add((pid,started,name))
-    return frozenset(identities)
-
-
-def merge_inventory(before,rows,after,normal_desktop=False):
-    """before/after: Toolhelp32 snapshots around rows, the (pid, name, started) of
-    psutil, where None or "" is an unreadable name. Such a name comes from Toolhelp32,
-    and only when both snapshots give the same. A PID that came, went or changed its
-    name meanwhile, or that only one side knows, makes everything unknown."""
-    names=[n for n in (*before.values(),*(row[1] for row in rows),*after.values()) if isinstance(n,str) and n]
-    unknown=Inventory(names,None)
-    pids=[row[0] for row in rows]
-    if not pids or len(set(pids))!=len(pids) or not before.keys()==after.keys()==set(pids):
-        if normal_desktop is True:
-            return Inventory(names,None,ordinary_inventory_identities(before,rows,after))
-        return unknown
-    identities=set()
-    for pid,name,started in rows:
-        native=before[pid]
-        if not isinstance(native,str) or not native or not isinstance(after[pid],str) or native.casefold()!=after[pid].casefold():
-            return unknown
-        if name is not None and not isinstance(name,str):
-            return unknown
-        if name:
-            pair=(native.casefold(),name.casefold())
-            if pair[0]!=pair[1] and pair not in SAME_PROCESS:
-                return unknown
-            if type(started) in (int,float) and math.isfinite(started):
-                identities.add((pid,started,name.casefold()))
-    return Inventory(names,frozenset(identities))
-
-
-def read_foreground(gui,api,process,who,errors=()):
-    """None only without a window. It is stable when it was one and the same window
-    and process from beginning to end. Otherwise, also after one of these errors, it
-    still tells what was seen: a game that just left must not be forgotten.
-    who(pid) gives a name and starting time. Reads no title."""
-    hwnd=gui.GetForegroundWindow()
-    if not hwnd:return None
-    cls=name=later="";covers=stable=False;pid=0;started=0.0
-    try:
-        cls=gui.GetClassName(hwnd)
-        left,top,right,bottom=gui.GetWindowRect(hwnd)
-        mon=api.GetMonitorInfo(api.MonitorFromWindow(hwnd))["Monitor"]
-        covers=left<=mon[0] and top<=mon[1] and right>=mon[2] and bottom>=mon[3]
-        _,pid=process.GetWindowThreadProcessId(hwnd)
-        name,started=who(pid)
-        again=who(pid)
-        if again[0]!=name:later=again[0]
-        stable=(again==(name,started) and process.GetWindowThreadProcessId(hwnd)[1]==pid
-                and gui.GetForegroundWindow()==hwnd)
-    except errors:pass
-    # The desktop itself covers the screen too. Without a name it is no evidence yet.
-    full=covers and not (cls in SHELL_CLASSES and name.casefold() in ("","explorer.exe"))
-    return Foreground(cls,name,full,pid,started,stable,later)
+def ordinary_maximized(before,after):
+    """Whether the same steady window was in front before and after the inventory and is
+    only covering its monitor because it is maximized. This allows nothing by itself."""
+    if type(before) is not Foreground or before.stable is not True or before!=after:return False
+    frame=before.frame
+    return geometry.steady(frame,after.frame) and (frame.pid,frame.started,frame.cls)==(before.pid,before.started,before.cls)
 
 
 def foreground_game_state(foreground, process_names, watched, browsers=frozenset(), normal_desktop=False):
@@ -449,6 +333,7 @@ class WindowsProbe:
         self.inputs=inputs
         self.reason_code=None  # why the last game_state() was not False
         self.normal_churn_used=False  # sticky: a successful game check used named PID churn
+        self.framed_maximize_used=False  # sticky: one passed with an ordinary maximized window that covers its monitor
         if not self.watched:
             raise Stop("at least one watched game process is required")
         if not self.browsers<=BROWSERS.keys():
@@ -460,7 +345,9 @@ class WindowsProbe:
         has to agree by itself, and a game seen in any of them counts.
 
         reason_code says which branch blocked: a game or fullscreen window at once,
-        otherwise the first condition that failed in the last try."""
+        otherwise the first condition that failed in the last try. In ordinary mode a
+        framed window that is just maximized isn't fullscreen, but every other
+        condition still holds for it."""
         self.reason_code=None
         try:
             for _ in range(INVENTORY_TRIES):
@@ -468,8 +355,11 @@ class WindowsProbe:
                 fronts=[f for f in (before,after) if f is not None]
                 if self.watched.intersection(n.casefold() for n in (*seen.names,*(n for f in fronts for n in (f.name,f.later)))):
                     self.reason_code="watched_game";return True
+                framed=False
                 if any(f.fullscreen for f in fronts):
-                    self.reason_code="fullscreen";return True
+                    framed=self.normal_desktop and ordinary_maximized(before,after)
+                    if not framed:
+                        self.reason_code="fullscreen";return True
                 if before is None:
                     self.reason_code="foreground_missing";continue
                 if before.stable is not True or before!=after:
@@ -492,10 +382,12 @@ class WindowsProbe:
                         self.reason_code="fullscreen_state_unknown";return None
                     if any(type(n) is not str or not n.strip() for n in seen.names):
                         self.reason_code="incomplete_inventory";return None
-                state,self.reason_code=classify_foreground((before.cls,before.name,before.fullscreen),seen.names,
+                state,self.reason_code=classify_foreground((before.cls,before.name,False if framed else before.fullscreen),seen.names,
                                                            self.watched,self.browsers,self.normal_desktop)
                 if state is False and named_churn:
                     self.normal_churn_used=True
+                if state is False and framed:
+                    self.framed_maximize_used=True
                 return state
         except Exception as exc:
             self.reason_code=closed_reason(exc.reason_code if isinstance(exc,Stop) else None,"native_probe_unavailable")
@@ -529,14 +421,10 @@ def real_windows_inputs(normal_desktop=False):
         powershell=windows/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
         if not nvidia.is_file() or not powershell.is_file():
             raise OSError
-        kernel=ctypes.WinDLL("kernel32",use_last_error=True)
-        kernel.CreateToolhelp32Snapshot.argtypes=(wintypes.DWORD,wintypes.DWORD)
-        kernel.CreateToolhelp32Snapshot.restype=wintypes.HANDLE
-        for step in (kernel.Process32FirstW,kernel.Process32NextW):
-            step.argtypes=(wintypes.HANDLE,ctypes.POINTER(ProcessEntry));step.restype=wintypes.BOOL
-        kernel.CloseHandle.argtypes=(wintypes.HANDLE,);kernel.CloseHandle.restype=wintypes.BOOL
+        kernel=native.toolhelp_kernel()
     except (ImportError,OSError,KeyError,AttributeError):
         raise Stop("required Windows GPU/game probe dependencies unavailable","native_probe_unavailable") from None
+    calls=windows_frame_calls() if normal_desktop is True else None
 
     def who(pid):
         # A new Process each time: an old one, also in process_iter, keeps its name
@@ -546,21 +434,12 @@ def real_windows_inputs(normal_desktop=False):
 
     def foreground():
         # These errors: it just closed, or can't be read.
-        return read_foreground(win32gui,win32api,win32process,who,(win32gui.error,psutil.Error))
-
-    def rows():
-        found=[]
-        for pid in psutil.pids():
-            try:name,started=who(pid)
-            except psutil.NoSuchProcess:continue  # then the PIDs don't agree
-            except psutil.AccessDenied:name=started=None
-            found.append((pid,name,started))
-        return found
+        return read_foreground(win32gui,win32api,win32process,who,(win32gui.error,psutil.Error),calls)
 
     def inventory():
         # Keep names in memory only, never store them in any report.
-        native=lambda:read_toolhelp(kernel,ctypes.get_last_error)
-        return merge_inventory(native(),rows(),native(),normal_desktop=normal_desktop)
+        toolhelp=lambda:read_toolhelp(kernel,ctypes.get_last_error)
+        return merge_inventory(toolhelp(),native.process_rows(psutil,who),toolhelp(),normal_desktop=normal_desktop)
 
     def command(args):
         result=subprocess.run(args,capture_output=True,text=True,timeout=3,
@@ -1128,7 +1007,7 @@ def parser():
     run.add_argument("--allow-browser",type=str.casefold,choices=sorted(BROWSERS),action="append",default=[],
                      help="this browser may be in front during this run, not fullscreen; all other checks stay")
     run.add_argument("--allow-normal-desktop",action="store_true",
-                     help="allow verified ordinary non-fullscreen foreground during owner-confirmed no-game desktop use")
+                     help="allow verified ordinary foreground, also maximized with its frame but not fullscreen, during owner-confirmed no-game desktop use")
     run.add_argument("--endpoint",default="http://127.0.0.1:11434")
     run.add_argument("--source-root",type=Path,default=Path(__file__).resolve().parents[1])
     run.add_argument("--seed-variants",type=int,choices=(1,3),default=1)
@@ -1158,11 +1037,12 @@ def write_review(answers,scores,review_format,rows,fields):
         writer.writerows([answer_id,*[""]*len(fields)] for answer_id,_ in rows)
 
 
-def write_results(out,results,expiries,status,reason,browser_allowed=False,normal_desktop_allowed=False,code=None,normal_churn_used=False,diagnostic=None):
+def write_results(out,results,expiries,status,reason,browser_allowed=False,normal_desktop_allowed=False,code=None,normal_churn_used=False,diagnostic=None,framed_maximize_used=False):
     data={"schema":1,"status":status,"aborted_reason":reason,
           "reason_code":None if status=="complete" else closed_reason(code),
           **({} if status=="complete" else {"transport_diagnostic":closed_diagnostic(diagnostic)}),"browser_allowed":browser_allowed,
           "normal_desktop_allowed":normal_desktop_allowed,"normal_churn_used":normal_churn_used,
+          "framed_maximize_used":framed_maximize_used is True,
           "completed_requests":len(results),"results":results,"natural_expiry":expiries,
           "note":"Synthetic responses only; no automatic winner. Review initial vs repeat and cold vs warm separately."}
     with (out/"results.json").open("x",encoding="utf-8") as f:json.dump(data,f,ensure_ascii=False,indent=2)
@@ -1199,7 +1079,7 @@ Nothing here is added up and no winner is chosen for you.
 """
 
 
-def write_production_results(out,report,jobs,results,expiries,status,reason,*,pins,browser_allowed=False,normal_desktop_allowed=False,salt=None,code=None,normal_churn_used=False,diagnostic=None):
+def write_production_results(out,report,jobs,results,expiries,status,reason,*,pins,browser_allowed=False,normal_desktop_allowed=False,salt=None,code=None,normal_churn_used=False,diagnostic=None,framed_maximize_used=False):
     """provenance/ says what each answer is, blind/ is all that a reviewer gets.
 
     answer_id can be worked out from the public source, so the blind ids and their
@@ -1225,7 +1105,7 @@ def write_production_results(out,report,jobs,results,expiries,status,reason,*,pi
           "completed_requests":len(results),"status":status,"aborted_reason":reason,
           "reason_code":None if complete else closed_reason(code),
           **({} if complete else {"transport_diagnostic":closed_diagnostic(diagnostic)}),"ready_for_review":complete,
-          "browser_allowed":browser_allowed,"normal_desktop_allowed":normal_desktop_allowed,"normal_churn_used":normal_churn_used,"seeds":report["seeds"],"model_digests":pins,
+          "browser_allowed":browser_allowed,"normal_desktop_allowed":normal_desktop_allowed,"normal_churn_used":normal_churn_used,"framed_maximize_used":framed_maximize_used is True,"seeds":report["seeds"],"model_digests":pins,
           "source_hashes":report["source_hashes"],"covenant_sha256":report["covenant_sha256"],
           "manifest_sha256":q.sha(q.canonical(report)),"blind_salt":salt,"natural_expiry":expiries,
           "cold_blind_ids":[r["blind_id"] for r in rows if r["cold_start"]],
@@ -1305,11 +1185,12 @@ def main(argv=None):
     except Exception:
         status="aborted";reason="unexpected evaluation failure; no retry"
     churn=getattr(probe,"normal_churn_used",False) is True
+    framed=getattr(probe,"framed_maximize_used",False) is True
     diagnostic=getattr(transport,"diagnostic",None)  # only written for an aborted run
     if production:
-        write_production_results(out,report,jobs,completed,expiries,status,reason,pins=pins,browser_allowed=bool(args.allow_browser),normal_desktop_allowed=args.allow_normal_desktop,code=code,normal_churn_used=churn,diagnostic=diagnostic)
+        write_production_results(out,report,jobs,completed,expiries,status,reason,pins=pins,browser_allowed=bool(args.allow_browser),normal_desktop_allowed=args.allow_normal_desktop,code=code,normal_churn_used=churn,diagnostic=diagnostic,framed_maximize_used=framed)
     else:
-        write_results(out,completed,expiries,status,reason,bool(args.allow_browser),args.allow_normal_desktop,code,churn,diagnostic)
+        write_results(out,completed,expiries,status,reason,bool(args.allow_browser),args.allow_normal_desktop,code,churn,diagnostic,framed)
     print(f"{status}: {len(completed)} synthetic requests. Results: {out}")
     return int(status!="complete")
 

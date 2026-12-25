@@ -17,12 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests"), str(ROOT / "tools")]
 import embedding_bench as bench  # noqa: E402
 import embedding_checkpoint as tool  # noqa: E402
+import test_desktop_policy as desk  # noqa: E402
 import test_embedding_transport as wires  # noqa: E402
 import test_mind_calls as calls  # noqa: E402
 from mind.memory import reflect, store  # noqa: E402
 from mind.retrieval import embedder, retriever  # noqa: E402
 from mindful.companion import actions, monologue, personality, self_model  # noqa: E402
-from mindful.memory import embedding_service as es, embedding_transport, mind_calls  # noqa: E402
+from mindful.core import desktop_policy, gpu  # noqa: E402
+from mindful.memory import embedding_service as es, embedding_transport, mind_calls, recall  # noqa: E402
 from mindful.memory.embedding_supervisor import DIMENSIONS, EmbeddingUnavailable, ReleaseAttempt, Response  # noqa: E402
 from mindful.perception.loop import PerceptionLoop  # noqa: E402
 
@@ -793,6 +795,120 @@ class SwitchTest(calls.Base):
             self.assertTrue(store.embed is retriever.embed is reflect.embed is real)
             self.assertIs(mind_calls.answered, mind_calls.nothing)
             self.assertTrue(hook.service._closed)
+
+
+class SessionTest(unittest.TestCase):
+    """start() with a session for the window in front. Everything it checks is made up."""
+
+    def setUp(self):
+        manifest = wires.make_manifest()
+
+        def real(text):
+            return [1.0]
+        self.world, self.fullscreen = World(), MagicMock(spec=gpu._fullscreen_foreground, return_value=None)
+        self.now, self.game, self.looks, self.real = 0.0, (), 0, real
+        launcher = MagicMock(return_value=self.world.launch)
+        for change in (patch.dict(os.environ, MINDFUL_EMBED_WORKER="1"), patch.object(es, "_active", None),
+                       patch("mind.core.config.get_config", return_value=MagicMock(embed_model=embedding_transport.wire.MODEL)),
+                       patch.object(recall, "_check_version"), patch.object(embedder, "_embedder_instance", None),
+                       *(patch.object(module, "embed", real) for module in (embedder, store, retriever, reflect)),
+                       patch.object(embedding_transport, "read_manifest", return_value=manifest),
+                       patch.object(embedding_transport, "snapshot", return_value="place"), patch.object(embedding_transport, "check_parity"),
+                       patch.object(embedding_transport, "Launcher", launcher), patch.object(gpu, "_fullscreen_foreground", self.fullscreen),
+                       patch.object(calls.corrections, "get", return_value=MagicMock(**{"changing._is_owned.return_value": False})),
+                       patch.object(es.EmbeddingService, "_start_watching")):
+            change.start()
+            self.addCleanup(change.stop)
+        self.addCleanup(es.stop)
+
+    def session(self):
+        from mindful.core import desktop_session
+        from types import SimpleNamespace
+        before = self.looks
+        value = desktop_session.grant(SimpleNamespace(look=self.look, clock=lambda: self.now), desk.WATCHED, lambda *_: True, 100.0)
+        self.looks = before  # separate grant preflight from start() no-probe assertion
+        return value
+
+    def look(self):
+        self.looks += 1
+        return desk.look(at=self.now, names=("ordinary.exe", *self.game))
+
+    def start(self, **kw):
+        with redirect_stdout(io.StringIO()) as said:
+            on = es.start(**kw)
+        return on, said.getvalue()
+
+    def test_the_default_stays_the_usual_look(self):
+        self.assertTrue(self.start()[0])
+        service = es._active.service
+        self.assertIs(service._game, self.fullscreen)
+        self.assertIsNone(service._prepare)
+        service.embed("abc")
+        self.fullscreen.assert_not_called()
+        self.assertTrue(service.look())
+        self.fullscreen.assert_called_once_with()
+        self.fullscreen.return_value = "private title"
+        self.assertFalse(service.look())
+
+    def test_only_a_session_that_is_going_on(self):
+        class Lookalike(desktop_policy.Retention):
+            pass
+        over, late = self.session(), self.session()
+        over.revoke()
+        late._clock = lambda: 5000.0
+        for wrong in (lambda: False, True, False, "session", MagicMock(), over, late, desktop_policy.Retention(self.look, desk.WATCHED),
+                      Lookalike(self.look, desk.WATCHED, desk.SAID, lambda: 0.0),
+                      desktop_policy.Retention(self.look, desk.WATCHED, desk.SAID, lambda: self.now),
+                      desktop_policy.Retention(self.look, desk.WATCHED, desktop_policy.Attestation(None, None, 0.0, 100.0), lambda: self.now)):
+            on, said = self.start(idle_retention=wrong)
+            self.assertFalse(on)
+            self.assertIn("isn't a session", said)
+            self.assertNotIn("rdinary", said)
+            self.assertIsNone(es._active)
+            self.assertTrue(store.embed is retriever.embed is reflect.embed is self.real)
+        embedding_transport.read_manifest.assert_not_called()
+
+    def test_every_other_condition_stays(self):
+        with patch.object(embedding_transport, "check_parity", side_effect=ValueError):
+            self.assertFalse(self.start(idle_retention=self.session())[0])
+        with patch.object(embedder, "_embedder_instance", object()):
+            self.assertFalse(self.start(idle_retention=self.session())[0])
+        with patch.dict(os.environ, MINDFUL_EMBED_WORKER="0"):
+            self.assertFalse(self.start(idle_retention=self.session())[0])
+        self.assertIsNone(es._active)
+        self.assertEqual((self.looks, self.world.workers), (0, []))
+
+    def test_it_is_used_for_idle_workers_only(self):
+        kept = self.session()
+        self.assertTrue(self.start(idle_retention=kept)[0])
+        service = es._active.service
+        self.assertIs(service._game, kept)
+        self.assertEqual((self.looks, self.world.workers), (0, []))         # switching it on looks at nothing
+        self.assertEqual(store.embed.__self__, es._active)
+        self.assertEqual(retriever.embed("abc"), list(vector(3)))
+        self.assertEqual(self.looks, 0)
+        self.assertTrue(service.look())
+        self.game = ("fictionalgame.exe",)
+        self.assertFalse(service.look())
+        self.assertEqual(retriever.embed("abcd"), list(vector(4)))          # a text is still not refused
+        self.assertEqual((len(self.world.workers), es._active.fallbacks), (2, 0))
+        self.game = ()
+        self.assertFalse(service.look())                                    # over for good
+        self.fullscreen.assert_not_called()
+
+    def test_what_runs_already_keeps_what_it_has(self):
+        self.assertTrue(self.start()[0])
+        before = es._active
+        for given in (self.session(), lambda: False):
+            self.assertFalse(self.start(idle_retention=given)[0])
+        self.assertTrue(self.start()[0])
+        self.assertIs(es._active, before)
+        self.assertIs(before.service._game, self.fullscreen)
+        es.stop()
+        kept = self.session()
+        self.assertTrue(self.start(idle_retention=kept)[0])
+        self.assertTrue(self.start(idle_retention=kept)[0])
+        self.assertFalse(self.start(idle_retention=self.session())[0])
 
 
 class WarmTest(calls.Base):

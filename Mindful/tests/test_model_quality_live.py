@@ -261,6 +261,163 @@ class NormalDesktopTest(unittest.TestCase):
         self.assertTrue(live.parser().parse_args([*base,"--allow-normal-desktop"]).allow_normal_desktop)
 
 
+SECOND=(1920,0,3840,1080)
+
+
+def maximized(**change):
+    """The reported window: maximized with its frame on a second monitor without a taskbar."""
+    usual={"hwnd":77,"pid":30,"started":3.0,"cls":"Chrome_WidgetWin_1","style":0x17CF0000,"show":3,"raw":(1912,-8,3848,1088),
+           "client":SECOND,"frame":SECOND,"monitor":SECOND,"work":SECOND,"dpi":96}
+    return live.geometry.WindowFrame(**{**usual,**change})
+
+
+class FramedMaximizeTest(unittest.TestCase):
+    """A window that covers its monitor only because it is maximized, in ordinary mode."""
+    WATCHED={"fictionalgame.exe"}
+    FRONT=live.Foreground("Chrome_WidgetWin_1","ordinary.exe",True,30,3.0,frame=maximized())
+
+    def look(self,fronts,inventory=None,normal=True,browsers=()):
+        """(state, code, whether it was recorded, looks at the foreground)."""
+        looks=[]
+        def foreground():
+            looks.append(1);return fronts[min(len(looks),len(fronts))-1]
+        inventory=programs(self.FRONT) if inventory is None else inventory
+        probe=live.WindowsProbe(self.WATCHED,live.ProbeInputs(foreground,lambda:inventory,*[None]*5),browsers,normal)
+        return probe.game_state(),probe.reason_code,probe.framed_maximize_used,len(looks)
+
+    def test_only_in_ordinary_mode(self):
+        front=self.FRONT;blocked=(True,"fullscreen",False,2)
+        self.assertEqual(self.look([front]),(False,None,True,2))
+        self.assertEqual(self.look([front],normal=False),blocked)
+        chrome=replace(front,name="chrome.exe")
+        self.assertEqual(self.look([chrome],programs(chrome),normal=False,browsers=["chrome.exe"]),blocked)
+        small=replace(front,fullscreen=False,frame=None)
+        self.assertEqual(self.look([small]),(False,None,False,2))  # nothing to record
+
+    def test_a_watched_game_anywhere_still_blocks(self):
+        front=self.FRONT;blocked=(True,"watched_game",False,2)
+        self.assertEqual(self.look([front],programs(front,also=["FictionalGame.exe"])),blocked)
+        self.assertEqual(self.look([front],live.Inventory(["ordinary.exe","FictionalGame.exe"],None)),blocked)
+        self.assertEqual(self.look([front,replace(front,stable=False,later="FictionalGame.exe")]),blocked)
+        game=replace(front,name="FictionalGame.exe")
+        self.assertEqual(self.look([game],programs(game)),blocked)
+
+    def test_true_fullscreen_and_uncertain_evidence_still_block(self):
+        front=self.FRONT
+        for frame in (None,"framed",maximized(style=0x96000000,raw=SECOND),maximized(style=0x16000000),maximized(show=1),maximized(raw=(1720,-200,4040,1280)),
+                      maximized(frame=None),maximized(dpi=0),maximized(pid=31),maximized(started=9.0),maximized(cls="Another")):
+            for normal in (True,False):
+                with self.subTest(normal=normal):
+                    self.assertEqual(self.look([replace(front,frame=frame)],normal=normal),(True,"fullscreen",False,2))
+        video=replace(front,name="chrome.exe",frame=None)  # F11, whatever is allowed
+        self.assertEqual(self.look([video],programs(video),browsers=["chrome.exe"]),(True,"fullscreen",False,2))
+
+    def test_any_change_around_the_inventory_blocks(self):
+        front=self.FRONT
+        for after in (None,replace(front,stable=False),replace(front,frame=None),replace(front,frame=maximized(hwnd=78)),
+                      replace(front,frame=maximized(raw=(1913,-7,3847,1087))),replace(front,frame=maximized(style=0x17CF0001)),
+                      replace(front,pid=31),replace(front,fullscreen=False,frame=None)):
+            for fronts in ([front,after],[after,front]):
+                with self.subTest(first=fronts[0] is front):
+                    self.assertEqual(self.look(fronts),(True,"fullscreen",False,2))
+
+    def test_the_inventory_still_has_to_agree(self):
+        front=self.FRONT;tries=live.INVENTORY_TRIES
+        self.assertEqual(self.look([front],live.Inventory(["ordinary.exe"],None)),(None,"incomplete_inventory",False,2*tries))
+        self.assertEqual(self.look([front],programs(replace(front,pid=31))),(None,"foreground_identity_mismatch",False,2*tries))
+        churn=lambda *rows:live.merge_inventory({30:"ordinary.exe",40:"old.exe"},[(30,"ordinary.exe",3.0),*rows],{30:"ordinary.exe"},normal_desktop=True)
+        self.assertEqual(self.look([front],churn()),(False,None,True,2))
+        self.assertEqual(self.look([front],churn((41,None,None))),(None,"incomplete_inventory",False,2*tries))
+
+    def test_the_resource_limits_stay(self):
+        front=self.FRONT
+        engines=lambda value:lambda:json.dumps([{"Name":"pid_1_gpu","UtilizationPercentage":value}])
+        good={"cpu":lambda:12,"ram":lambda:8192,"gpu":lambda:"5, 7000","engines":engines(2),"pid_name":lambda pid:"ordinary.exe"}
+        def gate(**change):
+            return live.Gate(live.WindowsProbe(self.WATCHED,live.ProbeInputs(lambda:front,lambda:programs(front),**{**good,**change}),normal_desktop=True))
+        self.assertIs(gate().check(),False)
+        def broken():raise OSError("private")
+        for change,code in (({"cpu":lambda:66},"cpu_over_limit"),({"ram":lambda:4000},"ram_below_limit"),({"gpu":lambda:"5, 1000"},"vram_below_limit"),
+                            ({"engines":engines(25)},"external_gpu_over_limit"),({"gpu":lambda:"40, 7000"},"gpu_not_idle"),
+                            ({"engines":lambda:"bad"},"gpu_attribution_unknown"),({"pid_name":lambda pid:None},"gpu_attribution_unknown"),
+                            ({"gpu":broken},"gpu_sample_unknown"),({"cpu":broken},"cpu_ram_sample_unknown")):
+            with self.subTest(code=code),self.assertRaises(live.Stop) as stop:gate(**change).check()
+            self.assertEqual(stop.exception.reason_code,code)
+
+    def native(self,change=(),calls=True,who=("ordinary.exe",3.0),**broken):
+        """read_foreground() of the reported window. change: (number of the reading, name, value)."""
+        w=vars(maximized());gui,api,process,extra=MagicMock(),MagicMock(),MagicMock(),MagicMock()
+        def turn(value,name):
+            seen=[]
+            def give(*_):
+                seen.append(1)
+                if name in broken:raise broken[name]
+                return next((v for n,which,v in change if which==name and n<=len(seen)),value)
+            return give
+        gui.GetForegroundWindow.side_effect=turn(77,"hwnd");gui.GetClassName.side_effect=turn(w["cls"],"cls")
+        gui.GetWindowRect.side_effect=turn(w["raw"],"raw");gui.GetWindowLong.side_effect=turn(w["style"]-2**32 if w["style"]>=2**31 else w["style"],"style")
+        gui.GetWindowPlacement.side_effect=turn((2,3,(-1,-1),(-1,-1),(0,0,800,600)),"show")
+        gui.GetClientRect.side_effect=turn((0,0,1920,1080),"client");gui.ClientToScreen.side_effect=lambda hwnd,at:(at[0]+1920,at[1])
+        api.GetMonitorInfo.side_effect=turn({"Monitor":SECOND,"Work":SECOND},"monitor")
+        process.GetWindowThreadProcessId.side_effect=turn((1,30),"pid")
+        extra.frame_bounds.side_effect=turn(SECOND,"frame");extra.dpi.side_effect=turn(96,"dpi")
+        found=live.read_foreground(gui,api,process,turn(who,"who"),OSError,extra if calls else None)
+        gui.GetWindowText.assert_not_called()
+        return found,gui,extra
+
+    def test_reading_the_reported_window(self):
+        found,_,extra=self.native()
+        self.assertEqual((found,vars(found.frame)),(self.FRONT,vars(maximized())))
+        self.assertEqual((extra.frame_bounds.call_count,extra.dpi.call_count),(2,2))
+        self.assertEqual(self.look([found]),(False,None,True,2))
+        self.assertNotIn("Chrome_WidgetWin_1",repr(found.frame))
+
+    def test_nothing_more_is_read_by_default_or_of_a_smaller_window(self):
+        strict,gui,_=self.native(calls=False)
+        self.assertEqual(strict,replace(self.FRONT,frame=None))
+        gui.GetWindowLong.assert_not_called();gui.GetWindowPlacement.assert_not_called()
+        small,gui,extra=self.native([(1,"raw",(2000,100,3000,900))])
+        self.assertEqual((small.fullscreen,small.frame),(False,None))
+        gui.GetWindowLong.assert_not_called();extra.frame_bounds.assert_not_called()
+
+    def test_a_reading_that_fails_or_changes_leaves_it_fullscreen(self):
+        for name in ("style","show","client","frame","dpi"):
+            with self.subTest(fails=name):
+                found=self.native(**{name:ValueError("private")})[0]
+                self.assertEqual((found.fullscreen,found.stable,found.frame),(True,True,None))
+        for change in ((2,"style",0x96000000),(2,"show",(0,1)),(2,"frame",(1921,1,3839,1079)),(2,"dpi",120),(3,"raw",(1913,-7,3847,1087)),
+                       (3,"cls","Another"),(3,"pid",(1,31)),(3,"monitor",{"Monitor":(0,0,1920,1080),"Work":(0,0,1920,1080)})):
+            with self.subTest(change=change[1]):
+                found=self.native([change])[0]
+                self.assertEqual((found.fullscreen,found.frame),(True,None))
+        for change in ((2,"who",("ordinary.exe",9.0)),(2,"hwnd",78)):
+            with self.subTest(change=change[1]):self.assertIs(self.native([change])[0].stable,False)
+
+    def test_malformed_raw_or_monitor_stays_blocked(self):
+        for change in ((1,"raw",(0,0,0,0)),(1,"monitor",{"Monitor":(0,0,0,1080),"Work":SECOND})):
+            with self.subTest(change=change[1]):
+                found=self.native([change])[0]
+                self.assertTrue(found.fullscreen)
+                self.assertFalse(found.stable)
+                self.assertIsNot(self.look([found])[0],False)
+
+    def test_the_two_calls_that_pywin32_lacks(self):
+        dwm,user=MagicMock(),MagicMock()
+        def answer(hwnd,what,ref,size):
+            self.assertEqual((hwnd,what,size),(77,9,16))
+            rect=ref._obj;rect.left,rect.top,rect.right,rect.bottom=-1920,0,0,1080
+            return 0
+        dwm.DwmGetWindowAttribute.side_effect=answer;user.GetDpiForWindow.return_value=120
+        calls=live.frame_calls(dwm,user)
+        self.assertEqual((calls.frame_bounds(77),calls.dpi(77)),((-1920,0,0,1080),120))
+        dwm.DwmGetWindowAttribute.side_effect=None;dwm.DwmGetWindowAttribute.return_value=-2147024890
+        with self.assertRaises(OSError):calls.frame_bounds(77)
+
+    def test_the_offline_builder_is_not_disturbed(self):
+        self.assertFalse(live.geometry.__name__.startswith("mindful"))
+        self.assertIs(live.load_geometry(),live.geometry)
+
+
 class InventoryTest(unittest.TestCase):
     NATIVE={0:"[System Process]",4:"System",8:"Memory Compression",20:"protected.exe",30:"chrome.exe"}
     ROWS=[(0,"System Idle Process",0.0),(4,"System",1.0),(8,"MemCompression",1.0),(20,None,None),(30,"chrome.exe",3.0)]

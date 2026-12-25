@@ -103,6 +103,36 @@ If it isn't the same, there is no vector: nothing new is stored, searching finds
 console says so once. That is on purpose. Vectors of two models in one database can't be
 told apart afterwards.
 
+### A session for one maximized window
+
+A window that is maximized on a monitor without a taskbar covers it completely, so the
+usual look for a game takes it for one, and no idle worker stays. For a controlled run the
+owner can vouch for exactly one such window. **Mindful itself never does this:** there is
+no setting, no saved profile and no way in over the network. Somebody has to call
+`desktop_session.grant()` and hand the result to `embedding_service.start(idle_retention=...)`.
+Without that everything is as described above.
+
+* It is about that window: its handle, class, shape and monitor, its process with starting
+  time, and the file that process runs (path, volume and file index, size, time of change).
+  The name of a program is never enough. All of it is read anew at every look, before and
+  after a list of everything that runs.
+* The owner says yes to it, for at most an hour. Then everything is read once more, and
+  nothing may differ.
+* A watched game anywhere, an incomplete list, a processor or memory that is too busy or
+  can't be read, another window in front, any other shape, or taking the word back ends
+  the worker at the next look. It also ends the session, **for good**: that the same window
+  comes back changes nothing. From then on every idle worker is ended at the next look,
+  until the worker is switched off and on again.
+* The limits can be made stricter, never wider. The controlled run uses 40% and 6 GiB.
+* It only decides whether an idle worker stays. It starts none, refuses no text, and the
+  idle time of a minute, erasing, closing and quarantine go on as before.
+* Reading takes a moment, so the watcher does it without holding the service's lock. Only
+  while there is a worker, every 2 seconds as before.
+* It is all in memory. No name, path, PID or title is printed or saved.
+
+Tested with made-up values only. How long one look takes on a real PC, and whether it ever
+finds the maximized window it was made for, isn't known yet.
+
 ### While it is off
 
 Then MIND loads its model at the first vector it needs, and by itself it would do so

@@ -624,6 +624,19 @@ class CommandTest(Base):
                 self.assertEqual(data["normal_churn_used"],enabled)
                 self.assertEqual((out/"blind").exists(),enabled)
 
+    def test_framed_maximize_is_recorded_only_in_ordinary_mode_smoke(self):
+        front=fakes.FramedMaximizeTest.FRONT
+        for enabled,seen in ((False,front),(True,front),(True,replace(front,frame=None))):
+            with self.subTest(enabled=enabled,evidence=seen.frame is not None):
+                flags=["--pilot-size","smoke"] + (["--allow-normal-desktop"] if enabled else [])
+                code,out,data,requests,said=self.trial(flags,foreground=seen)
+                passed=enabled and seen is front
+                self.assertEqual((code,data["completed_requests"],requests),(0,8,8) if passed else (1,0,0))
+                self.assertIs(data["framed_maximize_used"],passed)
+                self.assertEqual(data["reason_code"],None if passed else "fullscreen")
+                saved=(out/"provenance"/"results.json").read_text(encoding="utf-8")
+                for private in ("ordinary.exe","Chrome_WidgetWin_1"):self.assertNotIn(private,saved+said)
+
     def test_a_broken_answer_ends_the_run_without_a_retry(self):
         code,out,data,requests,_=self.trial(["--pilot-size","smoke"],broken_at=3)
         self.assertEqual((code,data["status"],data["completed_requests"],requests),(1,"aborted",2,3))
