@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-25: Persistent chapters, private planning, and optional embedding worker
+
+- Add permanent companion chapters and six bounded evidence categories, preserving the existing lineage, species, stage and permission gates. Owner choices, confirmed corrections and completed interactions can earn long-term eligibility. No real desktop action is unlocked by chapter alone. The growth panel supports a fictional nest and private project planning, with owner review, text-safe rendering and no extra polling.
+- Connect owner-chosen reply tone and length, show and review the current self-description, and bound retained text/history. Clear affected derived self-description, revision and diary content during erasure under the documented policy; preferences and backups retain documented limitations. Fresh start recognizes the new tables and preserves its confirmation and schema guards. The local erasure preview counts matching projects without exposing text or writing to them.
+- Reduce avoidable inference and numeric mask overhead; add an independently invoked passive resource sampler. Existing visual behavior is tested with numeric mask parity and UI contracts, not actual desktop acceptance.
+- Add an optional isolated embedding worker, supervisor, Windows process transport, checkpoint and synthetic parity tooling. Off by default. Stale or cancelled requests are terminal at integration boundaries. A real model identity, vector parity, historical provenance, live-process memory and multiprocess invalidation are not established. No real model, download or application restart was performed for this release. Device-specific checkpoint and parity manifests are not distributed.
+- Isolated public checkout regression: 1,191 Python tests passed, one platform-specific skip; 139 focused planning, derived-data and erasure checks passed. All JavaScript contracts passed, including chapter UI, body cadence, 716-mask parity, 30 mock-nest tests, avatar, shape and keyboard focus checks. The optional embedding worker was tested only with fake subprocesses, not a real model. No private data, device manifests, raw reports or bundled MIND changes are included.
+
+More: [progression](Mindful/docs/progression.md), [embedding supervisor](Mindful/docs/embedding_supervisor.md), [passive sampler](Mindful/docs/passive_app_sample.md).
+
 ## 2026-12-24: Reduce passive startup memory and strengthen resource gates
 
 - Probe optional microphone packages without importing their native or ML dependency graphs until needed; retain explicit capability, import status, failure and retry semantics. The ten microphone checks are mock-only, without activating the recorder or transcription.

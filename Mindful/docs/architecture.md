@@ -106,7 +106,7 @@ The `MINDBridge` class wraps MIND's modules and provides a clean interface. It:
 
 **Owner corrections** (`mindful/memory/corrections.py`): the owner can mark something as wrong in the growth panel, and optionally say what is right. The rule is stored in Mindful's own database and applied to every read in the bridge, so it also covers beliefs MIND writes later, and holds after a restart. The right version is added to the chat prompt (at most 8), and the current chat summary is thrown away. Matching memories are also set to `ARCHIVED` in MIND, when they are stored and before and after every reflection, so that reflection cannot learn from them; undoing a correction brings them back (see "Memory benchmark"). Matching is on words: a paraphrase can slip through.
 
-**Erasing.** "Erase for good" next to a correction lists the exact memories, and deletes them after a second click, with their embeddings, links and the wrong text itself. A running reflection is stopped first, and a model answer that was asked for before the change is not stored, so the fact cannot be written back. This holds for reflection, chat replies, the memory judgment after a reply, the chat summary, private thoughts, the self-description, the name it proposes and its words on waking. Remarks waiting in the event queue carry the revision as `_revision` and are checked just before they are shown (`_still_right` in `api/app.py`). The check is `Corrections.unchanged_since(revision)`; anything new that stores a model answer based on memories has to use it too. A chat exchange dropped this way stays visible in the window, but the companion does not remember it. The files are then rebuilt so that no old text stays in unused parts. Not covered: paraphrases, the companion's self-description and diary, and backup folders. `Fresh start.bat` (with Mindful closed) empties recognized app-owned memory tables, keeping either the companion or only your settings and permissions. It previews exact standard database and generated suggestions-log paths and requires typing `ERASE`; custom paths, links, unknown schemas, and changed targets are refused.
+**Erasing.** "Erase for good" next to a correction lists the exact memories, and deletes them after a second click, with their embeddings, links and the wrong text itself. A running reflection is stopped first, and a model answer that was asked for before the change is not stored, so the fact cannot be written back. This holds for reflection, chat replies, the memory judgment after a reply, the chat summary, private thoughts, the self-description, the name it proposes and its words on waking. Remarks waiting in the event queue carry the revision as `_revision` and are checked just before they are shown (`_still_right` in `api/app.py`). The check is `Corrections.unchanged_since(revision)`; anything new that stores a model answer based on memories has to use it too. A chat exchange dropped this way stays visible in the window, but the companion does not remember it. The files are then rebuilt so that no old text stays in unused parts. What was made of an erased memory goes with it as far as that can be told (`memory/derived.py`, see `progression.md`). Not covered: paraphrases elsewhere, and backup folders. `Fresh start.bat` (with Mindful closed) empties recognized app-owned memory tables, keeping either the companion or only your settings and permissions. It previews exact standard database and generated suggestions-log paths and requires typing `ERASE`; custom paths, links, unknown schemas, and changed targets are refused.
 
 Memory storage uses MIND's `save_memory(db_path, candidate, session_id)` directly. Retrieval by meaning gives what MIND's `retrieve(db_path, query, top_k)` gives (sentence-transformers for the vectors, cosine similarity for the order), calculated by Mindful's own `recall.py`; see "Searching".
 
@@ -130,9 +130,9 @@ While Mindful runs, `mindful/memory/mind_calls.py` sends MIND's model calls thro
 
 Still open: words already streamed to the chat window are not taken back; an emergence event already in the queue, and a proposed name already saved, are not withdrawn; corrections are not applied to the diary.
 
-### Learned preferences (built, not connected)
+### Learned preferences (built, only the owner's own choices connected)
 
-`mindful/memory/preferences.py` decides, without a model, what the companion may conclude about how its owner likes things. **Nothing in Mindful uses it yet.** It has its own tables in `data/mindful.db`, created only when a `Preferences` object is made; a fresh start empties them.
+`mindful/memory/preferences.py` decides, without a model, what the companion may conclude about how its owner likes things. **Only one part is in use:** the owner chooses the reply length and tone in the growth panel (`state_style`, `GET` and `POST /api/style`), and the chat prompt gets one sentence for it (`stated_style`). Nothing is observed, learned or asked, and consent stays off. Erasing doesn't reach this module yet. That is safe while there is no evidence in it, and has to be done before step 4 below. It has its own tables in `data/mindful.db`, created only when a `Preferences` object is made; a fresh start empties them.
 
 - **What it can hold.** Subjects (`reply_length`, `tone`, `speaking_up`, `good_moment`), values and contexts (activity, part of the day) come from fixed lists. Free text, sensitive facts, app names, window titles and permissions cannot be stored. Event and activity keys are stored as hashes; a key that can be guessed can still be recognised, so callers use row numbers or random ids, never text.
 - **Evidence.** Only the owner's own words (with the memory id), the owner's actions, and measured PC signals count. One continuous activity counts once, for as long as something in it still supports it, and the same event never counts twice. Activities that point both ways count for nothing. What is seen in one context never counts for another, or in general.
@@ -216,7 +216,7 @@ Verify: `.venv\Scripts\python.exe -B -m pytest tests/test_preferences.py -p no:c
 
 ### Erasing that survives a crash
 
-Memories are in MIND's database, and corrections, evidence and preferences in Mindful's. No transaction covers both, so a crash halfway through "erase for good" could leave the rest undone without anyone noticing. `mindful/memory/erasure.py` therefore writes the intention down first. Mindful erases only through this journal. Learned preferences are not connected to it yet.
+Memories are in MIND's database, and corrections, evidence and preferences in Mindful's. No transaction covers both, so a crash halfway through "erase for good" could leave the rest undone without anyone noticing. `mindful/memory/erasure.py` therefore writes the intention down first. Mindful erases only through this journal. The evidence for its chapters is dropped in step 1 (see `progression.md`). Learned preferences are not connected to it yet.
 
 | Step | Where | After a crash here |
 |------|-------|--------------------|
@@ -249,8 +249,8 @@ How Mindful uses it:
 - **Setting aside.** `apply_corrections()` never brings back a memory the journal holds, also not after an undo. If the journal can't be read, it brings nothing back, but goes on hiding.
 - **Reflection** only runs when `recover()` and, inside `mind_calls.reflecting()`, `memory_condition()` say `clear`. Otherwise it is tried again later.
 - **The last moment of a reflection.** The model has answered and MIND is about to write. MIND's own `with conn:` block now takes `Corrections.changing` first (`mind_calls._Writes`). So a write is either finished before the owner's change, which then finds it, or it is refused. MIND's files are not changed; its connection function is replaced while Mindful runs. Each such write also asks the journal, for what another process did or when it can't be read any more.
-- **The database a reflection writes in** (verified). Each such write first begins its transaction and looks, with the same connection, whether the newest memory from the start of the reflection is there, with the same first session. If not, nothing is written and the reflection counts as incomplete, but not as failed.
-- **What goes into a summary** (Y6, verified). `mind_calls` gives MIND only the companion's own observations, notes and guesses to group. The owner's words, fed texts and anything of doubtful origin stay as they are. See Y6 in `memory_longevity.md`.
+- **The database a reflection writes in** (built, not yet run). Each such write first begins its transaction and looks, with the same connection, whether the newest memory from the start of the reflection is there, with the same first session. If not, nothing is written and the reflection counts as incomplete, but not as failed.
+- **What goes into a summary** (Y6, built, not yet run). `mind_calls` gives MIND only the companion's own observations, notes and guesses to group. The owner's words, fed texts and anything of doubtful origin stay as they are. See Y6 in `memory_longevity.md`.
 - **A failed `recover()`** drops the journal object, so no read goes by what was known before. The next read looks again, and gives nothing until that works.
 - **Chat while the journal can't be read** goes on with only the owner's last message: no memories, no self-description, no earlier chat or summary. Nothing of those is thrown away. Other texts it makes by itself get no memories.
 - **The self-description** is only revised during sleep when the journal says `clear`, both before the model is asked and before the result is kept. Otherwise it stays as it is until the next deep sleep.
@@ -306,7 +306,7 @@ The last step, and what was learned from an erased memory:
 | D16 | another database is there when it is time to clean, or MIND's file stays in use | `test_only_its_own_database_is_cleaned`, `test_our_own_file_is_not_rebuilt_each_time`, `test_cleaning_only_its_own_database` |
 | D17 | undone before closing or during cleaning, and cleaned again | `test_undone_and_then_cleaned_later`, `test_undone_while_it_is_cleaned_again` |
 
-`Fresh start.bat` clears the recognized app-owned tables, including the marks, only after path and schema validation and explicit confirmation. Unknown tables make the reset refuse to proceed. The lock file `mindful.db.erasing` holds no data.
+`Fresh start.bat` clears the recognized app-owned tables, including the marks, only after path and schema validation and explicit confirmation. Unknown tables, an erasure journal with a table missing, and other columns than expected in the journal, `reflection_progress` or `companion_progression` make the reset refuse to proceed. An erasure that was not finished goes with the rest; if MIND's database was not there during the reset, it is not erased later either. The lock file `mindful.db.erasing` holds no data.
 
 Limits:
 
@@ -501,8 +501,10 @@ Verify: `.venv\Scripts\python.exe -B -m pytest tests/test_gaming.py -p no:cachep
 The `CompanionState` class manages Mindful's own SQLite database (`data/mindful.db`), which is separate from MIND's database. It stores:
 
 - `companion_state` (singleton row): species, name, hatch date, fatigue, mood, is_hatched, session_count
-- `session_log`: one row per Mindful session (start time, end time, memory count)
+- `session_log`: one row per Mindful session (start time, end time, memory count), the newest 1000. Histories that keep only their newest rows are listed in `core/bounded.py`
 - `hatch_profile`: accumulated species scores from each session's memory analysis
+- `companion_progression` (singleton row): the chapters after adolescence, see `progression.md`. Conversations and five kinds of owner decisions count for them, XP doesn't
+- `nest_plan` (one row) and `projects` (at most 12): what the owner plans in the growth panel, see `progression.md`
 
 State is loaded on startup and written through the class methods. The state file persists across sessions.
 

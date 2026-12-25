@@ -93,9 +93,10 @@ Two guarantees:
   re-injected above it on every prompt, and every proposed change is screened by
   `alignment.validate_self_text`. The being can shape its personality; it cannot
   edit its conscience.
-- Every revision is **diffed and logged** (`self_model_revisions` table) and
-  surfaced to you (`/api/selfmodel`, the Growth panel). Nothing about the self
-  changes silently.
+- Every revision is **diffed and logged** (`self_model_revisions` table, the last
+  30 rows in `/api/selfmodel`). The Growth panel shows the present description and
+  which parts changed last, and lets you keep that or start it over. "Erase for
+  good" empties the words in the log, because they may quote what was erased.
 
 ---
 
