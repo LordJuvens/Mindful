@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-25: Reduce exact silhouette mask readback work
+
+- Keep the existing full-size canvas drawing, predictive lead, native shape and hit testing, alpha threshold, update cadence and recovery. Crop only the readback to conservative transformed geometry, stroke, sweep and UI bounds. Unknown, changed CSS path geometry, malformed bounds, empty or large crops and read failures retain the exact full readback path.
+- Four paired headless Chromium synthetic passes returned identical rectangle lists in all 7,200 cases across 56 avatar forms, eight poses, four scales, motion, clipping, UI, malformed geometry and readback failure. Each pass read 1,795,399,200 vs 549,751,660 bytes (69.38% less); median paired paint/read/scan total wall time was 4,378.6 vs 3,534.75 ms (19.27% lower). These are synthetic browser measurements, not live renderer CPU, FPS, resource use or a confirmed flicker fix. Prediction and actual desktop composition remain unchanged.
+- Include the source-only probe generator in tools/shape_canvas_probe.js. Pass a reviewed exact baseline Mindful root from commit 1f5ba4d2ee0428f992880e42340ad58736aa7ca2, the candidate Mindful root and a disposable output HTML path, then run that fixture in an offline disposable headless Chromium profile. Only public source is needed; no private data, browser profiles or raw reports are shipped.
+- Independent review, 1,418 Python tests with one platform-specific skip, all six JavaScript suites including 716 exact mask comparisons and 30 mock-nest checks, and probe syntax verification passed. No live app restart, model call or desktop interaction was performed.
 ## 2026-12-25: Avoid redundant periodic Windows backdrop updates
 
 - Keep the existing initial, recreated-window and unknown-state backdrop recovery. For a known window's periodic check, skip rewriting the backdrop only when Windows confirms it is already disabled; failed, unsupported or different values preserve the restore operation. Recheck the window binding after the query. No silhouette, lead, click-through or transparency changes.
