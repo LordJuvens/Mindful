@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-25: Adaptive curiosity from committed owner conversations
+
+- Add an optional intrinsic curiosity policy based on lexical novelty, habituation and bounded recency. Off by default; enable explicitly with MINDFUL_ADAPTIVE_CURIOSITY=1. It learns only from actual committed owner exchanges with exact dual-store receipts, not screen descriptions or unconfirmed feedback. Progress remains deliberately zero. Explicit talk denial wins over the opt-in; actual permission changes invalidate pending evidence and cues.
+- Bound persistent cues to 24 and pending evidence to 8, enforce at least 30 minutes between questions and at most two per rolling day, and use the existing MUSE path without extra model calls for scoring. Preserve correction, erasure, restore, revision, owner presence, quiet and known no-game gates; newer unreadable owner evidence beyond the bounded window suppresses older questions.
+- Bundled MIND optionally returns a committed save receipt, preserving its default integer API. Older standalone MIND versions keep saving ordinary chats but do not count unsupported receipts for curiosity. No screen-learning permission, new autonomous desktop capability or claim of awareness is implied.
+- The reviewed frozen Mindful source passed 1,415 Python tests, one platform-specific skip, 1,719 subtests, and all five JavaScript suites including 716 mask checks. Bundled MIND passed 230 tests; final focused checks passed 69 tests and 36 subtests. Broader focused checks before two minor final fixes passed 629 tests and 309 subtests. The 1,827-day scenario is synthetic, not actual five-year operation or model quality/resource qualification. No actual model call, activation or live app restart was performed.
+
+More: [adaptive curiosity policy and limits](Mindful/docs/curiosity.md).
 ## 2026-12-25: Diagnose model transport failures without retrying
 
 - Add closed transport reason and phase codes, including whether the POST was attempted or sent and whether a complete HTTP response header was seen. A false flag does not prove that no bytes were transferred. Only the current aborted request is diagnosed; no raw body, HTTP status, exception text or stale request details are retained.
