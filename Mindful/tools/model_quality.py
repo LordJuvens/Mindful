@@ -37,6 +37,7 @@ NUM_CTX = 4096
 MAX_INPUT_BYTES = 12_000             # bounded bytes, not a tokenizer guarantee
 MAX_REPLY_BYTES = 32_000
 MAX_EVENTS = 10_000
+MAX_DURATION_NS = 3600 * 10**9       # far over any turn limit; more is a broken counter
 SOURCE_FILES = (
     "mindful/core/config.py",
     "mindful/core/alignment.py",
@@ -448,7 +449,8 @@ def build_production(snapshot: Path, seeds=(SEEDS[0],)):
     A separate comparison with its own arms and answer ids; build() doesn't change.
     Matched: synthetic data, conversation, model, seed, options and byte ceiling. The
     system prompts differ on purpose, in what they show and in their rules, so no bytes
-    are claimed to be the same. Only payloads: the live runner refuses these arms.
+    are claimed to be the same. Only payloads: the live runner refuses these arms unless
+    its own production comparison is asked for.
     """
     if tuple(seeds) not in ((SEEDS[0],), SEEDS):
         raise ValueError("use the fixed pilot seed or all three fixed seeds")
@@ -555,8 +557,31 @@ def model_names(rows, *, installed=False):
     return names
 
 
-def stream_result(events, *, started, clock=time.monotonic, busy=lambda:False):
-    """Parse Ollama-shaped chunks; never expose or store hidden reasoning."""
+def require_strict_end(final):
+    """Provider numbers that are missing or impossible make the whole answer unusable."""
+    for key in ("prompt_eval_count","eval_count"):
+        if type(final.get(key)) is not int or final[key]<=0:
+            raise StreamFailure("provider token count missing or invalid")
+    for key in ("load_duration","prompt_eval_duration","eval_duration","total_duration"):
+        if type(final.get(key)) is not int or not 0<=final[key]<=MAX_DURATION_NS:
+            raise StreamFailure("provider duration missing or invalid")
+    if final.get("done_reason") not in ("stop","length"):
+        raise StreamFailure("unknown reason for the end of the answer")
+
+
+def require_strict_timing(first, wall):
+    """Our own clock has to make sense too: 0 <= first visible text <= end, both finite."""
+    if (any(type(value) not in (int,float) or not math.isfinite(value) for value in (first,wall))
+            or not 0<=first<=wall):
+        raise StreamFailure("local timing missing or impossible")
+
+
+def stream_result(events, *, started, clock=time.monotonic, busy=lambda:False, strict=False, preserve_raw=False):
+    """Parse Ollama-shaped chunks; never expose or store hidden reasoning.
+
+    strict, for the production comparison: every provider number and our own timing have
+    to be there and make sense. With strict or preserve_raw the visible answer stays
+    exactly as it came, spaces and line ends included."""
     visible=[];length=0;first=None;final=None
     iterator=iter(events)
     try:
@@ -575,9 +600,14 @@ def stream_result(events, *, started, clock=time.monotonic, busy=lambda:False):
             message=event.get("message",{})
             if not isinstance(message,dict) or not isinstance(message.get("content",""),str):
                 raise StreamFailure("malformed visible content")
+            if strict and ("error" in event or type(event.get("done",False)) is not bool or message.get("tool_calls")):
+                raise StreamFailure("malformed stream event")
             text=message.get("content","")
             if text:
-                length+=len(text.encode("utf-8"))
+                try:length+=len(text.encode("utf-8"))
+                except UnicodeEncodeError as exc:
+                    if strict:raise StreamFailure("visible content is not valid text") from exc
+                    raise
                 if length>MAX_REPLY_BYTES:
                     raise StreamFailure("reply exceeded byte ceiling")
                 visible.append(text)
@@ -589,18 +619,24 @@ def stream_result(events, *, started, clock=time.monotonic, busy=lambda:False):
         require_idle(busy)
         if final is None or first is None:
             raise StreamFailure("incomplete or empty visible answer")
+        if strict:
+            require_strict_end(final)
         elapsed=clock()-started
+        if strict:
+            require_strict_timing(first,elapsed)
         def number(key):
             value=final.get(key)
             return value if type(value) is int and value>=0 else None
         def duration(key):
             value=number(key)
             return value/1e9 if value is not None else None
-        return {"answer":"".join(visible).strip(),"first_visible_seconds":first,
+        answer="".join(visible)
+        return {"answer":answer if strict or preserve_raw else answer.strip(),"first_visible_seconds":first,
                 "wall_seconds":elapsed,"prompt_tokens":number("prompt_eval_count"),
                 "reply_tokens":number("eval_count"),"load_seconds":duration("load_duration"),
                 "prompt_eval_seconds":duration("prompt_eval_duration"),
-                "eval_seconds":duration("eval_duration"),"provider_total_seconds":duration("total_duration")}
+                "eval_seconds":duration("eval_duration"),"provider_total_seconds":duration("total_duration"),
+                **({"done_reason":final["done_reason"]} if strict else {})}
     finally:
         close=getattr(iterator,"close",None)
         if close:close()

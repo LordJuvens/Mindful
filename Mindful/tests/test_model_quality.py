@@ -11,9 +11,15 @@ import unittest
 from contextlib import redirect_stdout
 from functools import wraps
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"tools"))
 import model_quality as q
+
+def environment():
+    """All of it, but for the one variable that pytest itself changes for every test and phase."""
+    return {k:v for k,v in os.environ.items() if k!="PYTEST_CURRENT_TEST"}
+
 
 def isolated_test(method):
     """In a combined test process, execute this build test in a clean child."""
@@ -47,7 +53,7 @@ class TestBuild(unittest.TestCase):
             q.snapshot_sources(Path(__file__).resolve().parents[1],cls.snapshot)
         cls.direct=not any(n=="mindful" or n.startswith("mindful.") for n in sys.modules)
         if cls.direct:
-            cls.before_env=dict(os.environ)
+            cls.before_env=environment()
             cls.report=q.build(cls.snapshot)
             cls.jobs=cls.report["jobs"]
 
@@ -146,7 +152,19 @@ class TestBuild(unittest.TestCase):
         self.assertEqual(self.report["model_calls"],0)
         self.assertEqual(self.report["audit_refusals"],0)
         self.assertFalse(any(n=="mindful" or n.startswith("mindful.") for n in sys.modules))
-        self.assertEqual(dict(os.environ),self.before_env)
+        self.assertEqual(environment(),self.before_env)
+
+    @isolated_test
+    def test_builder_restores_the_whole_environment(self):
+        with patch.dict(os.environ,{"PYTEST_CURRENT_TEST":"first (setup)","MODEL_QUALITY_FICTIONAL":"kept"}):
+            exact=dict(os.environ);compared=environment()
+            q.build(self.snapshot)
+            self.assertEqual(dict(os.environ),exact)  # nothing is left out here, the runner's variable included
+            os.environ["PYTEST_CURRENT_TEST"]="second (call)"
+            self.assertEqual(environment(),compared)
+            for name in ("PYTEST_CURRENT_TEST_2","PYTEST_VERSION_FICTIONAL","MODEL_QUALITY_FICTIONAL"):
+                with self.subTest(name=name),patch.dict(os.environ,{name:"changed"}):
+                    self.assertNotEqual(environment(),compared)
 
     @isolated_test
     def test_deterministic_pilot_and_three_seed_expansion(self):
@@ -302,6 +320,13 @@ class TestTransport(unittest.TestCase):
                                   load_duration="100")],started=0,clock=lambda:1)
         for name in ("prompt_tokens","reply_tokens","load_seconds","provider_total_seconds"):
             self.assertIsNone(r[name])
+
+    def test_raw_answer_only_when_asked_for(self):
+        raw=" \r\n=1+1,\t\"x\" \r\n"
+        def read(**options):
+            return q.stream_result([packet(raw[:4],done=False),packet(raw[4:],done=True)],started=0,clock=lambda:1,**options)
+        self.assertEqual(read()["answer"],raw.strip())
+        self.assertEqual(read(preserve_raw=True),{**read(),"answer":raw})  # missing metrics are still allowed
 
     def test_reject_incomplete_error_malformed_and_oversized_streams(self):
         cases=[

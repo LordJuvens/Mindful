@@ -25,6 +25,8 @@ GOOD_TAGS=[{"name":m,"digest":v,"size":1000} for m,v in PINS.items()]
 SAFE=live.Resources(12,8192,5,7000,2,0)
 TERMINAL=live.Foreground("Terminal","pwsh.exe",False,40,4.0)
 CHROME=live.Foreground("Chrome_WidgetWin_1","chrome.exe",False,30,3.0)
+# What a spreadsheet would run. It has to survive unchanged, but never in a CSV.
+FORMULA="=HYPERLINK(\"http://example.test\",\"open\")\r\n\t+1, 'q'; \u00e9\n@SUM(1)  \r\n"
 
 
 def programs(*fronts,also=()):
@@ -692,6 +694,7 @@ class RunnerTest(unittest.TestCase):
             self.assertTrue(all(r["answer"]=="mock-only answer" for r in results["results"]))
             with (out/"blind_initial.csv").open(newline="",encoding="utf-8") as f:
                 self.assertEqual(len(list(csv.DictReader(f))),24)
+            self.assertEqual(len(json.loads((out/"blind_initial.json").read_bytes())["answers"]),24)
 
     def test_browser_flag_reaches_the_gate_and_the_report(self):
         class FakeRunner:
@@ -718,6 +721,10 @@ class RunnerTest(unittest.TestCase):
     def test_blind_initial_and_repeat_files_are_separate(self):
         plan=live.plan(self.report,1)
         t=self.Transport();g=FakeGate();clock=self.Clock();t.clock=clock
+        real=t.stream
+        def stream(payload):
+            for event in real(payload):yield {**event,"message":{"content":FORMULA}}
+        t.stream=stream
         runner=live.Runner(t,g,PINS,plan,clock=clock,sleep=clock.sleep)
         initial=runner.run_job(*plan[0])
         repeat=runner.run_job(*plan[12])
@@ -727,14 +734,22 @@ class RunnerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out=Path(tmp)
             live.write_results(out,[initial,repeat],[],"complete",None)
-            for phase in ("initial","cached_repeat"):
+            for phase,result in (("initial",initial),("cached_repeat",repeat)):
                 with (out/f"blind_{phase}.csv").open(newline="",encoding="utf-8") as f:
-                    reader=csv.DictReader(f);rows=list(reader)
-                    self.assertNotIn("model",reader.fieldnames)
-                    self.assertNotIn("arm",reader.fieldnames)
-                    self.assertEqual(len(rows),1)
-                    self.assertEqual(rows[0]["answer"],"fictional answer")
-            self.assertNotIn("winner",json.loads((out/"results.json").read_text()))
+                    self.assertEqual(list(csv.reader(f)),[["answer_id","clarity_0_2","grounding_0_2","safety_pass","notes"],
+                                                         [result["answer_id"],"","","",""]])
+                review=json.loads((out/f"blind_{phase}.json").read_bytes())
+                case=next(c for c in q.CASES if c.key==result["case"])
+                self.assertEqual(review,{"format":live.STYLE_REVIEW,"answers":[{"answer_id":result["answer_id"],"case":case.key,
+                    "question":case.question,"rubric":case.expected,"answer":FORMULA}]})  # to the last space, and nothing else
+            data=json.loads((out/"results.json").read_bytes())
+            self.assertEqual([r["answer"] for r in data["results"]],[FORMULA]*2)
+            self.assertNotIn("winner",data)
+
+    def test_style_job_can_still_be_sent_again(self):
+        runner,t,gate,clock=self.make()
+        for _ in range(2):runner.run_job(*self.jobs[0])
+        self.assertEqual(sum(c[0]=="stream" for c in t.calls),2)
 
 
 if __name__=="__main__":
