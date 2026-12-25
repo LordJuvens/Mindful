@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-25: Embedding release diagnostics and guarded desktop evaluation
+
+- Add constructor-only, opt-in embedding release diagnostics. The bounded in-memory ring retains the latest 32 reason, idle-age and confirmation records; it is disabled by default, with no extra clock or native callback when disabled. This does not establish the cause of the earlier observed premature worker release.
+- Add an explicit, default-off normal-desktop evaluation option. It relaxes only the foreground allowlist, requiring known stable native foreground identity, complete process inventory, no watched game and no fullscreen window. All CPU, RAM, GPU, deadline and existing exclusive-client safeguards remain. Unlisted nonfullscreen games can look like ordinary applications, so immediate owner authorization and no-game confirmation remain necessary. Fixed sanitized abort reason codes do not change retries or probe frequency.
+- A prior separately authorized real smoke preflight passed, then the run stopped safely before any completed replies; actual request dispatch is unknown. No blinded scoring or actual model quality claim is possible. No new model or metadata call was made for this release.
+- The independently reviewed frozen source passed 1,326 Python tests, one platform-specific skip, 1,631 subtests and all five JavaScript suites, including 716 mask checks. Focused checks passed 252 tests and 457 subtests. No warning in this full regression. No private data, raw benchmark logs or production settings are distributed.
+
+More: [evaluation safeguards](Mindful/docs/model_quality_live.md).
 ## 2026-12-25: Reproducible, opt-in conversational model evaluation
 
 - Add an optional comparison of the current production chat prompts against the frozen legacy prompts, with fixed smoke (8), standard (24) and full (72) request counts. The existing style comparison remains the default. These compare synthetic prompts, not actual owner memories.

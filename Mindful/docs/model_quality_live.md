@@ -20,15 +20,46 @@ By default, conservatively allow only a known desktop shell or ordinary terminal
 
 ### A browser in front
 
-By default a browser in front stops the run. For one run the owner can allow named browsers with --allow-browser chrome.exe, msedge.exe or firefox.exe, repeated for more than one. Other programs can't be allowed, and ChatGPT is deliberately not on the list. The program name and window class both have to fit. Whatever is in front, exactly that process, by PID, starting time and name, has to be in the process inventory and still be in front afterwards. The desktop and taskbar only count as such when they belong to explorer.exe. No title, tab or content is read. Everything else stays: the exclusive Ollama confirmation, watched games anywhere, and all CPU, RAM, VRAM and GPU limits. results.json records browser_allowed, because such a run is not directly comparable with one on an otherwise quiet PC.
+By default a browser in front stops the run. For one run the owner can allow named browsers with --allow-browser chrome.exe, msedge.exe or firefox.exe, repeated for more than one. The browser flag only accepts those three named browsers. An ordinary desktop test is a separate explicit opt-in below. The program name and window class both have to fit. Whatever is in front, exactly that process, by PID, starting time and name, has to be in the process inventory and still be in front afterwards. The desktop and taskbar only count as such when they belong to explorer.exe. No title, tab or content is read. Everything else stays: the exclusive Ollama confirmation, watched games anywhere, and all CPU, RAM, VRAM and GPU limits. results.json records browser_allowed, because such a run is not directly comparable with one on an otherwise quiet PC.
 
 A fullscreen browser always stops the run and there is no option to allow it: from outside, a fullscreen video can't be told from a game played in the browser. A maximized browser can count as fullscreen when the taskbar hides itself. A video may also push external GPU use over 25%, which stops the run. A game in an ordinary browser window or tab, including a streamed one, is not recognized. The owner should not play one during a run.
+
+### Ordinary desktop usage (explicit opt-in)
+
+When the owner is present and explicitly confirms no game or other Ollama client is running, --allow-normal-desktop allows a benchmark during their ordinary non-fullscreen desktop use. It is off by default. It relaxes only the foreground application allowlist, not the native process inventory: the foreground executable, nonempty window class, exact PID/start identity and unchanged identity across the complete inventory must still be known, and fullscreen is blocked. Watched games anywhere, unknown inventory, unstable foreground, resource attribution, CPU, RAM, VRAM and external GPU limits still stop the run. A video on another monitor still counts toward GPU pressure. An unlisted non-fullscreen game can look like an ordinary app, so this mode is appropriate only with the owner's explicit no-game confirmation. Results record normal_desktop_allowed to distinguish this workload from a strict idle benchmark.
 
 ### Process names
 
 psutil can't read the names of some protected processes, and one unknown name stops the run. Names are therefore also read with the documented Windows Toolhelp32 snapshot, before and after psutil. All three looks must have exactly the same PIDs, and every readable name must agree. An unreadable name is filled in only when both snapshots give the same one. A PID that appears, disappears or changes name in between makes that try fail; after three failed tries the state is unknown and the run stops. A watched game or a fullscreen window seen in a failed try stops the run at once, even if the next try would agree. That includes a window that left the front or closed while it was being read, as far as it had been read. No PID is skipped. Two pairs of names are treated as the same system process, [System Process] with System Idle Process and Memory Compression with MemCompression, and both names are still compared with the watched games.
 
 This is tested with made-up processes only. Whether both inventories agree on a real PC, and how often starting programs exhaust the three tries, still has to be checked. GPU attribution still reads names through psutil alone, so an unreadable process that uses the GPU still stops the run.
+
+### Why a run stopped
+
+results.json, in provenance/ for a production run, has a reason_code next to aborted_reason. It is null for a complete run. Otherwise it is one word from the fixed list below, never a program name, title, path, PID, measured value or error text. It only names the check that stopped the run: nothing is looked at again to find it, and no check, limit or number of tries depends on it.
+
+| reason_code | What stopped the run |
+|---|---|
+| watched_game | a watched game, in front or in the inventory |
+| fullscreen | a fullscreen window in front |
+| foreground_missing | no window was in front |
+| unstable_foreground | the window or process in front changed, or couldn't be read to the end |
+| incomplete_inventory | the process inventories didn't agree, or one was incomplete or malformed |
+| foreground_identity_mismatch | the exact process in front, by PID, start and name, wasn't in the inventory |
+| foreground_malformed | the foreground sample had an impossible form |
+| unknown_window_class, foreground_name_unknown, fullscreen_state_unknown | ordinary desktop mode: this part of the foreground wasn't known |
+| shell_identity_mismatch | a desktop or taskbar window that isn't of explorer.exe |
+| foreground_not_allowed | a known, ordinary program in front that this run's options don't allow |
+| native_probe_unavailable | a Windows probe is missing or failed |
+| game_state_not_clear | the game check wasn't clear and gave no known reason |
+| gpu_sample_unknown, gpu_attribution_unknown, cpu_ram_sample_unknown | reading the GPU, its load per process, or CPU and RAM failed |
+| resource_sample_unknown | a resource sample was missing or had an impossible value |
+| cpu_over_limit, ram_below_limit, vram_below_limit, external_gpu_over_limit, gpu_not_idle | that limit was reached |
+| gpu_attribution_mismatch | GPU load during a request wasn't accounted for by the benchmark |
+| evaluation_deadline | the total time was up |
+| evaluation_aborted | anything else, such as a model, stream or metadata failure or a stop by the user; see aborted_reason |
+
+A watched game goes before fullscreen, and both go before anything unknown in the same try, also when the inventory is incomplete. When all three tries stay unknown, the code is that of the last try, and in it the first check that failed, in the order of the table from foreground_missing to foreground_identity_mismatch. An unknown code is no reason to relax a check.
 
 ### Limits
 
