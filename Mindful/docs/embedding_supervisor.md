@@ -4,8 +4,7 @@ MIND turns text into vectors inside Mindful's own process. That loads PyTorch th
 and it stays loaded until Mindful is closed. This is the other way: a process of its
 own, started when it is needed and ended when it is not.
 
-**State:** written and tested without a model. **Off** by default. Nobody has run it
-with the real model yet, so no claim about memory or speed is made here.
+**State:** source and mock tests plus one isolated real CPU-only proof with the already cached model. **Off** by default. Historical stored vector provenance and actual application integration, latency and RAM remain unqualified.
 
 | File | What it is |
 |---|---|
@@ -154,3 +153,22 @@ own process has the text too. It only shortens how long a second copy exists.
 
 No model. The class `RealProcess` does start four short processes, with made-up
 vectors, to see whether the job really holds and really ends them.
+
+## Isolated real cached-model proof
+
+The initial Windows load exposed that stripping USERNAME caused a getpass fallback to import the unavailable pwd module. The worker now gets only the fixed neutral value `mindful-embedding`, even when the owner environment has another value. No audit permission or credential inheritance changed. The import diagnostic and 48 targeted tests plus 80 subtests passed.
+
+The isolated offline CPU-only comparison used two threads and the same exact cached all-MiniLM-L6-v2 model revision bytes (excluding README). Eight synthetic sentences produced eight bitwise-equal vectors in the worker and MIND's own embedding function. Maximum absolute difference was zero; maximum 1 minus similarity was 2.071e-8, consistent with floating-point norm arithmetic rather than a vector mismatch.
+
+| Isolated measurement | Result |
+|---|---:|
+| First worker request | 10.919 s |
+| Median warm worker request (20 ms poll) | 51.79 ms |
+| Worker job sampled peak private memory | 662.7 MB |
+| Warm worker private memory | 571.0 MB |
+| Parent private memory before and after 60.06 s expiry | 21.1 MB |
+| Child private memory after expiry | 0 MB, cleanup confirmed |
+| Legacy in-process eight embeddings | 9.135 s |
+| Legacy parent private memory after 5 s idle | 528.4 MB, 507.2 MB above baseline |
+
+No database was created and historical stored vectors were not inspected. No parity marker was written, no checkpoint/device manifest is included, and the optional worker was not enabled in the real application. These are isolated synthetic input observations, not actual app RAM, peak guarantees, real-world query parity or UI qualification. The worker remains off by default. The release includes the neutral environment fix, not a change to the user's settings.

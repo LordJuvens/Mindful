@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-25: Windows embedding worker compatibility and isolated proof
+
+- Set a fixed neutral USERNAME for the optional worker, avoiding Windows getpass falling back to an unavailable pwd module when the inherited username is stripped. Audit permissions and credential isolation remain unchanged. The worker remains off by default.
+- An offline CPU-only proof using two threads and the already cached all-MiniLM-L6-v2 model matched all eight synthetic MIND embedding vectors bit-for-bit (maximum absolute difference zero). First worker call took 10.919 s and median warm call 51.79 ms with 20 ms polling.
+- Isolated private memory was 571.0 MB warm in the worker, 662.7 MB sampled job peak; after 60.06 s natural expiry the child was gone and parent remained at its 21.1 MB baseline. Legacy in-process eight embeddings took 9.135 s and parent private memory remained 528.4 MB after five seconds idle. This is not a measurement of actual application RAM or historical stored-vector provenance.
+- No database or parity marker was created, no model was downloaded, no private paths or device manifests are included, and no live settings or running app were changed. Isolated public checkout regression: 1,191 Python tests passed, one platform-specific skip; all existing JavaScript contracts passed.
+
+More: [embedding supervisor proof and limitations](Mindful/docs/embedding_supervisor.md).
+
 ## 2026-12-25: Persistent chapters, private planning, and optional embedding worker
 
 - Add permanent companion chapters and six bounded evidence categories, preserving the existing lineage, species, stage and permission gates. Owner choices, confirmed corrections and completed interactions can earn long-term eligibility. No real desktop action is unlocked by chapter alone. The growth panel supports a fictional nest and private project planning, with owner review, text-safe rendering and no extra polling.

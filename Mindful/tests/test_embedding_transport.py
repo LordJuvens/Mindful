@@ -463,9 +463,10 @@ class Transport(unittest.TestCase):
 
     def test_what_the_worker_gets_to_know(self):
         env = t.worker_env({"SYSTEMROOT": "C:\\Windows", "PATH": "C:\\secret", "USERPROFILE": "C:\\me", "ANTHROPIC_API_KEY": "k",
-                            "HF_TOKEN": "k", "PYTHONPATH": "x", "MIND_DB_PATH": "x"})
+                            "HF_TOKEN": "k", "PYTHONPATH": "x", "MIND_DB_PATH": "x", "USERNAME": "private-owner-name"})
         self.assertFalse({"ANTHROPIC_API_KEY", "HF_TOKEN", "PYTHONPATH", "MIND_DB_PATH"} & set(env))
         self.assertNotIn("secret", env["PATH"])
+        self.assertEqual(env["USERNAME"], "mindful-embedding")
         self.assertEqual((env["HF_HUB_OFFLINE"], env["TRANSFORMERS_OFFLINE"], env["CUDA_VISIBLE_DEVICES"]), ("1", "1", "-1"))
 
 
