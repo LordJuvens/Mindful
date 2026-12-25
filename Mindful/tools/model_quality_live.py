@@ -84,8 +84,27 @@ PRODUCTION_REVIEW = "mindful-production-review-v2"  # v2: answers in JSON, only 
 STYLE_REVIEW = "mindful-style-review-v2"
 
 
+# Everything that a report may say in reason_code. Fixed words only, never a name, title,
+# path, PID, measured value or exception text.
+REASON_CODES = {code:code for code in (
+    "watched_game","fullscreen",
+    "foreground_missing","unstable_foreground","incomplete_inventory","foreground_identity_mismatch",
+    "foreground_malformed","unknown_window_class","foreground_name_unknown","fullscreen_state_unknown",
+    "shell_identity_mismatch","foreground_not_allowed","native_probe_unavailable","game_state_not_clear",
+    "gpu_sample_unknown","gpu_attribution_unknown","cpu_ram_sample_unknown","resource_sample_unknown",
+    "cpu_over_limit","ram_below_limit","vram_below_limit","external_gpu_over_limit","gpu_not_idle",
+    "gpu_attribution_mismatch","evaluation_deadline","evaluation_aborted")}
+
+
+def closed_reason(value,fallback="evaluation_aborted"):
+    """Our own literal, never the object that was given. Anything else is the fallback."""
+    return REASON_CODES.get(value,fallback) if type(value) is str else fallback
+
+
 class Stop(q.SafetyAbort):
-    pass
+    def __init__(self,message="",code=None):
+        super().__init__(message)
+        self.reason_code=closed_reason(code,None)
 
 
 def endpoint(value):
@@ -120,7 +139,7 @@ def game_process(value):
 
 def number(value, lower, upper):
     if type(value) not in (int,float) or not math.isfinite(value) or not lower<=value<=upper:
-        raise Stop("resource sample unknown or malformed")
+        raise Stop("resource sample unknown or malformed","resource_sample_unknown")
     return float(value)
 
 
@@ -147,7 +166,7 @@ def read_toolhelp(kernel,last_error):
     themselves, so protected ones have a name too. Anything odd raises."""
     snapshot=kernel.CreateToolhelp32Snapshot(0x2,0)  # TH32CS_SNAPPROCESS
     if snapshot in (None,0,ctypes.c_void_p(-1).value):
-        raise Stop("native process inventory unavailable")
+        raise Stop("native process inventory unavailable","native_probe_unavailable")
     try:
         entry=ProcessEntry();entry.dwSize=ctypes.sizeof(ProcessEntry)
         found={}
@@ -155,11 +174,11 @@ def read_toolhelp(kernel,last_error):
         while more:
             pid,name=entry.th32ProcessID,entry.szExeFile
             if pid in found or not name or len(found)>=MAX_PROCESSES:
-                raise Stop("native process inventory malformed")
+                raise Stop("native process inventory malformed","incomplete_inventory")
             found[pid]=name
             more=kernel.Process32NextW(snapshot,ctypes.byref(entry))
         if last_error()!=18 or not found:  # ERROR_NO_MORE_FILES: the only good end
-            raise Stop("native process inventory incomplete")
+            raise Stop("native process inventory incomplete","incomplete_inventory")
         return found
     finally:
         kernel.CloseHandle(snapshot)
@@ -236,30 +255,42 @@ def read_foreground(gui,api,process,who,errors=()):
     return Foreground(cls,name,full,pid,started,stable,later)
 
 
-def foreground_game_state(foreground, process_names, watched, browsers=frozenset()):
+def foreground_game_state(foreground, process_names, watched, browsers=frozenset(), normal_desktop=False):
     """Unknown foreground/process enumeration is not evidence that no game runs.
 
     browsers: those the owner allowed for this run. A game inside a browser can't
     be told from a video; only the resource limits and the owner cover that."""
+    return classify_foreground(foreground,process_names,watched,browsers,normal_desktop)[0]
+
+
+def classify_foreground(foreground, process_names, watched, browsers=frozenset(), normal_desktop=False):
+    """(state, reason code) of foreground_game_state. The code is None only when clear."""
     if not isinstance(process_names,list) or any(not isinstance(n,str) or not n for n in process_names):
-        return None
+        return None,"incomplete_inventory"
     if watched.intersection(n.casefold() for n in process_names):
-        return True
+        return True,"watched_game"
     if not isinstance(foreground,tuple) or len(foreground)!=3:
-        return None
+        return None,"foreground_malformed"
     cls,name,fullscreen=foreground
     if not isinstance(cls,str) or type(fullscreen) is not bool or not isinstance(name,str):
-        return None
+        return None,"foreground_malformed"
     name=name.casefold()
-    if fullscreen or name in watched:
-        return True
+    if name in watched:
+        return True,"watched_game"
+    if fullscreen:
+        return True,"fullscreen"
     if cls in SHELL_CLASSES and name!="explorer.exe":
-        return None  # only Windows' own shell has such a window
+        return None,"shell_identity_mismatch"  # only Windows' own shell has such a window
     if name in SAFE_FOREGROUND:
-        return False
+        return False,None
     if name in browsers and BROWSERS.get(name)==cls and name in (n.casefold() for n in process_names):
-        return False
-    return None
+        return False,None
+    # Owner explicitly confirms ordinary desktop use with no games. WindowsProbe
+    # has already verified the exact stable foreground identity and full inventory.
+    # An unlisted non-fullscreen game may still look like an ordinary application.
+    if normal_desktop is True and name.strip() and cls.strip() and name in (n.casefold() for n in process_names):
+        return False,None
+    return None,"foreground_not_allowed"
 
 
 def parse_gpu(raw):
@@ -328,10 +359,12 @@ class ProbeInputs:
 
 class WindowsProbe:
     """All actual input dependencies are injected; tests supply fake samples."""
-    def __init__(self,watched,inputs,browsers=()):
+    def __init__(self,watched,inputs,browsers=(),normal_desktop=False):
         self.watched=frozenset(watched)
         self.browsers=frozenset(browsers)
+        self.normal_desktop=normal_desktop is True
         self.inputs=inputs
+        self.reason_code=None  # why the last game_state() was not False
         if not self.watched:
             raise Stop("at least one watched game process is required")
         if not self.browsers<=BROWSERS.keys():
@@ -340,34 +373,57 @@ class WindowsProbe:
     def game_state(self):
         """The same process in front before and after the inventory, and exactly that
         one in it. Programs start and end all the time, so there are a few tries. Each
-        has to agree by itself, and a game seen in any of them counts."""
+        has to agree by itself, and a game seen in any of them counts.
+
+        reason_code says which branch blocked: a game or fullscreen window at once,
+        otherwise the first condition that failed in the last try."""
+        self.reason_code=None
         try:
             for _ in range(INVENTORY_TRIES):
                 before=self.inputs.foreground();seen=self.inputs.inventory();after=self.inputs.foreground()
                 fronts=[f for f in (before,after) if f is not None]
-                if (self.watched.intersection(n.casefold() for n in (*seen.names,*(n for f in fronts for n in (f.name,f.later))))
-                        or any(f.fullscreen for f in fronts)):
-                    return True
-                if (before is None or before.stable is not True or before!=after or seen.identities is None
-                        or (before.pid,before.started,before.name.casefold()) not in seen.identities):
-                    continue
-                return foreground_game_state((before.cls,before.name,before.fullscreen),seen.names,self.watched,self.browsers)
-        except Exception:pass
+                if self.watched.intersection(n.casefold() for n in (*seen.names,*(n for f in fronts for n in (f.name,f.later)))):
+                    self.reason_code="watched_game";return True
+                if any(f.fullscreen for f in fronts):
+                    self.reason_code="fullscreen";return True
+                if before is None:
+                    self.reason_code="foreground_missing";continue
+                if before.stable is not True or before!=after:
+                    self.reason_code="unstable_foreground";continue
+                if seen.identities is None:
+                    self.reason_code="incomplete_inventory";continue
+                if (before.pid,before.started,before.name.casefold()) not in seen.identities:
+                    self.reason_code="foreground_identity_mismatch";continue
+                if self.normal_desktop:
+                    if not isinstance(before.cls,str) or not before.cls.strip():
+                        self.reason_code="unknown_window_class";return None
+                    if not isinstance(before.name,str) or not before.name.strip():
+                        self.reason_code="foreground_name_unknown";return None
+                    if type(before.fullscreen) is not bool:
+                        self.reason_code="fullscreen_state_unknown";return None
+                state,self.reason_code=classify_foreground((before.cls,before.name,before.fullscreen),seen.names,
+                                                           self.watched,self.browsers,self.normal_desktop)
+                return state
+        except Exception as exc:
+            self.reason_code=closed_reason(exc.reason_code if isinstance(exc,Stop) else None,"native_probe_unavailable")
         return None
 
     def resources(self,own):
+        code="gpu_sample_unknown"  # of the step that is being done
         try:
             total,free=parse_gpu(self.inputs.gpu())
+            code="gpu_attribution_unknown"
             external,owned=parse_engines(self.inputs.engines(),self.inputs.pid_name,own)
+            code="cpu_ram_sample_unknown"
             return Resources(self.inputs.cpu(),self.inputs.ram(),total,free,external,owned)
         except Exception:
-            raise Stop("resource attribution unavailable") from None
+            raise Stop("resource attribution unavailable",code) from None
 
 
 def real_windows_inputs():
     """Only invoked after explicit live-run flags. No imports/probes otherwise."""
     if os.name!="nt":
-        raise Stop("Windows resource/game guard unavailable")
+        raise Stop("Windows resource/game guard unavailable","native_probe_unavailable")
     try:
         import psutil
         import win32gui
@@ -387,7 +443,7 @@ def real_windows_inputs():
             step.argtypes=(wintypes.HANDLE,ctypes.POINTER(ProcessEntry));step.restype=wintypes.BOOL
         kernel.CloseHandle.argtypes=(wintypes.HANDLE,);kernel.CloseHandle.restype=wintypes.BOOL
     except (ImportError,OSError,KeyError,AttributeError):
-        raise Stop("required Windows GPU/game probe dependencies unavailable") from None
+        raise Stop("required Windows GPU/game probe dependencies unavailable","native_probe_unavailable") from None
 
     def who(pid):
         # A new Process each time: an old one, also in process_iter, keeps its name
@@ -446,39 +502,45 @@ class Gate:
         self.last=None
         self.last_game=None
 
+    def game_reason(self):
+        """What the probe said about the look it just took. This takes no new one."""
+        return closed_reason(getattr(self.probe,"reason_code",None),"game_state_not_clear")
+
     def check(self,own=False,force=False,force_game=False):
         if self.deadline is not None and self.clock()>=self.deadline:
-            raise Stop("total evaluation time limit")
+            raise Stop("total evaluation time limit","evaluation_deadline")
         now=self.clock()
         if (force or force_game or self.last_game is None
                 or not 0<=now-self.last_game<GAME_SAMPLE_SECONDS):
             if self.probe.game_state() is not False:
-                raise Stop("gaming, fullscreen/unknown foreground or unknown game state")
+                raise Stop("gaming, fullscreen/unknown foreground or unknown game state",self.game_reason())
             self.last_game=self.clock()
         if not force and self.last and self.last[:2]==(own,self.resident) and 0<=now-self.last[2]<SAMPLE_SECONDS:
             return False
         r=self.probe.resources(own)
         if not isinstance(r,Resources):
-            raise Stop("resource sample unknown")
+            raise Stop("resource sample unknown","resource_sample_unknown")
         cpu=number(r.cpu,0,100);ram=number(r.ram_free_mib,0,1e8)
         total=number(r.gpu_total,0,100);vram=number(r.vram_free_mib,0,1e7)
         external=number(r.gpu_external,0,100);owned=number(r.gpu_own,0,100)
-        if cpu>=(CPU_RUN_LIMIT if own else CPU_IDLE_LIMIT) or ram<RAM_FREE_MIB:
-            raise Stop("CPU or available RAM outside safe limits")
+        if cpu>=(CPU_RUN_LIMIT if own else CPU_IDLE_LIMIT):
+            raise Stop("CPU or available RAM outside safe limits","cpu_over_limit")
+        if ram<RAM_FREE_MIB:
+            raise Stop("CPU or available RAM outside safe limits","ram_below_limit")
         if vram<(VRAM_RUN_MIB if own or self.resident else VRAM_IDLE_MIB):
-            raise Stop("available VRAM below safe limit")
+            raise Stop("available VRAM below safe limit","vram_below_limit")
         if external>=EXTERNAL_GPU_LIMIT:
-            raise Stop("external GPU workload too high")
+            raise Stop("external GPU workload too high","external_gpu_over_limit")
         if not own and total>=GPU_IDLE_LIMIT:
-            raise Stop("GPU not idle before request")
+            raise Stop("GPU not idle before request","gpu_not_idle")
         # Whole GPU load is allowed during our inference only when the
         # identified Ollama engine counters actually account for it.
         if own and total>=GPU_IDLE_LIMIT and (owned<=0 or total>min(100,owned+external)+15):
-            raise Stop("cannot attribute active GPU load to the benchmark")
+            raise Stop("cannot attribute active GPU load to the benchmark","gpu_attribution_mismatch")
         if self.probe.game_state() is not False:
-            raise Stop("game state changed or is unknown during resource sampling")
+            raise Stop("game state changed or is unknown during resource sampling",self.game_reason())
         if self.deadline is not None and self.clock()>=self.deadline:
-            raise Stop("total evaluation time limit")
+            raise Stop("total evaluation time limit","evaluation_deadline")
         self.last_game=self.clock()
         self.last=(own,self.resident,self.clock())
         s=self.stats
@@ -927,6 +989,8 @@ def parser():
     run.add_argument("--game-process",type=game_process,action="append",required=True)
     run.add_argument("--allow-browser",type=str.casefold,choices=sorted(BROWSERS),action="append",default=[],
                      help="this browser may be in front during this run, not fullscreen; all other checks stay")
+    run.add_argument("--allow-normal-desktop",action="store_true",
+                     help="allow verified ordinary non-fullscreen foreground during owner-confirmed no-game desktop use")
     run.add_argument("--endpoint",default="http://127.0.0.1:11434")
     run.add_argument("--source-root",type=Path,default=Path(__file__).resolve().parents[1])
     run.add_argument("--seed-variants",type=int,choices=(1,3),default=1)
@@ -956,8 +1020,10 @@ def write_review(answers,scores,review_format,rows,fields):
         writer.writerows([answer_id,*[""]*len(fields)] for answer_id,_ in rows)
 
 
-def write_results(out,results,expiries,status,reason,browser_allowed=False):
-    data={"schema":1,"status":status,"aborted_reason":reason,"browser_allowed":browser_allowed,
+def write_results(out,results,expiries,status,reason,browser_allowed=False,normal_desktop_allowed=False,code=None):
+    data={"schema":1,"status":status,"aborted_reason":reason,
+          "reason_code":None if status=="complete" else closed_reason(code),"browser_allowed":browser_allowed,
+          "normal_desktop_allowed":normal_desktop_allowed,
           "completed_requests":len(results),"results":results,"natural_expiry":expiries,
           "note":"Synthetic responses only; no automatic winner. Review initial vs repeat and cold vs warm separately."}
     with (out/"results.json").open("x",encoding="utf-8") as f:json.dump(data,f,ensure_ascii=False,indent=2)
@@ -994,7 +1060,7 @@ Nothing here is added up and no winner is chosen for you.
 """
 
 
-def write_production_results(out,report,jobs,results,expiries,status,reason,*,pins,browser_allowed=False,salt=None):
+def write_production_results(out,report,jobs,results,expiries,status,reason,*,pins,browser_allowed=False,normal_desktop_allowed=False,salt=None,code=None):
     """provenance/ says what each answer is, blind/ is all that a reviewer gets.
 
     answer_id can be worked out from the public source, so the blind ids and their
@@ -1017,8 +1083,9 @@ def write_production_results(out,report,jobs,results,expiries,status,reason,*,pi
     complete=status=="complete"
     data={"format":PRODUCTION_RESULTS,"comparison":q.PRODUCTION_VERSION,
           "pilot_size":PILOT_SIZES[len(jobs)],"planned_requests":len(jobs),
-          "completed_requests":len(results),"status":status,"aborted_reason":reason,"ready_for_review":complete,
-          "browser_allowed":browser_allowed,"seeds":report["seeds"],"model_digests":pins,
+          "completed_requests":len(results),"status":status,"aborted_reason":reason,
+          "reason_code":None if complete else closed_reason(code),"ready_for_review":complete,
+          "browser_allowed":browser_allowed,"normal_desktop_allowed":normal_desktop_allowed,"seeds":report["seeds"],"model_digests":pins,
           "source_hashes":report["source_hashes"],"covenant_sha256":report["covenant_sha256"],
           "manifest_sha256":q.sha(q.canonical(report)),"blind_salt":salt,"natural_expiry":expiries,
           "cold_blind_ids":[r["blind_id"] for r in rows if r["cold_start"]],
@@ -1076,10 +1143,10 @@ def main(argv=None):
     else:
         jobs=plan(report,args.cached_repeats)
         q.write_artifacts(report,out/"dry-run")
-    completed=[];expiries=[];status="complete";reason=None
+    completed=[];expiries=[];status="complete";reason=code=None
     started=time.monotonic()
     try:
-        probe=WindowsProbe(args.game_process,real_windows_inputs(),args.allow_browser)
+        probe=WindowsProbe(args.game_process,real_windows_inputs(),args.allow_browser,args.allow_normal_desktop)
         gate=Gate(probe,deadline=started+RUN_SECONDS)
         transport=OllamaHTTP(args.endpoint,gate,allowed_requests(jobs,args.comparison))
         runner=Runner(transport,gate,pins,jobs,**({"comparison":"production"} if production else {}))
@@ -1093,13 +1160,13 @@ def main(argv=None):
     except KeyboardInterrupt:
         status="aborted";reason="user stopped evaluation"
     except (Stop,q.SafetyAbort,q.StreamFailure) as exc:
-        status="aborted";reason=str(exc)
+        status="aborted";reason=str(exc);code=getattr(exc,"reason_code",None)
     except Exception:
         status="aborted";reason="unexpected evaluation failure; no retry"
     if production:
-        write_production_results(out,report,jobs,completed,expiries,status,reason,pins=pins,browser_allowed=bool(args.allow_browser))
+        write_production_results(out,report,jobs,completed,expiries,status,reason,pins=pins,browser_allowed=bool(args.allow_browser),normal_desktop_allowed=args.allow_normal_desktop,code=code)
     else:
-        write_results(out,completed,expiries,status,reason,bool(args.allow_browser))
+        write_results(out,completed,expiries,status,reason,bool(args.allow_browser),args.allow_normal_desktop,code)
     print(f"{status}: {len(completed)} synthetic requests. Results: {out}")
     return int(status!="complete")
 

@@ -214,6 +214,53 @@ class BrowserTest(unittest.TestCase):
                 live.parser().parse_args([*base,"--allow-browser",wrong])
 
 
+class NormalDesktopTest(unittest.TestCase):
+    WATCHED={"fictionalgame.exe"}
+    FRONT=live.Foreground("OrdinaryWindow","ordinary.exe",False,30,3.0)
+
+    def state(self,front=FRONT,inventory=None,enabled=True,after=None):
+        inv=programs(front) if inventory is None else inventory
+        fronts=[front,front if after is None else after]
+        def foreground():
+            return fronts.pop(0) if len(fronts)>1 else fronts[0]
+        inputs=live.ProbeInputs(foreground,lambda:inv,*[None]*5)
+        return live.WindowsProbe(self.WATCHED,inputs,normal_desktop=enabled).game_state()
+
+    def test_explicit_mode_never_weakens_identity_game_or_fullscreen_gate(self):
+        self.assertIsNone(self.state(enabled=False))
+        self.assertIs(self.state(),False)
+        self.assertIsNone(self.state(inventory=live.Inventory(["ordinary.exe"],None)))
+        self.assertIsNone(self.state(inventory=programs(replace(self.FRONT,pid=31))))
+        self.assertIsNone(self.state(front=replace(self.FRONT,stable=False)))
+        # Every pair observed changes identity. No stale foreground is accepted.
+        front=self.FRONT
+        calls=[front,replace(front,pid=31)]*live.INVENTORY_TRIES
+        inputs=live.ProbeInputs(lambda:calls.pop(0),lambda:programs(front,replace(front,pid=31)),*[None]*5)
+        self.assertIsNone(live.WindowsProbe(self.WATCHED,inputs,normal_desktop=True).game_state())
+        self.assertIsNone(self.state(front=replace(front,cls="")))
+        self.assertIsNone(self.state(front=replace(front,cls="  ")))
+        self.assertIsNone(self.state(front=replace(front,name="")))
+        self.assertIsNone(self.state(front=replace(front,fullscreen=None)))
+        self.assertIs(self.state(front=replace(front,fullscreen=True)),True)
+        self.assertIs(self.state(inventory=programs(front,also=["FictionalGame.exe"])),True)
+        self.assertIs(self.state(front=replace(front,name="FictionalGame.exe")),True)
+        self.assertIsNone(self.state(front=replace(front,cls="Progman")))
+
+    def test_ordinary_foreground_does_not_relax_resource_gate(self):
+        front=self.FRONT
+        inputs=live.ProbeInputs(lambda:front,lambda:programs(front),lambda:12,lambda:8192,lambda:"30, 7000",
+            lambda:'[{"Name":"pid_1_gpu","UtilizationPercentage":30}]',lambda pid:"ordinary.exe")
+        probe=live.WindowsProbe(self.WATCHED,inputs,normal_desktop=True)
+        self.assertIs(probe.game_state(),False)
+        with self.assertRaises(live.Stop):live.Gate(probe).check()
+
+    def test_flag_is_separate_and_default_off(self):
+        base=["run","--allow-model-calls","--confirm-exclusive-idle","--qwen-digest","a"*64,"--gemma-digest","b"*64,
+              "--game-process","fictionalgame.exe"]
+        self.assertFalse(live.parser().parse_args(base).allow_normal_desktop)
+        self.assertTrue(live.parser().parse_args([*base,"--allow-normal-desktop"]).allow_normal_desktop)
+
+
 class InventoryTest(unittest.TestCase):
     NATIVE={0:"[System Process]",4:"System",8:"Memory Compression",20:"protected.exe",30:"chrome.exe"}
     ROWS=[(0,"System Idle Process",0.0),(4,"System",1.0),(8,"MemCompression",1.0),(20,None,None),(30,"chrome.exe",3.0)]
@@ -281,8 +328,9 @@ class InventoryTest(unittest.TestCase):
         self.assertEqual(kernel.closed,[7])
         for rows,error in ((self.NATIVE.items(),5),([],18),([(4,"System"),(4,"x.exe")],18),([(4,"")],18)):
             kernel=self.Kernel(rows)
-            with self.subTest(rows=rows,error=error),self.assertRaises(live.Stop):
-                live.read_toolhelp(kernel,lambda:error)
+            with self.subTest(rows=rows,error=error):
+                with self.assertRaises(live.Stop) as stop:live.read_toolhelp(kernel,lambda:error)
+                self.assertEqual(stop.exception.reason_code,"incomplete_inventory")
             self.assertEqual(kernel.closed,[7])
         for handle in (None,0,live.ctypes.c_void_p(-1).value):
             kernel=self.Kernel(self.NATIVE.items(),handle)
@@ -387,6 +435,131 @@ class GateTest(unittest.TestCase):
                   live.Resources(30,8192,85,100,5,85)):
             with self.subTest(sample=r),self.assertRaises(live.Stop):
                 live.Gate(Probe(r)).check(True)
+
+
+class ReasonCodeTest(unittest.TestCase):
+    """A stop says which branch it was, in a fixed word, without looking any more often."""
+    WATCHED={"fictionalgame.exe"}
+    ORDINARY=live.Foreground("OrdinaryWindow","ordinary.exe",False,30,3.0)
+    TORN=live.Inventory(["pwsh.exe"],None)
+
+    def look(self,fronts,inventories,**options):
+        """(state, code, looks at the foreground, looks at the inventory). The last of each stays."""
+        calls={"front":0,"inventory":0}
+        def turn(key,values):
+            def give():
+                value=values[min(calls[key],len(values)-1)];calls[key]+=1
+                if isinstance(value,Exception):raise value
+                return value
+            return give
+        probe=live.WindowsProbe(self.WATCHED,live.ProbeInputs(turn("front",fronts),turn("inventory",inventories),*[None]*5),**options)
+        return probe.game_state(),probe.reason_code,calls["front"],calls["inventory"]
+
+    def test_game_and_fullscreen_stop_at_once_even_with_an_incomplete_inventory(self):
+        game=live.Inventory(["pwsh.exe","FictionalGame.exe"],None);full=replace(TERMINAL,fullscreen=True)
+        for normal in (False,True):
+            for fronts,inventory,code in (([TERMINAL],game,"watched_game"),([None],game,"watched_game"),
+                    ([replace(TERMINAL,stable=False,later="FictionalGame.exe")],self.TORN,"watched_game"),
+                    ([full],self.TORN,"fullscreen"),([full],programs(full),"fullscreen"),([TERMINAL,full],self.TORN,"fullscreen"),
+                    ([full],game,"watched_game")):
+                with self.subTest(normal=normal,fronts=fronts,code=code):
+                    self.assertEqual(self.look(fronts,[inventory],normal_desktop=normal),(True,code,2,1))
+
+    def test_what_stays_unknown_uses_the_three_tries_and_no_more(self):
+        good=programs(TERMINAL);tries=live.INVENTORY_TRIES
+        for fronts,inventory,code in (([None],good,"foreground_missing"),
+                ([replace(TERMINAL,stable=False)],good,"unstable_foreground"),
+                ([TERMINAL,CHROME]*tries,programs(TERMINAL,CHROME),"unstable_foreground"),
+                ([TERMINAL],self.TORN,"incomplete_inventory"),
+                ([TERMINAL],programs(CHROME),"foreground_identity_mismatch"),
+                ([TERMINAL],programs(replace(TERMINAL,pid=41)),"foreground_identity_mismatch"),
+                ([TERMINAL],programs(replace(TERMINAL,started=9.0)),"foreground_identity_mismatch"),
+                ([TERMINAL],programs(replace(TERMINAL,name="another.exe")),"foreground_identity_mismatch")):
+            with self.subTest(code=code,inventory=inventory):
+                self.assertEqual(self.look(fronts,[inventory]),(None,code,2*tries,tries))
+
+    def test_the_last_try_gives_the_reason(self):
+        self.assertEqual(self.look([None,None,TERMINAL,CHROME,TERMINAL],[self.TORN]),(None,"incomplete_inventory",6,3))
+        self.assertEqual(self.look([*[TERMINAL]*4,None],[self.TORN]),(None,"foreground_missing",6,3))
+        self.assertEqual(self.look([TERMINAL],[self.TORN,programs(TERMINAL)]),(False,None,4,2))  # nothing left of the first
+        self.assertEqual(self.look([TERMINAL],[self.TORN,OSError("gone")]),(None,"native_probe_unavailable",3,2))
+
+    def test_known_front_that_is_not_allowed_ends_the_first_try(self):
+        front=self.ORDINARY
+        for changed,normal,code in ((front,False,"foreground_not_allowed"),
+                (replace(front,cls="Progman"),False,"shell_identity_mismatch"),(replace(front,cls="Progman"),True,"shell_identity_mismatch"),
+                (replace(front,cls=5),False,"foreground_malformed"),(replace(front,cls=5),True,"unknown_window_class"),
+                (replace(front,cls=" "),True,"unknown_window_class"),(replace(front,name=""),True,"foreground_name_unknown"),
+                (replace(front,fullscreen=None),True,"fullscreen_state_unknown")):
+            with self.subTest(front=changed,normal=normal):
+                self.assertEqual(self.look([changed],[programs(changed)],normal_desktop=normal),(None,code,2,1))
+        self.assertEqual(self.look([front],[programs(front)],normal_desktop=True),(False,None,2,1))
+        self.assertEqual(self.look([TERMINAL],[programs(TERMINAL)]),(False,None,2,1))
+
+    def test_failed_probe_gives_no_detail(self):
+        for error,code in ((OSError("C:/private/secret.exe"),"native_probe_unavailable"),(live.Stop("private"),"native_probe_unavailable"),
+                           (live.Stop("private","private detail"),"native_probe_unavailable"),
+                           (live.Stop("private","incomplete_inventory"),"incomplete_inventory")):
+            with self.subTest(error=error):self.assertEqual(self.look([TERMINAL],[error]),(None,code,1,1))
+
+    def test_only_our_own_literals(self):
+        class Text(str):pass
+        same="".join(("watched","_game"))
+        self.assertIs(live.closed_reason(same),live.REASON_CODES["watched_game"])
+        for value in (None,"",True,5,[],"WATCHED_GAME","secret.exe",Text("watched_game"),OSError("secret")):
+            with self.subTest(value=value):
+                self.assertEqual(live.closed_reason(value),"evaluation_aborted")
+                self.assertIsNone(live.Stop("text",value).reason_code)
+        self.assertEqual(str(live.Stop("text","watched_game")),"text")  # the text for people stays as it was
+        for code in live.REASON_CODES:self.assertRegex(code,r"\A[a-z_]+\Z")
+
+    class Counted(Probe):
+        def __init__(self,r=SAFE,states=(False,)):
+            super().__init__(r);self.states=list(states);self.looks=0;self.reason_code=None
+        def game_state(self):
+            state,self.reason_code=self.states[min(self.looks,len(self.states)-1)] or (False,None)
+            self.looks+=1
+            return state
+
+    def stopped(self,probe,own=False,**options):
+        gate=live.Gate(probe,**options)
+        with self.assertRaises(live.Stop) as stop:gate.check(own)
+        return stop.exception.reason_code,str(stop.exception),probe.looks,probe.calls
+
+    def test_gate_names_the_limit(self):
+        for r,own,code,text in (
+                (live.Resources(66,8192,5,7000,2,0),False,"cpu_over_limit","CPU or available RAM outside safe limits"),
+                (live.Resources(10,2000,5,7000,2,0),False,"ram_below_limit","CPU or available RAM outside safe limits"),
+                (live.Resources(10,8192,5,1000,2,0),False,"vram_below_limit","available VRAM below safe limit"),
+                (live.Resources(10,8192,5,7000,30,0),False,"external_gpu_over_limit","external GPU workload too high"),
+                (live.Resources(10,8192,50,7000,5,0),False,"gpu_not_idle","GPU not idle before request"),
+                (live.Resources(30,8192,85,500,5,0),True,"gpu_attribution_mismatch","cannot attribute active GPU load to the benchmark"),
+                (live.Resources(float("nan"),8192,5,7000,2,0),False,"resource_sample_unknown","resource sample unknown or malformed"),
+                (None,False,"resource_sample_unknown","resource sample unknown")):
+            with self.subTest(code=code,sample=r):self.assertEqual(self.stopped(self.Counted(r),own),(code,text,1,1))
+        self.assertEqual(self.stopped(self.Counted(),clock=lambda:2,deadline=1),("evaluation_deadline","total evaluation time limit",0,0))
+
+    def test_gate_passes_on_the_game_reason_without_another_look(self):
+        first="gaming, fullscreen/unknown foreground or unknown game state"
+        later="game state changed or is unknown during resource sampling"
+        self.assertEqual(self.stopped(self.Counted(states=[(True,"watched_game")])),("watched_game",first,1,0))
+        self.assertEqual(self.stopped(self.Counted(states=[False,(True,"fullscreen")])),("fullscreen",later,2,1))
+        self.assertEqual(self.stopped(self.Counted(states=[(None,"secret.exe")])),("game_state_not_clear",first,1,0))
+        clear=self.Counted();self.assertIs(live.Gate(clear).check(),False)
+        self.assertEqual((clear.looks,clear.calls),(2,1))
+
+    def test_resource_probe_names_the_step_that_failed(self):
+        def broken(*_):raise OSError("private detail")
+        good={"cpu":lambda:12,"ram":lambda:8192,"gpu":lambda:"5, 7000",
+              "engines":lambda:'[{"Name":"pid_1_gpu","UtilizationPercentage":2}]',"pid_name":lambda pid:"desktop.exe"}
+        for change,code in (({"gpu":broken},"gpu_sample_unknown"),({"gpu":lambda:"unknown"},"gpu_sample_unknown"),
+                            ({"engines":broken},"gpu_attribution_unknown"),({"engines":lambda:"bad"},"gpu_attribution_unknown"),
+                            ({"pid_name":broken},"gpu_attribution_unknown"),({"pid_name":lambda pid:None},"gpu_attribution_unknown"),
+                            ({"cpu":broken},"cpu_ram_sample_unknown"),({"ram":broken},"cpu_ram_sample_unknown")):
+            with self.subTest(change=list(change),code=code):
+                probe=live.WindowsProbe(self.WATCHED,live.ProbeInputs(None,None,**{**good,**change}))
+                with self.assertRaises(live.Stop) as stop:probe.resources(False)
+                self.assertEqual((stop.exception.reason_code,str(stop.exception)),(code,"resource attribution unavailable"))
 
 
 class FakeGate:
@@ -717,6 +890,19 @@ class RunnerTest(unittest.TestCase):
                         "--game-process","fictionalgame.exe","--source-root",str(self.snapshot),*flags]),code)
                 results=json.loads((out/"results.json").read_bytes())
                 self.assertEqual((results["completed_requests"],results["browser_allowed"]),(done,bool(flags)))
+                self.assertEqual((results["aborted_reason"],results["reason_code"]),(None,None) if flags else
+                                 ("gaming, fullscreen/unknown foreground or unknown game state","foreground_not_allowed"))
+
+    def test_aborted_style_run_keeps_its_partial_blind_files_and_a_fixed_reason(self):
+        runner,t,gate,clock=self.make();result=runner.run_job(*self.jobs[0])
+        for given,code in (("gpu_not_idle","gpu_not_idle"),(None,"evaluation_aborted"),("secret.exe","evaluation_aborted")):
+            with self.subTest(given=given),tempfile.TemporaryDirectory() as tmp:
+                out=Path(tmp);live.write_results(out,[result],[],"aborted","synthetic busy",code=given)
+                text=(out/"results.json").read_text(encoding="utf-8");data=json.loads(text)
+                self.assertEqual((data["schema"],data["status"],data["aborted_reason"],data["reason_code"],data["completed_requests"]),
+                                 (1,"aborted","synthetic busy",code,1))
+                self.assertNotIn("secret.exe",text)
+                self.assertTrue((out/"blind_initial.json").exists() and (out/"blind_initial.csv").exists())
 
     def test_blind_initial_and_repeat_files_are_separate(self):
         plan=live.plan(self.report,1)

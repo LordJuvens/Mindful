@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -549,7 +550,7 @@ class CommandTest(Base):
         plain=live.parser().parse_args(FLAGS)
         self.assertEqual((plain.comparison,plain.pilot_size,plain.confirm_72_requests),("style",None,False))
 
-    def trial(self,extra,broken_at=None):
+    def trial(self,extra,broken_at=None,foreground=None):
         """The whole command, with a fake server that can break off at one request."""
         case=self
         class Server:
@@ -560,8 +561,9 @@ class CommandTest(Base):
                 case.assertIn(q.sha(q.canonical(payload)),self.allowed)
                 Server.requests+=1
                 yield {"message":{"content":RAW},"done":Server.requests!=broken_at,**END}
-        inputs=live.ProbeInputs(lambda:fakes.TERMINAL,lambda:fakes.programs(fakes.TERMINAL),lambda:12,lambda:8192,lambda:"5,7000",
-            lambda:'[{"Name":"pid_1_gpu","UtilizationPercentage":2}]',lambda pid:"desktop.exe")
+        front=fakes.TERMINAL if foreground is None else foreground
+        inputs=live.ProbeInputs(lambda:front,lambda:fakes.programs(front),lambda:12,lambda:8192,lambda:"5,7000",
+            lambda:'[{"Name":"pid_1_gpu","UtilizationPercentage":2}]',lambda pid:front.name)
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
         out=Path(tmp.name)/"trial";out.mkdir()
         with patch.object(live,"real_windows_inputs",return_value=inputs),patch.object(live,"OllamaHTTP",Server), \
@@ -585,9 +587,34 @@ class CommandTest(Base):
                 self.assertEqual([a["answer"] for a in answers],[RAW]*size)
                 self.assertFalse((out/"results.json").exists() or (out/"dry-run").exists())  # those are of the style comparison
 
+    def test_normal_desktop_production_smoke_is_explicit_and_recorded(self):
+        front=live.Foreground("OrdinaryWindow","ordinary.exe",False,30,3.0)
+        for enabled in (False,True):
+            with self.subTest(enabled=enabled):
+                flags=["--pilot-size","smoke"] + (["--allow-normal-desktop"] if enabled else [])
+                code,out,data,requests,_=self.trial(flags,foreground=front)
+                self.assertEqual((code,data["completed_requests"],requests),(0,8,8) if enabled else (1,0,0))
+                self.assertEqual(data["normal_desktop_allowed"],enabled)
+                self.assertEqual((out/"blind").exists(),enabled)
+                self.assertEqual(data["reason_code"],None if enabled else "foreground_not_allowed")
+
+    def test_stop_before_the_first_request_has_a_fixed_reason_and_no_blind_folder(self):
+        front=live.Foreground("PrivateWindow","private.exe",False,30,3.0)
+        for changed,expected in ((replace(front,name="fictionalgame.exe"),"watched_game"),(replace(front,fullscreen=True),"fullscreen"),
+                                 (replace(front,stable=False),"unstable_foreground"),(replace(front,cls=""),"unknown_window_class")):
+            with self.subTest(expected=expected):
+                code,out,data,requests,said=self.trial(["--pilot-size","smoke","--allow-normal-desktop"],foreground=changed)
+                self.assertEqual((code,data["status"],data["completed_requests"],requests),(1,"aborted",0,0))
+                self.assertEqual((data["aborted_reason"],data["reason_code"],data["ready_for_review"]),
+                                 ("gaming, fullscreen/unknown foreground or unknown game state",expected,False))
+                self.assertFalse((out/"blind").exists())
+                saved=(out/"provenance"/"results.json").read_text(encoding="utf-8")
+                for private in ("private.exe","PrivateWindow","fictionalgame.exe"):self.assertNotIn(private,saved+said)
+
     def test_a_broken_answer_ends_the_run_without_a_retry(self):
         code,out,data,requests,_=self.trial(["--pilot-size","smoke"],broken_at=3)
         self.assertEqual((code,data["status"],data["completed_requests"],requests),(1,"aborted",2,3))
+        self.assertEqual(data["reason_code"],"evaluation_aborted")  # nothing to do with the gate
         self.assertFalse((out/"blind").exists())
 
 
