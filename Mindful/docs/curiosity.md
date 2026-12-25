@@ -26,7 +26,7 @@ MINDFUL_ADAPTIVE_CURIOSITY=1
 - With `0` it asks no curiosity questions at all. Its other remarks are as before. At the next
   start it also forgets what it was curious about.
 - To see what it does: `http://localhost:7433/api/curiosity` while Mindful runs. It gives the last
-  outcome and each cue with its interest, as memory numbers without text. There is no panel yet.
+  outcome and each cue with its interest and score (`worth_asking`), as memory numbers without text. There is no panel yet.
 - An explicit denial of the existing `talk` learning permission wins over this setting, including
   a first denial before a grant. Every actual consent change invalidates cues, pending evidence,
   and queued questions. Regranting does not revive them. If the preference `speaking_up` is `less`,
@@ -71,18 +71,62 @@ on a PC without an NVIDIA card it never asks.
 A choice uses up one of the two questions, even if the model then fails. So a failure is never
 repeated.
 
+## Was it worth asking?
+
+Under a curiosity question in the chat are two small buttons: **Worth asking** and **Not useful**.
+Using them is optional, and nothing reminds the owner of them. They say how useful the owner found
+asking about that one thing. They don't prove that anything was learned, and they say nothing about
+feeling or consciousness. An answer, silence, or a click anywhere else counts for nothing.
+
+- **Effect.** Each cue has a score from 0 to 1 that starts at 0. *Worth asking* adds 30% of what is
+  left to 1; *Not useful* halves it, and below 0.01 it is 0. It never makes a score by itself.
+- The score adds at most 0.10 to the order of cues, less when the cue faded or it is used to it, and
+  only between cues that already have an interest of 0.35 without it. So a rating never leads to a
+  question. That still takes something new from the owner, and all limits above stay as they are.
+- Only that exact cue changes. No model call, no XP, no memory and no permission changes.
+
+**One question, one rating.** The question carries a random handle. It is only in the memory of
+Mindful and of the page, for at most 2 questions, and never in a database, log, prompt or in
+`/api/curiosity`. It works from the moment the event stream sends the question to the window, once,
+and for at most 30 minutes. It does not work after a restart, a correction, an erasure, a change of
+the `talk` permission, or when the memory is no longer there or no longer surely holds.
+
+The page keeps the newest two as well, used ones included, and takes the buttons away from an older
+question. It looks at their age (30 minutes, or a clock that was set back) only when a question comes
+or a button is clicked, so old buttons can still be there until then, but send nothing. The keyboard
+focus goes to the outcome only if the chat is open and in front and nothing else was selected.
+
+`POST /api/curiosity/feedback` takes exactly `{"handle": "...", "choice": "positive"}` or `"negative"`:
+
+| Answer | Meaning |
+|--------|---------|
+| 200 | counted |
+| 400 | not a valid request; the handle can still be used |
+| 403 | from another website |
+| 409 | can't be rated (any more) |
+| 503 | could not be read or saved |
+
+The handle is used up before anything is read. So after a 503, or when something else changed at the
+same moment, that rating is lost. It is never counted twice, and nothing tries again.
+
 ## What is kept
 
-Two rows in `learning_state` in `data/mindful.db`:
+Two rows in `learning_state` in `data/mindful.db`, and a third once there is a score:
 
 - `curiosity_cues`: at most 24 cues. Each has the memory's number and time, novelty, exposure,
-  progress, and when it was last fed and asked.
+  a number that is always 0, and when it was last fed and asked. That 0 is the progress of phase 1.
+  Whatever it says is ignored; it stays so that both versions can read the row. When a memory is in
+  it twice, no cue and no score counts.
 - `curiosity_state`: which MIND database (when its first session began), the exact ID and timestamp
   of the newest evidence it learned from, and the last two times it attempted a question.
+- `curiosity_feedback_v1`: a format name, which MIND database, and for each cue with a score its
+  memory's number and time and that score. At most 24. When any of it is not exactly as expected, or
+  not about the cues that are there, none of it counts. It is written and forgotten together with
+  the cues, in the same transaction. When a cue makes room for another, its score goes too.
 
 No text, title, path, hash or vector. That table is known to `Fresh start.bat`, which empties it.
 
-| What happens | Cues | When it last asked |
+| What happens | Cues and scores | When it last asked |
 |--------------|------|--------------------|
 | A correction, or its undo | gone, in the same transaction | stays |
 | Erasing a memory | all gone, in the same transaction | stays |
@@ -100,6 +144,8 @@ No text, title, path, hash or vector. That table is known to `Fresh start.bat`, 
 | Refused | at most a few small reads of `mindful.db`, and one look for a game |
 | A look | one read of at most 32 memories by number, one small write |
 | A question | that, plus two additional positive game checks around the final anchor read, bounded before/after anchor checks, one existing model call of at most 80 tokens, one small write |
+| A rating | a few small reads of `mindful.db`, one read of at most 32 memories by number, one small write |
+| A rating with a handle that doesn't work | one look in memory; for one that was valid before, at most a few small reads of `mindful.db` as well |
 
 No new thread, timer, search, embedding or screen capture. These are counts from the code; nothing
 was measured.
@@ -108,8 +154,11 @@ was measured.
 
 - It compares words, not meaning. A paraphrase counts as new, and two texts that share common words
   can seem related.
-- **Progress is always 0.** Nothing tells it that a question led to something. An answer, a click or
-  silence is not taken for that.
+- **A score is the owner's opinion, and a small one.** It only matters when two cues are close, and it
+  goes with every correction, erasure or permission change.
+- The server knows that it sent a question to the window, not that the owner saw it.
+- Other websites can't rate a question. Another program on the same PC could, if it reads the event
+  stream: a handle is no proof of who clicked. Someone who edits the database can also make up a score.
 - **The screen is left out.** There is no separate permission to learn from it, and `preferences.py`
   doesn't accept it as evidence either.
 - At most 8 new memories wait to be learned from, in memory only. After a restart they are not.
@@ -132,9 +181,11 @@ was measured.
 Phase 1, in the code: the choice, storage, forgetting, limits, chat, the perception loop, and the
 read-only endpoint. Tests are in `tests/test_curiosity.py`.
 
+Phase 2, in the code: the two buttons, the handle, the score and its small effect on the order.
+Tests are in `tests/test_curiosity_feedback.py` and `tests/curiosity_feedback.test.js`, all with
+made-up data and a faked model.
+
 Not built:
 
 1. A switch and an overview in the growth panel, with buttons for the two preferences.
-2. A way for the owner to say that a question was worth it, tied to that question. Only that may
-   change `progress`.
-3. Learning from the screen, only with a permission of its own.
+2. Learning from the screen, only with a permission of its own.

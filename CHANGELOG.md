@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-25: Let the owner say whether a curiosity question was worth asking
+
+- Add two optional buttons, "Worth asking" and "Not useful", under a curiosity question in the chat. They change a small score of that exact cue, which can only put it before another cue that is already interesting enough. A rating never causes a question, model call, XP or permission change, and all existing limits, game, presence and consent checks stay the same. Curiosity itself remains off by default.
+- Tie each rating to one question with a random handle: in memory only, two at most, usable once, only after the event stream sent the question, and for at most 30 minutes. A failed or uncertain save loses the rating and never counts it twice.
+- Keep scores in one versioned, bounded row without text or handles. Corrections, erasure, consent changes, switching off, a replaced database and a fresh start clear it together with the cues. Progress values from the previous format are still ignored.
+- A choice can now also send its question only once.
+- The page keeps at most two questions that can be rated and drops older or expired ones without a timer. The outcome of a rating never takes the focus from another program, a closed chat or a field in use. Rating requests over 200 bytes are refused before they are copied, and a stored cue that is there twice counts for nothing.
+- Close the database connections of the window watcher at once instead of when Python collects them.
+
+- Independent review and repair qualification: 121 focused Python checks passed, including the original adversarial duplicate-cue check, plus the original DOM assertions for stale handles and late focus. Exact frozen full regression passed 1,466 Python tests, one platform-specific skip and all seven JavaScript suites including 716 exact mask comparisons and 30 mock-nest tests. The new Windows connection cleanup preserves transaction behavior and closes handles deterministically. Curiosity feedback is owner-rated usefulness, not factual learning; actual desktop interaction and real future feedback-driven choice remain unverified. No model call or live app restart was performed.
+More: [adaptive curiosity policy and limits](Mindful/docs/curiosity.md).
 ## 2026-12-25: Reduce exact silhouette mask readback work
 
 - Keep the existing full-size canvas drawing, predictive lead, native shape and hit testing, alpha threshold, update cadence and recovery. Crop only the readback to conservative transformed geometry, stroke, sweep and UI bounds. Unknown, changed CSS path geometry, malformed bounds, empty or large crops and read failures retain the exact full readback path.
