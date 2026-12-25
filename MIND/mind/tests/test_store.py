@@ -2,6 +2,7 @@
 test_store.py — Tests for mind.memory.store (unittest version)
 """
 import os, sys, tempfile, unittest
+from unittest.mock import Mock, patch
 _ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 if _ROOT not in sys.path: sys.path.insert(0, _ROOT)
 from mind.tests.stub_setup import install_stubs, setup_env
@@ -49,6 +50,43 @@ class TestSaveMemory(unittest.TestCase):
         mid = save_memory(self.db, _cand(source="SYSTEM_INFERRED", flagged=True, confidence=0.3), self.session_id)
         entry = get_connection(self.db).execute("SELECT * FROM audit_log WHERE event_type='FLAGGED' AND memory_id=?", (mid,)).fetchone()
         self.assertIsNotNone(entry)
+
+class TestSaveReceipt(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.db = os.path.join(self.tmpdir, "test.db")
+        initialise_db(self.db)
+        self.session_id = _open_session(self.db)
+
+    def test_default_is_a_plain_int(self):
+        self.assertIs(type(save_memory(self.db, _cand(), self.session_id)), int)
+        self.assertIs(type(save_memory(self.db, _cand(), self.session_id, receipt=False)), int)
+
+    def test_receipt_is_what_was_stored(self):
+        conn = get_connection(self.db)
+        with conn:
+            conn.execute("INSERT INTO sessions (started_at) VALUES ('2025-01-01T00:00:00+00:00')")
+        for _ in range(2):
+            got = save_memory(self.db, _cand(), self.session_id, receipt=True)
+            row = conn.execute("SELECT id, created_at FROM memories ORDER BY id DESC LIMIT 1").fetchone()
+            self.assertEqual(tuple(got), (f"{self.session_id} 2024-01-01T00:00:00+00:00", row["id"], row["created_at"]))
+            self.assertNotIn("MIND", repr(got))
+        conn.close()
+
+    def test_no_receipt_without_a_commit(self):
+        # Not by module name: other test files load MIND's modules again.
+        with patch.dict(save_memory.__globals__, _audit=Mock(side_effect=OSError("disk full"))), self.assertRaises(OSError):
+            save_memory(self.db, _cand(), self.session_id, receipt=True)
+        conn = get_connection(self.db)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0], 0)
+        conn.close()
+
+    def test_no_session_is_no_identity(self):
+        conn = get_connection(self.db)
+        with conn:
+            conn.execute("DELETE FROM sessions")
+        conn.close()
+        self.assertEqual(save_memory(self.db, _cand(), None, receipt=True).store, "")
 
 class TestUpdateAssociation(unittest.TestCase):
     def setUp(self):

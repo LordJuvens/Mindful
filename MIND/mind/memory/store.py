@@ -14,9 +14,19 @@ All writes are transactional. The caller (CLI loop) is responsible for:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from typing import NamedTuple
 
 from mind.core.schema import get_connection
 from mind.retrieval.embedder import embed, store_embedding
+
+
+class SaveReceipt(NamedTuple):
+    """What save_memory(..., receipt=True) returns once the memory is committed.
+    No text of the memory is in it."""
+
+    store: str          # which database: the id and start of its first session, "" without one
+    memory_id: int
+    created_at: str     # exactly as stored
 
 
 def _now_iso() -> str:
@@ -35,7 +45,7 @@ def _audit(conn, event_type: str, memory_id: int | None, detail: str) -> None:
 # ── Public API ─────────────────────────────────────────────────────────────────
 
 
-def save_memory(db_path: str, candidate: dict, session_id: int) -> int:
+def save_memory(db_path: str, candidate: dict, session_id: int, *, receipt: bool = False) -> int | SaveReceipt:
     """
     Persist an admitted memory candidate to the database.
 
@@ -53,9 +63,11 @@ def save_memory(db_path: str, candidate: dict, session_id: int) -> int:
                    type, source, content, confidence.
                    Optional keys: flagged.
         session_id: The id of the current session.
+        receipt: Return a SaveReceipt instead of the id. Its facts are read in the
+                 same transaction as the insert, and returned after the commit.
 
     Returns:
-        int: The new memory's primary key id.
+        int: The new memory's primary key id, or a SaveReceipt when asked for.
     """
     now = _now_iso()
     content: str = candidate["content"]
@@ -90,7 +102,12 @@ def save_memory(db_path: str, candidate: dict, session_id: int) -> int:
 
             _audit(conn, "CREATED", new_id, f"type={mem_type} source={source} conf={confidence:.2f}")
 
-        return new_id
+            if receipt:
+                first = conn.execute("SELECT id, started_at FROM sessions ORDER BY id LIMIT 1").fetchone()
+                stored = conn.execute("SELECT created_at FROM memories WHERE id=?", (new_id,)).fetchone()
+                saved = SaveReceipt(f"{first[0]} {first[1]}" if first else "", new_id, stored[0])
+
+        return saved if receipt else new_id
     finally:
         conn.close()
 
