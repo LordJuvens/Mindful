@@ -59,9 +59,31 @@ results.json, in provenance/ for a production run, has a reason_code next to abo
 | cpu_over_limit, ram_below_limit, vram_below_limit, external_gpu_over_limit, gpu_not_idle | that limit was reached |
 | gpu_attribution_mismatch | GPU load during a request wasn't accounted for by the benchmark |
 | evaluation_deadline | the total time was up |
-| evaluation_aborted | anything else, such as a model, stream or metadata failure or a stop by the user; see aborted_reason |
+| stream_socket_unavailable | connecting gave no socket, so nothing was sent |
+| stream_connect_timeout, stream_connect_failed | connecting to Ollama took over 5 seconds, or failed |
+| stream_write_timeout, stream_write_failed | sending the request took too long, or failed |
+| stream_header_timeout, stream_header_failed | the request was sent, but no complete response header came in time, or reading it failed |
+| stream_http_status | the response status wasn't 200; neither the status nor the body is kept |
+| stream_first_line_timeout, stream_first_line_failed | a header came, but the first line of the answer didn't |
+| stream_read_timeout, stream_read_failed | the same for a later line |
+| stream_line_too_large, stream_total_too_large | one line, or the whole response, was over its byte limit |
+| stream_deadline | the 120 seconds of this request were up |
+| stream_eof | the connection ended before the answer was finished |
+| stream_incomplete | the answer said it was finished, but had no visible text |
+| stream_malformed | a line wasn't valid JSON, had an impossible form or reported an error |
+| stream_cancel_failed | the connection's worker didn't end after it was cancelled |
+| evaluation_aborted | anything else, such as a model or metadata failure, impossible provider numbers or a stop by the user; see aborted_reason |
 
 A watched game goes before fullscreen, and both go before anything unknown in the same try, also when the inventory is incomplete. When all three tries stay unknown, the code is that of the last try, and in it the first check that failed, in the order of the table from foreground_missing to foreground_identity_mismatch. An unknown code is no reason to relax a check.
+
+An aborted run also has transport_diagnostic. It is null unless a chat request was under way when the run stopped, so nothing of an earlier, finished request is left in it. A complete run doesn't have it. It has five fields:
+
+- phase: connect, write, header, first_line or body, the step the connection was in.
+- reason_code: what the connection itself found, from the table, or null. When the gate or the content of the answer stopped the run, only the reason_code of the run says so.
+- post_attempted, post_sent: whether sending the request began, and whether all of it was handed to the system. Not sent doesn't prove that Ollama received nothing.
+- response_bytes_observed: whether a complete response header came. False doesn't prove that not a single byte did.
+
+A timeout only says which step took too long, not why. Error texts, response bodies, partial answers and hidden thinking are never in it.
 
 ### Limits
 
@@ -73,6 +95,8 @@ A watched game goes before fullscreen, and both go before anything unknown in th
 A fresh game check is forced before every provider request. Streaming queues are polled every 250 ms, game samples at most 500 ms apart and heavier resource samples at most 2 seconds apart; expensive probes have bounded command timeouts, then game state is checked again. Cancellation is not instantaneous during a bounded probe or network handshake. Both metadata and streaming operations run in interruptible workers, check total deadlines, close the captured socket and join the worker on cancellation. A cancellation during connect sends no prompt; automatic HTTP reconnect is disabled. A worker that cannot be stopped prevents any retry. The server may continue processing briefly after a disconnected request; the short residency normally expires without a force-unload, and the runner makes no further requests.
 
 Metadata has a 10-second wall deadline and 1 MB response cap. Generation has a 120-second per-turn deadline, 1,800-second total evaluation budget, 32 KiB request cap, 64 KB stream-line cap, 2 MB stream cap, plus offline input/output limits. Natural expiry waits at most 90 seconds. Maximum 72 generated requests including optional repetitions. No CPU fallback or player-interrupting retries are performed.
+
+Within those 120 seconds connecting may take 5 seconds, and sending and each wait for data 30. There is one exception. When the verified /api/ps just before the request showed no loaded model, the waits for the response header and the first line may use whatever is left of the 120 seconds, because loading a model can take longer than 30. From the second line on, the 30 seconds hold again. The total deadline doesn't move, there is no extra request, and the game and resource checks go on during the wait: a stop shuts the socket down whatever its timeout is. If the worker still doesn't end within 6 seconds, the run stops with stream_cancel_failed. This is tested with fake sockets only. How quickly a real Windows socket wakes up from such a wait still has to be checked.
 
 ## Measurement and blinded scoring
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-25: Diagnose model transport failures without retrying
+
+- Add closed transport reason and phase codes, including whether the POST was attempted or sent and whether a complete HTTP response header was seen. A false flag does not prove that no bytes were transferred. Only the current aborted request is diagnosed; no raw body, HTTP status, exception text or stale request details are retained.
+- For a verified cold model only, allow header and first-line waits to use the remaining existing per-turn deadline (maximum 119.75 seconds). Connection stays capped at 5 seconds and write, warm and later-line waits at 30 seconds. The independent 250 ms guard and 6 second cancellation join remain unchanged; no retry or total deadline increase.
+- The previous real smoke passed named-churn reconciliation but aborted in transport before any completed replies. The slow cold-load explanation is a hypothesis, not a proven cause. Real socket cancellation and actual model quality remain unmeasured; this checkpoint made no model call or probe. Any future real run needs fresh explicit owner authorization.
+- The reviewed frozen source passed 1,346 Python tests, one platform-specific skip, 1,683 subtests without warnings, all five JavaScript suites including 716 mask checks, and 133 focused tests with 393 subtests.
+
+More: [evaluation protocol and transport diagnostics](Mindful/docs/model_quality_live.md).
 ## 2026-12-25: Tolerate known unrelated process churn in opt-in desktop evaluation
 
 - In explicitly enabled normal-desktop mode, permit only known named unrelated churn between two complete native snapshots and readable named process rows. Every observed name is checked against watched games; shared names must agree, transient unreadable or malformed rows fail closed, and the exact foreground identity must be stable across both native snapshots and the intervening inventory. Strict mode is unchanged, with no additional native snapshot.
