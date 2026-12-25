@@ -1482,6 +1482,21 @@ def set_style(request: StyleRequest):
         raise HTTPException(status_code=503, detail="That could not be saved. Please try again in a minute.")
 
 
+# ── What it is curious about ─────────────────────────────────────────────────
+
+
+@app.get("/api/curiosity")
+def get_curiosity():
+    """Whether it is on, what the last look led to, and its cues: numbers of memories and
+    how interesting each is, no text. Only to read; the setting is in docs/curiosity.md."""
+    import sqlite3
+    from mindful.memory import curiosity
+    try:
+        return JSONResponse(curiosity.get().overview(_mind_bridge))
+    except (sqlite3.Error, ValueError):
+        raise HTTPException(status_code=503, detail="That can't be read now.")
+
+
 # ── What it changed about itself ─────────────────────────────────────────────
 
 

@@ -28,6 +28,7 @@ from mindful.core.config import DB_PATH
 SAMPLE_S = 5
 FLUSH_S = 60
 AWAY_AFTER_S = 300
+FRESH_S = 4 * SAMPLE_S          # an older sample says nothing about now, see present
 
 _FRIENDLY = {
     "code": "VS Code", "chrome": "Chrome", "firefox": "Firefox", "msedge": "Edge",
@@ -57,14 +58,21 @@ class _LASTINPUTINFO(ctypes.Structure):
     _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
 
 
+class UnknownIdle(float):
+    """0.0, for who only wants a number. Its type tells that it couldn't be measured."""
+
+
 def idle_seconds() -> float:
     try:
         info = _LASTINPUTINFO()
         info.cbSize = ctypes.sizeof(info)
-        ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
-        return max(0.0, (ctypes.windll.kernel32.GetTickCount() - info.dwTime) / 1000.0)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return UnknownIdle()
+        # Both count milliseconds in 32 bits, and ctypes gives the first one with a
+        # sign: after 25 days it would be negative, and look as if someone is there.
+        return ((ctypes.windll.kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
     except Exception:
-        return 0.0
+        return UnknownIdle()
 
 
 def cursor_pos() -> tuple[int, int] | None:
@@ -110,7 +118,8 @@ class WindowWatcher:
         self.title = ""
         self.since = time.time()        # when the current app came to the front
         self.idle = 0.0
-        self.switches = 0               # app switches since start
+        self._idle_at: float | None = None      # when idle was really measured, or None
+        self.switches = 0              # app switches since start
         with sqlite3.connect(self._db) as c:
             c.execute(
                 "CREATE TABLE IF NOT EXISTS app_usage ("
@@ -140,6 +149,7 @@ class WindowWatcher:
         idle = idle_seconds()
         with self._lock:
             self.idle = idle
+            self._idle_at = None if isinstance(idle, UnknownIdle) else time.monotonic()
             if exe and exe != "mindful":
                 if exe != self.app:
                     self.app, self.since = exe, time.time()
@@ -167,6 +177,16 @@ class WindowWatcher:
     @property
     def away(self) -> bool:
         return self.idle >= AWAY_AFTER_S
+
+    @property
+    def present(self) -> bool:
+        """Surely there: measured, and not long ago. Not the opposite of away, which is
+        also False when nothing is known."""
+        with self._lock:
+            if self._idle_at is None:
+                return False
+            age = time.monotonic() - self._idle_at
+            return 0 <= age <= FRESH_S and self.idle + age < AWAY_AFTER_S
 
     def current(self) -> dict:
         with self._lock:

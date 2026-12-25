@@ -115,8 +115,17 @@ MOOD_LABELS = ["curious", "content", "pensive", "restless", "tired", "dreaming"]
 
 # ── Curiosity system ──────────────────────────────────────────────────────────
 
-# Curiosity scale is 0–100. When it reaches CURIOSITY_THRESHOLD Echo surfaces
-# a question. Start conservatively to avoid constant interruption.
+# Questions it asks by itself about what the owner said (memory/curiosity.py and
+# docs/curiosity.md). Off until the owner sets this to 1; off also forgets, at the
+# next start, what it was curious about. It gives no other permission.
+ADAPTIVE_CURIOSITY: bool = os.environ.get("MINDFUL_ADAPTIVE_CURIOSITY", "0") == "1"
+
+# These can only make it ask less: 1800 seconds and 2 in 24 hours are the limits.
+CURIOSITY_COOLDOWN: int = max(1800, int(os.environ.get("MINDFUL_CURIOSITY_COOLDOWN", "1800")))
+CURIOSITY_PER_DAY: int = max(0, min(2, int(os.environ.get("MINDFUL_CURIOSITY_PER_DAY", "2"))))
+
+# LEGACY, all below: the 0-100 value that was here before. It no longer decides
+# anything. The names stay for the settings and the self-tuning log that use them.
 CURIOSITY_THRESHOLD: float = float(
     os.environ.get("MINDFUL_CURIOSITY_THRESHOLD", "65")
 )
@@ -211,7 +220,7 @@ XP_GROWTH: float   = float(os.environ.get("MINDFUL_XP_GROWTH", "1.4"))
 # `max_step_per_sleep` caps how far a single self-tune cycle may move a value,
 # so adaptation is gradual and observable rather than abrupt.
 SELF_TUNE_BOUNDS: dict[str, tuple] = {
-    # How eager it is to surface a question (lower = more talkative).
+    # Legacy, no longer has an effect (see "Curiosity system" above).
     "curiosity_threshold":        (45.0, 90.0, 8.0),
     # Seconds between full perception decision passes (× tick interval).
     "perception_interval_ticks":  (6,    20,   2),
@@ -219,7 +228,7 @@ SELF_TUNE_BOUNDS: dict[str, tuple] = {
     "monologue_interval_ticks":   (2,    8,    1),
     # Fatigue at which it starts hinting toward rest.
     "fatigue_threshold":          (30,   70,   6),
-    # Curiosity gained per new screen observation.
+    # Legacy too.
     "curiosity_observation_gain": (3.0,  12.0, 1.5),
 }
 

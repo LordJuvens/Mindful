@@ -107,21 +107,26 @@ class Corrections:
         wrong, right = " ".join(wrong.split())[:300], " ".join(right.split())[:MAX_CHARS]
         if not right and len(telling_words(wrong)) < 2:
             raise ValueError("Please say a bit more, for example \"my cat is called Max\". One word would hide too much.")
+        from mindful.memory import curiosity
         with self._lock:
             with closing(sqlite3.connect(self._db)) as c, c:
                 c.execute(
                     "INSERT INTO memory_corrections (created_at, wrong, right_text) VALUES (?,?,?)",
                     (datetime.now(timezone.utc).isoformat(), wrong, right),
                 )
+                curiosity.forget_within(c)
             self._load()
             return dict(self._rows[0])
 
     def undo(self, correction_id: int) -> bool:
+        from mindful.memory import curiosity
         with self._lock:
             with closing(sqlite3.connect(self._db)) as c, c:
                 done = c.execute(
                     "UPDATE memory_corrections SET active=0 WHERE id=? AND active=1", (correction_id,)
                 ).rowcount
+                if done:
+                    curiosity.forget_within(c)
             self._load()
         return bool(done)
 

@@ -12,6 +12,7 @@ voids nothing more. preview() tells the owner before, with the same questions.
     its body's diary             what has the words of the correction goes, and all
                                  dreams with it, because they are made of the diary
     what its body has at hand    goes (Being.forget)
+    what it is curious about     goes, all of it (curiosity.py; it holds no text)
     projects, proposals          stay, and the owner is told how many have the words.
                                  The first are the owner's own, the second are files
                                  written from numbers, without any memory
@@ -70,7 +71,9 @@ def void_within(c: sqlite3.Connection, stamps: dict, correction_id: int | None, 
     the owner was told about. Raises Unseen when it would be more by now; then
     nothing at all is erased."""
     from mindful.companion import self_model
+    from mindful.memory import curiosity
     from mindful.soma import being
+    curiosity.forget_within(c)
     about = _asks(c, correction_id)
     parts = self_model.resting_on(c, bool(stamps), about)
     if agreed is not None and not set(parts) <= set(agreed):

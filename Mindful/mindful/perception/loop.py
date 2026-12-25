@@ -29,11 +29,6 @@ from mindful.core.gpu import llm_post
 from mindful.core.alignment import get_alignment_preamble
 from mindful.core.config import (
     CONVERSATION_MODEL,
-    CURIOSITY_CONVERSATION_GAIN,
-    CURIOSITY_OBSERVATION_GAIN,
-    CURIOSITY_PASSIVE_DECAY_PER_TICK,
-    CURIOSITY_QUESTION_DECAY,
-    CURIOSITY_THRESHOLD,
     FATIGUE_THRESHOLD,
     FATIGUE_SLEEP_SUGGESTION,
     FATIGUE_PER_TICK,
@@ -68,6 +63,8 @@ EVENT_HATCH = "HATCH"
 EVENT_REFLECT = "REFLECT"
 EVENT_DEEP_REFLECT = "DEEP_REFLECT"
 EVENT_REQUEST_SLEEP = "REQUEST_SLEEP"
+
+CHAT_GRACE = 45         # seconds after a chat before it asks something out of curiosity
 
 
 class PerceptionLoop:
@@ -120,11 +117,6 @@ class PerceptionLoop:
         self.tick_count: int = 0
         self.MONOLOGUE_INTERVAL: int = 3
         self.PERCEPTION_INTERVAL: int = 10
-
-        # ── Curiosity system ──────────────────────────────────────────────────
-        # Numeric 0-100 value that builds from observations and conversation.
-        # When it crosses CURIOSITY_THRESHOLD, Echo surfaces a question.
-        self._curiosity: float = 0.0
 
         # ── Self-reflect cooldown ─────────────────────────────────────────────
         # Tracks when Echo last self-initiated a deep reflect cycle.
@@ -190,9 +182,9 @@ class PerceptionLoop:
         print("[loop] Perception loop stopping.")
 
     def record_conversation(self) -> None:
-        """Call this whenever a user conversation exchange occurs."""
+        """Call this whenever the user says something, before there is an answer. So it
+        says nothing about curiosity: that goes by what is stored (memory/curiosity.py)."""
         self.last_conversation_time = time.time()
-        self._curiosity = min(100.0, self._curiosity + CURIOSITY_CONVERSATION_GAIN)
         # Tell the autonomy engine the user just engaged — this credits any
         # recent unprompted interruption as 'landed', shaping later self-tuning.
         if self.autonomy is not None:
@@ -321,14 +313,10 @@ class PerceptionLoop:
                         self._refresh_window_line()
                         self._observations += 1
                         store_screen_observation(description, self.mind)
-                        # New observation feeds curiosity (tuned gain).
-                        gain = float(self._param("curiosity_observation_gain", CURIOSITY_OBSERVATION_GAIN))
-                        self._curiosity = min(100.0, self._curiosity + gain)
                 self.last_screen_capture = time.time()
 
-        # ── Always: fatigue + curiosity decay ─────────────────────────────────
+        # ── Always: fatigue ───────────────────────────────────────────────────
         self.accumulate_fatigue()
-        self._curiosity = max(0.0, self._curiosity - CURIOSITY_PASSIVE_DECAY_PER_TICK)
 
         # ── Curiosity → questions (juvenile+ only) ────────────────────────────
         if growth.CAP_CURIOSITY in caps:
@@ -623,38 +611,71 @@ class PerceptionLoop:
             print(f"[loop] Skill practice error (non-fatal): {e}")
 
     def _check_curiosity(self) -> None:
-        """
-        Check if curiosity has crossed the threshold.
+        """Ask about something the owner said, when curiosity.py finds it worth it.
 
-        If so, generate a question via personality and push a MUSE event.
-        Applies post-question decay to prevent immediate re-triggering.
-
-        Questions are grounded in current screen observations and memories —
-        they feel like Echo genuinely noticing something, not interrogating.
+        Without a new memory since the last look this does nothing at all. While the
+        owner chats, and just after, it waits: the newest memory is looked at then.
+        Otherwise the cheap questions come first, then a look for a game, and only then
+        a memory is read. Whatever the answer, there is no second try.
         """
-        threshold = float(self._param("curiosity_threshold", CURIOSITY_THRESHOLD))
-        if self._curiosity < threshold:
+        from mindful.memory import curiosity
+        if not curiosity.on():
             return
-
         try:
-            from mindful.companion.personality import generate_curiosity_question
-            revision = _memory_revision()
-            question = generate_curiosity_question(self.state, self.mind, self.screen_buffer)
-            if question:
-                self.event_queue.put({
-                    "type": EVENT_MUSE,
-                    "content": question,
-                    "_revision": revision,
-                    "timestamp": _now(),
-                    "reason": f"curiosity threshold reached ({self._curiosity:.1f})",
-                })
+            from mindful.companion.personality import conversation_over, generate_curiosity_question
+            from mindful.core import gpu
+            wonder = curiosity.get()
+            if not conversation_over(CHAT_GRACE):
+                return
+            look = wonder.take()
+            if look is None or not self._quiet_moment() or wonder.waits():
+                return
+            # The look for a game can take seconds, so the rest is asked after it.
+            if gpu.surely_no_game() is not True or not self._quiet_moment():
+                return
+            choice = wonder.choose(self.mind, look)
+            if choice is None:
+                return
+
+            def still_right() -> bool:
+                return self._quiet_moment() and wonder.still(choice, self.mind) and self._quiet_moment()
+
+            def may_send() -> bool:
+                if not (self._quiet_moment() and wonder.permit() == choice.permit
+                        and gpu.surely_no_game() is True and still_right()):
+                    return False
+                # A game may have started during the bounded anchor read. Check again
+                # immediately before dispatch, with only cheap consent/presence checks after.
+                return (gpu.surely_no_game() is True and self._quiet_moment()
+                        and wonder.permit() == choice.permit)
+
+            question = generate_curiosity_question(self.state, choice.content, may_send)
+            # Not for a game again: right after its own call the load can't tell. The
+            # server drops a MUSE during a game (api.app._next_event).
+            if not question or not still_right():
+                return
+            event = {
+                "type": EVENT_MUSE,
+                "content": question,
+                "_revision": choice.permit.revision,
+                "timestamp": _now(),
+                "reason": f"curious about {choice.why}",
+            }
+            if wonder.ask(choice, lambda: self.event_queue.put(event)):
                 self._note_surfaced(EVENT_MUSE)
-                print(f"[loop] Curiosity question surfaced ({self._curiosity:.1f}).")
-            # Decay curiosity whether or not generation succeeded — prevent looping
-            self._curiosity = max(0.0, self._curiosity - CURIOSITY_QUESTION_DECAY)
+                print("[loop] Curiosity question surfaced.")
         except Exception as e:
-            print(f"[loop] Curiosity check error (non-fatal): {e}")
-            self._curiosity = max(0.0, self._curiosity - CURIOSITY_QUESTION_DECAY)
+            print(f"[loop] Curiosity check error (non-fatal): {type(e).__name__}")
+
+    def _quiet_moment(self) -> bool:
+        """The owner is surely there, isn't talking to it, and it is awake and old enough
+        to ask. Only looks at what is known already. Not knowing whether they are there
+        means no."""
+        from mindful.companion.personality import conversation_over
+        from mindful.perception import window as window_mod
+        watcher = window_mod.get()
+        return (self.running and not self._sleep_requested and conversation_over(CHAT_GRACE)
+                and watcher is not None and watcher.present is True and bool(self.state.can(growth.CAP_CURIOSITY)))
 
     def should_capture_screen(self) -> bool:
         """Screenshots are the expensive sense, so they are rationed:

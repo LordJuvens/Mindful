@@ -297,17 +297,28 @@ class Preferences:
         """Off until the owner turns it on. Turning it off also deletes what was
         observed, and voids tickets and questions for good, also when it is
         turned on again. What the owner said or agreed to stays, until they
-        remove it."""
+        remove it.
+
+        For "talk" either change also clears what it is curious about, and counts as a
+        change of what it may go by (Corrections.revision): a question that waits to be
+        shown is dropped. A first "no" is kept too, as it overrules the setting there."""
         if category not in CATEGORIES:
             raise ValueError("unknown category")
-        with self._write() as c:
-            before, _, version = self._consent(c, category)
-            if before == bool(granted):
-                return
-            c.execute("INSERT OR REPLACE INTO learning_consent VALUES (?,?,?,?)", (category, int(granted), self._clock(), version + 1))
-            if not granted:
-                for name in (n for n, s in SUBJECTS.items() if s.category == category):
-                    self._clear(c, name, "")
+        talk = category == "talk"
+        with self._book.changing:
+            with self._write() as c:
+                before, _, version = self._consent(c, category)
+                if before == bool(granted) and (version or not talk):
+                    return
+                c.execute("INSERT OR REPLACE INTO learning_consent VALUES (?,?,?,?)", (category, int(granted), self._clock(), version + 1))
+                if not granted:
+                    for name in (n for n, s in SUBJECTS.items() if s.category == category):
+                        self._clear(c, name, "")
+                if talk:
+                    from mindful.memory import curiosity
+                    curiosity.forget_within(c)
+            if talk:
+                self._book.revision += 1        # after the commit, and before anyone else gets the lock
 
     def ticket(self, category: str) -> Ticket | None:
         """Take one before reading memories or measuring. None: don't even look."""
@@ -347,8 +358,8 @@ class Preferences:
         with self._book.unchanged_since(ticket.revision) as current:
             # A new ticket says nothing about an old memory. Erasing takes this
             # same lock, so the memory can't go between this look and the write.
-            if not current:
-                return "outdated"
+            if not current:             # withdrawing consent also counts as a change
+                return "outdated" if self.allowed(ticket.category) else "no consent"
             mark = None
             if memory_id is not None:
                 if not self._usable(memory_id):

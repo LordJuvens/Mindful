@@ -13,6 +13,8 @@ MIND is imported as a library. Nothing in MIND/ is modified.
 
 from __future__ import annotations
 
+import inspect
+import math
 import os
 import sys
 import threading
@@ -148,9 +150,20 @@ class MINDBridge:
 
     # ── Storage ───────────────────────────────────────────────────────────────
 
-    def _save(self, content: str, mem_type: str, source: str, confidence: float = 1.0) -> Optional[int]:
-        """Internal helper to save a memory via MIND's store module."""
+    @staticmethod
+    def _gives_receipts(save_memory) -> bool:
+        """Asked before saving. Trying it out could store something twice."""
+        try:
+            return "receipt" in inspect.signature(save_memory).parameters
+        except (TypeError, ValueError):
+            return False
+
+    def _save(self, content: str, mem_type: str, source: str, confidence: float = 1.0, receipts: Optional[list] = None) -> Optional[int]:
+        """Internal helper to save a memory via MIND's store module.
+
+        receipts: gets MIND's SaveReceipt, when this MIND can give one."""
         from mind.memory.store import save_memory
+        exact = {"receipt": True} if receipts is not None and self._gives_receipts(save_memory) else {}
         candidate = {
             "type": mem_type,
             "source": source,
@@ -160,12 +173,18 @@ class MINDBridge:
         try:
             embedding_service.need(self)                # MIND asks for the vector inside its transaction
             with embedding_service.ready(content), embedding_service.storing():
-                mem_id = save_memory(self._db_path, candidate, self._session_id or 0)
+                mem_id = save_memory(self._db_path, candidate, self._session_id or 0, **exact)
         except Exception as e:
             print(f"[bridge] Save error: {e}")
             return None
         with self._counting:
             self._memories_since_reflect += 1
+        if exact and type(mem_id) is not int:
+            receipts.append(mem_id)                     # curiosity.py looks whether it is a good one
+            mem_id = getattr(mem_id, "memory_id", None)
+            if type(mem_id) is not int:
+                print("[bridge] Saved, but MIND didn't tell under which number.")
+                return None
         self._sort_new_memory(mem_id, content)
         return mem_id
 
@@ -196,29 +215,37 @@ class MINDBridge:
             # Saved all the same, and still filtered. _read or the next reflection sorts it.
             print(f"[bridge] New memory not set aside yet: {e}")
 
-    def store_conversation(self, user_msg: str, companion_msg: str) -> None:
+    def store_conversation(self, user_msg: str, companion_msg: str, receipts: Optional[list] = None) -> Optional[int]:
         """
         Store a conversation exchange as two EPISODIC memories.
 
         Args:
             user_msg: What the user said.
             companion_msg: What the companion said.
+            receipts: An empty list, for curiosity.note(). Gets the receipt of each of the
+                two that was stored. Stays empty with a MIND that has no receipts.
+
+        Returns:
+            The memory of what the user said, or None when not both were stored.
         """
         said, answer = embedding_service.exchange(user_msg, companion_msg, embedding_service.stamp_for(user_msg, companion_msg))
-        self._save(
+        said_id = self._save(
             said,
             mem_type="EPISODIC",
             source="USER_STATED",
             confidence=1.0,
+            receipts=receipts,
         )
-        self._save(
+        answer_id = self._save(
             answer,
             mem_type="EPISODIC",
             source="SYSTEM_INFERRED",
             confidence=0.9,
+            receipts=receipts,
         )
+        return said_id if answer_id is not None else None
 
-    def store_observation(self, description: str) -> None:
+    def store_observation(self, description: str) -> Optional[int]:
         """
         Store a screen observation as a SEMANTIC/VISUAL_OBSERVATION memory.
 
@@ -243,8 +270,11 @@ class MINDBridge:
 
         Args:
             description: Screen description, already timestamped.
+
+        Returns:
+            Memory ID, or None on failure.
         """
-        self._save(
+        return self._save(
             description,
             mem_type="SEMANTIC",
             source="VISUAL_OBSERVATION",
@@ -347,6 +377,51 @@ class MINDBridge:
         except Exception as e:
             print(f"[bridge] Recent retrieve error: {e}")
             return []
+
+    def curiosity_anchors(self, memory_ids: list) -> tuple:
+        """What the owner said in exactly these memories (curiosity.py): no search and
+        no vectors. Reads MOST_ANCHORS memories at most. What these leave of that goes to
+        the newest ones, as the owner may have said since that something changed.
+
+        Only what is in use, may be seen and still holds. A statement that could have been
+        replaced (owner_updates.py) is left out when not everything after it was read.
+
+        Returns:
+            (which database this is, {number: (time stored, whether it is in use as the
+            owner's words)} for those that exist, the memory rows), or ("", {}, []) when
+            that can't be told or something is being erased. Then nothing may be learned.
+        """
+        from mindful.memory import owner_updates
+        asked = set(memory_ids)
+        if len(asked) > self.MOST_ANCHORS:
+            raise ValueError("too many memories at once")
+        try:
+            if self.memory_condition() != "clear":
+                return "", {}, []
+            mind, spare = MindStore(self._db_path), self.MOST_ANCHORS - len(asked)
+            # A longer text is left out, not cut: a correction has to see all of it.
+            columns = (f"SELECT id, created_at, source, CASE WHEN length(content) <= {self.LONGEST_ANCHOR} THEN content END, "
+                       "status='ACTIVE' AND source='USER_STATED', type='EPISODIC' FROM memories ")
+            with closing(mind._connect()) as c:
+                c.execute("BEGIN")                      # which database, and what is in it: at one moment
+                store = mind._identity(c)
+                these = c.execute(columns + f"WHERE id IN ({','.join('?' * len(asked))})", tuple(asked)).fetchall()
+                newest = c.execute(columns + "ORDER BY id DESC LIMIT ?", (spare,)).fetchall()
+            # From this number on, all there is was read.
+            read_from = 0 if len(newest) < spare else newest[-1][0] if newest else math.inf
+            exist = {i: (stamp, bool(owners and said)) for i, stamp, _, _, owners, said in these}
+            rows = {i: {"id": i, "source": source, "content": content, "created_at": stamp}
+                    for i, stamp, source, content, owners, said in (*newest, *these) if owners and said and content is not None}
+            hold = owner_updates.current(self._visible(self.erasure().visible(list(rows.values()))))
+            unreadable = max((i for i, _, _, content, owners, said in (*newest, *these)
+                              if owners and said and content is None), default=0)
+            return store, exist, [{**m, "askable": m["id"] >= read_from and m["id"] > unreadable}
+                                  for m in hold if exist.get(m["id"], ("", False))[1]]
+        except Exception as e:
+            print(f"[bridge] Curiosity can't read its memories: {type(e).__name__}")
+            return "", {}, []
+
+    MOST_ANCHORS, LONGEST_ANCHOR = 32, 4000
 
     def _progress(self) -> ReflectionProgress:
         from mindful.memory import corrections
@@ -632,6 +707,11 @@ class MINDBridge:
         Returns:
             str: memory_condition() after that.
         """
+        try:
+            from mindful.memory import curiosity
+            curiosity.tidy()                # when it is off, it forgets what it was curious about
+        except Exception as e:
+            print(f"[bridge] What it was curious about is not cleared yet: {type(e).__name__}")
         try:
             for outcome in self.erasure().reconcile():
                 if outcome.status != "done":

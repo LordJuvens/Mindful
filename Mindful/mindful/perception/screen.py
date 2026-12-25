@@ -213,7 +213,7 @@ def _visual_word_similarity(a: str, b: str) -> float:
     return len(wa & wb) / len(wa | wb)
 
 
-def store_screen_observation(description: str, mind_bridge: "MINDBridge") -> None:
+def store_screen_observation(description: str, mind_bridge: "MINDBridge") -> Optional[int]:
     """
     Store a screen observation in MIND as a SEMANTIC/VISUAL_OBSERVATION memory.
 
@@ -228,11 +228,14 @@ def store_screen_observation(description: str, mind_bridge: "MINDBridge") -> Non
     Args:
         description: Text description from describe_screen().
         mind_bridge: Active MINDBridge instance.
+
+    Returns:
+        The new memory, or None when it was skipped or could not be stored.
     """
     global _last_stored_visual_description
 
     if not description or description.startswith("[Ollama not reachable"):
-        return
+        return None
 
     # Dedup check — skip if too similar to the last stored description
     if _last_stored_visual_description:
@@ -240,16 +243,20 @@ def store_screen_observation(description: str, mind_bridge: "MINDBridge") -> Non
         if sim >= VISUAL_SIMILARITY_THRESHOLD:
             print(
                 f"[screen] Observation skipped (similarity={sim:.2f} >= "
-                f"{VISUAL_SIMILARITY_THRESHOLD}): {description[:60]}..."
+                f"{VISUAL_SIMILARITY_THRESHOLD})."
             )
-            return
+            return None
 
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
     tagged = f"{timestamp} — {description}"
 
     try:
-        mind_bridge.store_observation(tagged)
-        _last_stored_visual_description = description
-        print("[screen] Observation stored (new/distinct).")
+        memory_id = mind_bridge.store_observation(tagged)
     except Exception as e:
         print(f"[screen] Failed to store observation: {e}")
+        return None
+    if memory_id is None:           # the bridge said why. The next one like it is still new
+        return None
+    _last_stored_visual_description = description
+    print("[screen] Observation stored (new/distinct).")
+    return memory_id
