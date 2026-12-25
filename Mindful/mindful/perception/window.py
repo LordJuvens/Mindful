@@ -21,6 +21,7 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import datetime
 
 from mindful.core.config import DB_PATH
@@ -120,7 +121,7 @@ class WindowWatcher:
         self.idle = 0.0
         self._idle_at: float | None = None      # when idle was really measured, or None
         self.switches = 0              # app switches since start
-        with sqlite3.connect(self._db) as c:
+        with closing(sqlite3.connect(self._db)) as c, c:
             c.execute(
                 "CREATE TABLE IF NOT EXISTS app_usage ("
                 "app TEXT, hour INTEGER, seconds REAL, PRIMARY KEY (app, hour))"
@@ -164,7 +165,7 @@ class WindowWatcher:
             pending, self._pending = self._pending, {}
         if not pending:
             return
-        with sqlite3.connect(self._db) as c:
+        with closing(sqlite3.connect(self._db)) as c, c:
             for (app, hour), secs in pending.items():
                 c.execute(
                     "INSERT INTO app_usage VALUES (?,?,?) "
@@ -213,7 +214,7 @@ class WindowWatcher:
     def routines(self, top: int = 5) -> dict:
         """What the pet has learned about the user's habits, in plain numbers."""
         self._flush()
-        with sqlite3.connect(self._db) as c:
+        with closing(sqlite3.connect(self._db)) as c, c:
             rows = c.execute("SELECT app, hour, seconds FROM app_usage").fetchall()
         apps: dict[str, float] = {}
         parts: dict[str, dict[str, float]] = {}

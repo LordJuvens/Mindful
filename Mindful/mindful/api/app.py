@@ -22,6 +22,7 @@ import asyncio
 import json
 import os
 import queue
+import re
 import threading
 import time
 import uuid
@@ -29,7 +30,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -521,6 +522,17 @@ def _still_right(event: dict) -> Optional[dict]:
     return None
 
 
+def _rateable(event: dict) -> dict:
+    """The event as the window gets it, right before it is sent. Only a curiosity question
+    has a handle (memory/curiosity.py), and it works from here on."""
+    from mindful.memory import curiosity
+    event = dict(event)
+    handle = event.pop("_feedback", None)
+    if handle is not None and event.get("type") == "MUSE" and curiosity.offer(handle):
+        event["feedback"] = handle
+    return event
+
+
 # While a game is on, these are dropped: afterwards they would be out of date.
 _NOT_OVER_A_GAME = frozenset({"OBSERVE", "MUSE", "TIRED", "SLEEP", "STIR", "SKILL_PRACTICE"})
 # These wait until it is over. They start a reflection, or are about something
@@ -573,7 +585,7 @@ async def sse_events():
                 event = await _take_event(_event_queue) if _event_queue else None
                 event = _still_right(event) if event else None
                 if event:
-                    yield "data: " + json.dumps(event) + "\n\n"
+                    yield "data: " + json.dumps(_rateable(event)) + "\n\n"
 
                 # Heartbeat every 15 seconds to keep connection alive
                 yield ": heartbeat\n\n"
@@ -1495,6 +1507,42 @@ def get_curiosity():
         return JSONResponse(curiosity.get().overview(_mind_bridge))
     except (sqlite3.Error, ValueError):
         raise HTTPException(status_code=503, detail="That can't be read now.")
+
+
+async def _question_rating(request: Request) -> tuple[str, bool]:
+    """(handle, whether it was worth asking) from exactly {"handle": ..., "choice":
+    "positive" or "negative"}. Read here and not by pydantic, whose answer to a wrong
+    request repeats what was sent."""
+    raw = b""
+    async for part in request.stream():
+        if len(part) > 200 - len(raw):          # before it is copied
+            raise HTTPException(status_code=400, detail="Unknown choice")
+        raw += part
+    try:
+        pairs = json.loads(raw, object_pairs_hook=tuple)
+    except ValueError:
+        pairs = None
+    given = dict(pairs) if type(pairs) is tuple and len(pairs) == 2 else {}
+    handle, choice = given.get("handle"), given.get("choice")
+    if (type(handle) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{32}", handle)
+            or type(choice) is not str or choice not in ("positive", "negative")):
+        raise HTTPException(status_code=400, detail="Unknown choice")
+    return handle, choice == "positive"
+
+
+@app.post("/api/curiosity/feedback")
+def rate_question(rating: tuple = Depends(_question_rating)):
+    """The owner says whether one question was worth asking, once, with the handle that
+    came with it. Counts for nothing else: no XP and no chapter."""
+    import sqlite3
+    from mindful.memory import curiosity
+    try:
+        counted = curiosity.rate(*rating, _mind_bridge)
+    except (sqlite3.Error, ValueError):
+        raise HTTPException(status_code=503, detail="That could not be saved.")
+    if not counted:
+        raise HTTPException(status_code=409, detail="This question can't be rated any more.")
+    return JSONResponse({"ok": True})
 
 
 # ── What it changed about itself ─────────────────────────────────────────────

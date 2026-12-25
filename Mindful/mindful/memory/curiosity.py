@@ -12,9 +12,10 @@ really stored, with a real answer, and MIND gave a receipt for both:
     time                      interest fades
 
 A cue is the number and time of a memory, and a few numbers between 0 and 1. No text,
-title, path, hash or vector is stored. At most MAX_CUES of them in one row, and one row
-about when it last asked and the newest memory it learned from. Both are in
-learning_state, the table of preferences.py, which a fresh start knows and empties.
+title, path, hash or vector is stored. At most MAX_CUES of them in one row, one row about
+when it last asked and the newest memory it learned from, and one with what the owner
+found worth asking, only when there is any. All are in learning_state, the table of
+preferences.py, which a fresh start knows and empties.
 
 Only a new memory can lead to a question, and only once. Being refused (a game, nobody
 there, asked not long ago) uses that chance up: the memory may still be learned from
@@ -23,8 +24,12 @@ later, but doesn't ask by itself. So nothing piles up and nothing is tried again
 Everything here belongs to one Permit. A correction, an erasure or a change of the
 permission makes another one, and what belongs to the old one is void.
 
-What the owner answers, clicks or ignores is no evidence that anything was learned.
-`progress` is for that, stays 0, and waits for a way in which the owner says so.
+What the owner answers or ignores is no evidence of anything. Only the two buttons under
+one exact question change `progress`: how much the owner found asking about this cue worth
+it, not whether anything was learned. It can only put a cue that may be asked about anyway
+a little before another one. A question gets a handle for that, in memory only, which works
+once, after the window was given the question, and for HANDLE_LIFE at most. It is used up
+before anything is read, so a failure loses the rating and never counts it twice.
 
 Lock order: Corrections.changing, then this module's lock or transaction. Never read
 MIND's database or call the model while holding any of them.
@@ -34,6 +39,7 @@ from __future__ import annotations
 
 import json
 import math
+import secrets
 import sqlite3
 import threading
 import time
@@ -61,6 +67,10 @@ THRESHOLD = 0.35
 COOLDOWN, PER_DAY = 1800, 2         # the owner can only make it ask less than this
 FRESH = 600                         # seconds in which a new memory may lead to a question
 SAVING = 300                        # a memory can't be older than this when it is reported
+WORTH, NOT_WORTH = 0.3, 0.5         # a step toward 1, and what is left of it
+LEAST_PROGRESS = 0.01               # less is nothing
+BONUS = 0.10                        # the most that progress adds, and only between cues over THRESHOLD
+MAX_HANDLES, HANDLE_LIFE = 2, 1800
 
 
 class Permit(NamedTuple):
@@ -75,7 +85,7 @@ class Cue:
     stamp: str                      # when that memory was stored
     novelty: float
     exposure: float                 # how used it is to this
-    progress: float                 # always 0 for now, see above
+    progress: float                 # what the owner found it worth; kept in the row FEEDBACK
     at: float                       # the newest evidence for it
     asked: float                    # 0: never
 
@@ -122,7 +132,22 @@ class Choice:
     prior_before: float
 
 
-CUES, STATE = "curiosity_cues", "curiosity_state"       # the two rows
+@dataclass(frozen=True)
+class Handle:
+    """Which question a rating is about. Only in memory, and without its own secret."""
+    memory_id: int
+    stamp: str
+    store: str
+    permit: Permit
+    reserved_at: float
+    asked: float                    # Cue.asked of exactly this question
+    issued: float
+    born: float                     # the same on a clock that can't be set back
+    offered: bool = False           # the window was given the question
+
+
+CUES, STATE = "curiosity_cues", "curiosity_state"       # the rows
+FEEDBACK, FORMAT = "curiosity_feedback_v1", "curiosity-feedback-1"
 
 
 # ── The policy: only numbers in, only numbers out ────────────────────────────
@@ -139,9 +164,24 @@ def _toward_one(value: float, step: float) -> float:
     return 1 - (1 - value) * (1 - step)
 
 
+def _fading(cue: Cue, now: float) -> float:
+    return 0.5 ** (max(0.0, now - cue.at) / HALF_LIFE)
+
+
 def interest(cue: Cue, now: float) -> float:
-    fading = 0.5 ** (max(0.0, now - cue.at) / HALF_LIFE)
-    return min(1.0, cue.novelty * fading) * (1 - cue.exposure)
+    return min(1.0, cue.novelty * _fading(cue, now)) * (1 - cue.exposure)
+
+
+def rank(cue: Cue, now: float) -> float:
+    """Only for the order of cues that are interesting enough by themselves."""
+    return interest(cue, now) + BONUS * cue.progress * _fading(cue, now) * (1 - cue.exposure)
+
+
+def rated(progress: float, useful: bool) -> float:
+    if useful:
+        return min(1.0, _toward_one(progress, WORTH))
+    left = progress * NOT_WORTH
+    return left if left >= LEAST_PROGRESS else 0.0
 
 
 def learn(cues: dict, known: dict, memory_id: int, stamp: str, at: float, said: frozenset) -> tuple[dict, bool]:
@@ -162,8 +202,8 @@ def learn(cues: dict, known: dict, memory_id: int, stamp: str, at: float, said: 
 
 
 def best(cues: dict, now: float) -> Optional[Cue]:
-    found = max(cues.values(), key=lambda c: (interest(c, now), c.at, c.memory_id), default=None)
-    return found if found is not None and interest(found, now) >= THRESHOLD else None
+    enough = [c for c in cues.values() if interest(c, now) >= THRESHOLD]
+    return max(enough, key=lambda c: (rank(c, now), c.at, c.memory_id), default=None)
 
 
 def _time(stamp) -> Optional[float]:
@@ -202,7 +242,7 @@ def _there(c, table: str) -> bool:
 def _kept(c) -> dict:
     if not _there(c, "learning_state"):
         return {}
-    return dict(c.execute("SELECT key, value FROM learning_state WHERE key IN (?,?)", (CUES, STATE)).fetchall())
+    return dict(c.execute("SELECT key, value FROM learning_state WHERE key IN (?,?,?)", (CUES, STATE, FEEDBACK)).fetchall())
 
 
 def _state(kept: dict) -> State:
@@ -212,7 +252,7 @@ def _state(kept: dict) -> State:
     try:
         raw = kept[STATE]
         values = json.loads(raw) if type(raw) is str and len(raw) <= 1024 else None
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         values = None
     if not (type(values) is list and len(values) == 7 and type(values[0]) is str and _numbers(values[1:6])
             and type(values[5]) is int and type(values[6]) is str):
@@ -233,8 +273,9 @@ def forget_within(c) -> None:
     database: something was corrected or erased, or the owner changed the permission.
     When it last asked stays, or forgetting would let it ask again at once."""
     kept = _kept(c)
-    if CUES in kept:
-        c.execute("DELETE FROM learning_state WHERE key=?", (CUES,))
+    for key in (CUES, FEEDBACK):
+        if key in kept:
+            c.execute("DELETE FROM learning_state WHERE key=?", (key,))
     if STATE in kept:
         try:
             _put(c, STATE, astuple(_only_times(_state(kept))))
@@ -261,9 +302,32 @@ def _numbers(values) -> bool:
         return False
 
 
+def _progress(kept: dict, store: str, cues: dict) -> dict:
+    """{memory: progress} from the row FEEDBACK, or nothing at all when any part of it is
+    not exactly what _put_cues() writes, or is not about these cues in this database."""
+    raw = kept.get(FEEDBACK)
+    try:
+        values = json.loads(raw) if type(raw) is str and len(raw) <= 8192 else None
+    except (ValueError, RecursionError):
+        values = None
+    if not (type(values) is list and len(values) == 3 and values[0] == FORMAT and store and values[1] == store
+            and type(values[2]) is list and len(values[2]) <= MAX_CUES):
+        return {}
+    found = {}
+    for item in values[2]:
+        if type(item) is not list or len(item) != 3:
+            return {}
+        memory_id, stamp, progress = item
+        if (type(memory_id) is not int or memory_id in found or memory_id not in cues or stamp != cues[memory_id].stamp
+                or type(progress) is not float or not 0 < progress <= 1):
+            return {}
+        found[memory_id] = progress
+    return found
+
+
 def _read(c) -> tuple[State, dict]:
-    """See _state(). Cues that can't be read are no cues. Nothing may set their progress
-    yet, so what the file says about that is not believed."""
+    """See _state(). Cues that can't be read are no cues. The progress in their own row is
+    from before there was a way to say so, and not believed: only the row FEEDBACK counts."""
     kept = _kept(c)
     state = _state(kept)
     try:
@@ -276,17 +340,27 @@ def _read(c) -> tuple[State, dict]:
                    and _numbers(astuple(cue)[2:])
                    and max(cue.novelty, cue.exposure, cue.progress) <= 1 for cue in cues):
             cues = []
-    except (ValueError, TypeError, KeyError):
+        if len({cue.memory_id for cue in cues}) != len(cues):
+            cues = []                   # which of the two a score is about can't be told
+    except (ValueError, TypeError, KeyError, RecursionError):
         cues = []
-    return state, {cue.memory_id: replace(cue, progress=0.0) for cue in cues}
+    found = {cue.memory_id: cue for cue in cues}
+    progress = _progress(kept, state.store, found)
+    return state, {i: replace(cue, progress=progress.get(i, 0.0)) for i, cue in found.items()}
 
 
 def _put(c, key: str, value) -> None:
     c.execute("INSERT OR REPLACE INTO learning_state VALUES (?,?)", (key, json.dumps(value)))
 
 
-def _put_cues(c, cues: dict) -> None:
-    _put(c, CUES, [astuple(cues[i]) for i in sorted(cues)])
+def _put_cues(c, cues: dict, store: str) -> None:
+    """Both rows, so progress goes together with its cue. Without any there is no second row."""
+    _put(c, CUES, [astuple(replace(cues[i], progress=0.0)) for i in sorted(cues)])
+    progress = [(i, cues[i].stamp, cues[i].progress) for i in sorted(cues) if cues[i].progress > 0]
+    if progress:
+        _put(c, FEEDBACK, (FORMAT, store, progress))
+    else:
+        c.execute("DELETE FROM learning_state WHERE key=?", (FEEDBACK,))
 
 
 def _another(state: State, cues: dict, store: str, exist: dict) -> bool:
@@ -302,10 +376,12 @@ def _another(state: State, cues: dict, store: str, exist: dict) -> bool:
 
 
 class Curiosity:
-    def __init__(self, book, db_path: str, clock: Callable[[], float] = time.time):
-        """book: Corrections, on the same database as db_path."""
-        self._book, self._db, self._clock = book, db_path, clock
-        self._lock = threading.Lock()               # for the four below; nothing else is taken while it is held
+    def __init__(self, book, db_path: str, clock: Callable[[], float] = time.time, ticks: Callable[[], float] = time.monotonic):
+        """book: Corrections, on the same database as db_path. ticks: only for how old a
+        handle is, when the clock is set back."""
+        self._book, self._db, self._clock, self._ticks = book, db_path, clock, ticks
+        self._lock = threading.Lock()               # for the five below; nothing else is taken while it is held
+        self._handles: dict = {}                    # secret -> Handle, the oldest first
         self._pending: deque = deque(maxlen=MAX_PENDING)        # of Noted, all under _permit
         self._permit: Optional[Permit] = None
         self._new = False                           # one of those came in since the last look
@@ -474,15 +550,16 @@ class Curiosity:
         return Choice(picked.memory_id, picked.stamp, store, look.permit, found[picked.memory_id]["content"], why,
                       now, state.last, state.before)
 
-    def _save(self, permit: Permit, before: tuple, state: State, cues: dict) -> bool:
-        """All of it, or nothing when the owner or another Mindful changed something."""
+    def _save(self, permit: Permit, before: tuple, state: State, cues: dict, holds: Callable[[], bool] = lambda: True) -> bool:
+        """All of it, or nothing when the owner or another Mindful changed something, or
+        when holds() says no at the last moment."""
         with self._book.changing:
             if self.permit() != permit:
                 return False
             with self._write() as c:
-                if _consent(c) != permit.consent or _read(c) != before:
+                if _consent(c) != permit.consent or _read(c) != before or not holds():
                     return False
-                _put_cues(c, cues)
+                _put_cues(c, cues, state.store)
                 _put(c, STATE, astuple(state))
             return True
 
@@ -518,9 +595,10 @@ class Curiosity:
                     and r.get("askable") is True for r in rows)
         return there and store == choice.store and self.permit() == choice.permit and self._reservation_valid(choice, *self._load())
 
-    def ask(self, choice: Choice, say: Callable[[], None]) -> bool:
+    def ask(self, choice: Choice, say: Callable[[], None], event: Optional[dict] = None) -> bool:
         """say() puts the question where the owner will see it, only when nothing
-        changed since. In one step with noting it, so it has to be quick."""
+        changed since, and once for each choice. In one step with noting it, so it has to
+        be quick. event: what say() sends, to give it a handle for a rating."""
         with self._book.changing:
             if self.permit() != choice.permit:
                 return False
@@ -530,13 +608,73 @@ class Curiosity:
                 state, cues = _read(c)
                 cue = cues.get(choice.memory_id)
                 if (_consent(c) != choice.permit.consent or state.store != choice.store or state.last != choice.reserved_at
-                        or cue is None or cue.stamp != choice.stamp):
-                    return False                            # it was taken back or forgotten meanwhile
-                cues[cue.memory_id] = replace(cue, exposure=_toward_one(cue.exposure, ASKED), asked=self._clock())
-                _put_cues(c, cues)
+                        or cue is None or cue.stamp != choice.stamp or cue.asked >= choice.reserved_at):
+                    return False                            # it was taken back, forgotten or asked meanwhile
+                asked = self._clock()
+                cues[cue.memory_id] = replace(cue, exposure=_toward_one(cue.exposure, ASKED), asked=asked)
+                _put_cues(c, cues, state.store)
+            if event is not None:
+                self._issue(choice, asked, event)
             say()
         self.last = "it asked"
         return True
+
+    # ── What the owner found of it ───────────────────────────────────────────
+
+    def _fresh(self, handle: Handle) -> bool:
+        return 0 <= self._clock() - handle.issued < HANDLE_LIFE and 0 <= self._ticks() - handle.born < HANDLE_LIFE
+
+    def _issue(self, choice: Choice, asked: float, event: dict) -> None:
+        """Without a handle the question is asked all the same, but can't be rated."""
+        try:
+            secret = secrets.token_urlsafe(24)
+        except Exception as e:
+            print(f"[curiosity] This question can't be rated: {type(e).__name__}")
+            return
+        handle = Handle(choice.memory_id, choice.stamp, choice.store, choice.permit, choice.reserved_at, asked,
+                        self._clock(), self._ticks())
+        with self._lock:
+            kept = [(s, h) for s, h in self._handles.items() if h.permit == choice.permit and self._fresh(h)]
+            self._handles = dict([*kept[-(MAX_HANDLES - 1):], (secret, handle)])
+        event["_feedback"] = secret
+
+    def offer(self, secret: str) -> bool:
+        """The window gets this question now, so from here on it can be rated. Runs on the
+        server's event loop: no database, and no waiting for a change. Every change makes
+        another revision; rate() looks at the permission itself."""
+        with self._lock:
+            handle = self._handles.get(secret)
+            if handle is None or handle.offered:
+                return False
+            if not on() or handle.permit.revision != self._book.revision or not self._fresh(handle):
+                del self._handles[secret]
+                return False
+            self._handles[secret] = replace(handle, offered=True)
+            return True
+
+    def rate(self, secret: str, useful: bool, bridge) -> bool:
+        """The owner says whether this question was worth asking. False when it can't be
+        rated (any more). Whatever comes of it, the handle is used up first, so of several
+        windows one can win at most."""
+        with self._lock:
+            handle = self._handles.get(secret)
+            if handle is None or not handle.offered:
+                return False
+            del self._handles[secret]
+        if bridge is None or not self._fresh(handle) or self.permit() != handle.permit:
+            return False
+        before = state, cues = self._load()
+        cue = cues.get(handle.memory_id)
+        if (state.store != handle.store or handle.reserved_at not in (state.last, state.before)
+                or cue is None or cue.stamp != handle.stamp or cue.asked != handle.asked):
+            return False
+        store, exist, rows = bridge.curiosity_anchors([*cues, *({state.memory_id} - {0, *cues})])
+        if not store or _another(state, cues, store, exist):
+            return False                                # the next look starts over
+        if not any((r["id"], r["created_at"]) == (cue.memory_id, cue.stamp) and r.get("askable") is True for r in rows):
+            return False
+        after = {**cues, cue.memory_id: replace(cue, progress=rated(cue.progress, useful))}
+        return self._save(handle.permit, before, state, after, lambda: self._fresh(handle))
 
     # ── For the owner to look at ─────────────────────────────────────────────
 
@@ -559,7 +697,8 @@ class Curiosity:
         return {"on": permit is not None, "last": self.last, "seconds_between": wait, "per_day": most,
                 "asked_last_day": sum(bool(t) and now - t < DAY for t in (state.last, state.before)),
                 "cues": [{"memory_id": cue.memory_id, "interest": round(interest(cue, now), 2), "novelty": round(cue.novelty, 2),
-                          "used_to_it": round(cue.exposure, 2), "asked": bool(cue.asked)} for cue in ranked]}
+                          "used_to_it": round(cue.exposure, 2), "asked": bool(cue.asked),
+                          "worth_asking": round(cue.progress, 2)} for cue in ranked]}
 
 
 # ── For the rest of Mindful ──────────────────────────────────────────────────
@@ -587,6 +726,15 @@ def note(receipts, admitted: Optional[Permit] = None) -> None:
         get().note(receipts, admitted)
 
 
+def offer(secret: str) -> bool:
+    """See Curiosity.offer(). Makes nothing: without an instance nothing was asked."""
+    return _instance is not None and _instance.offer(secret)
+
+
+def rate(secret: str, useful: bool, bridge) -> bool:
+    return on() and _instance is not None and _instance.rate(secret, useful, bridge)
+
+
 def tidy() -> None:
     """Off means that nothing it derived stays. From MINDBridge.recover(), so when
     Mindful starts. One small look when there is nothing to forget."""
@@ -597,7 +745,7 @@ def tidy() -> None:
     with closing(sqlite3.connect(book._db, timeout=2)) as c:
         kept = _kept(c)
     try:
-        if CUES not in kept and (state := _state(kept)) == _only_times(state):
+        if CUES not in kept and FEEDBACK not in kept and (state := _state(kept)) == _only_times(state):
             return
     except ValueError:
         return                      # and there are no cues

@@ -382,6 +382,12 @@
     .message.user      { align-self: flex-end; }
     .message.companion { align-self: flex-start; }
     .message.system    { align-self: center; max-width: 100%; }
+    .question-feedback { display: flex; gap: 6px; margin-top: 4px; font-size: 11px; color: var(--text-dim); }
+    .question-feedback button { padding: 2px 8px; font: inherit; color: var(--text-dim); background: rgba(30, 37, 53, 0.6); border: 1px solid rgba(124, 106, 247, 0.22); border-radius: 7px; cursor: pointer; }
+    .question-feedback button:hover { color: var(--text); }
+    .question-feedback button:focus-visible { outline: 2px solid var(--accent); }
+    .question-feedback button:disabled { opacity: 0.5; cursor: default; }
+    .question-feedback span:focus { outline: none; }
     .bubble {
       padding: 8px 12px;
       border-radius: 12px;
@@ -1419,10 +1425,14 @@
         pollState(); pollXp();
         break;
       case 'OBSERVE':
-      case 'MUSE':
+      case 'MUSE': {
         showSpeechBubble(event.content, 8000);
-        addCompanionMessage(event.content);
+        const said = addCompanionMessage(event.content);
+        if (event.type === 'MUSE' && typeof event.feedback === 'string' && /^[A-Za-z0-9_-]{32}$/.test(event.feedback)) {
+          addQuestionFeedback(said, event.feedback);
+        }
         break;
+      }
       case 'TIRED':
         showSpeechBubble(event.content, 9000);
         addCompanionMessage(event.content);
@@ -1509,6 +1519,74 @@
     div.className = 'message companion';
     div.innerHTML = `<div class="bubble">${escapeHtml(text)}</div>`;
     document.getElementById('conversation').appendChild(div);
+    scrollToBottom();
+    return div;
+  }
+  // Under a question it asked out of curiosity: was it worth asking? Only a click sends
+  // anything, once. openQuestions has the newest handles, the oldest first, only on this
+  // page. A used one stays in it without `close`, so that the same question sent again gets
+  // no new buttons. It counts for the two as well, and is the first to make room.
+  const MAX_OPEN_QUESTIONS = 2, QUESTION_LIFE = 30 * 60 * 1000;
+  const openQuestions = [];
+  function questionIsFresh(question) {
+    const age = Date.now() - question.at, ticks = performance.now() - question.ticks;   // the second can't be set back
+    return age >= 0 && age < QUESTION_LIFE && ticks >= 0 && ticks < QUESTION_LIFE;
+  }
+  function dropQuestion(question) {
+    const close = question.close;
+    openQuestions.splice(openQuestions.indexOf(question), 1);
+    question.handle = question.close = null;
+    if (close) close("This question can't be rated any more.", false);
+  }
+  function dropOldQuestions() {
+    openQuestions.filter((q) => !questionIsFresh(q)).forEach(dropQuestion);
+  }
+  function addQuestionFeedback(message, handle) {
+    const again = openQuestions.some((q) => q.handle === handle);
+    dropOldQuestions();
+    if (again) return;
+    while (openQuestions.length >= MAX_OPEN_QUESTIONS) dropQuestion(openQuestions.find((q) => !q.close) || openQuestions[0]);
+    const question = { handle, at: Date.now(), ticks: performance.now(), close };
+    openQuestions.push(question);
+    const row = document.createElement('div'), note = document.createElement('span');
+    row.className = 'question-feedback';
+    row.setAttribute('role', 'group');
+    row.setAttribute('aria-label', 'Was this question worth asking?');
+    note.setAttribute('role', 'status');
+    note.tabIndex = -1;
+    const buttons = [['Worth asking', 'positive'], ['Not useful', 'negative']].map(([label, choice]) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = label;
+      button.addEventListener('click', () => send(choice));
+      row.appendChild(button);
+      return button;
+    });
+    row.appendChild(note);
+    // clicked: the answer to a click, after which the browser may have no button focused.
+    function close(text, clicked) {
+      const at = document.activeElement;
+      const here = buttons.includes(at) || (clicked && (!at || at === document.body));
+      buttons.forEach((b) => b.remove());
+      note.textContent = text;
+      // Not when the owner is typing by now, closed the chat or is in another program.
+      if (here && document.hasFocus() && chatPanelOpen && row.isConnected) note.focus({ preventScroll: true });
+    }
+    async function send(choice) {
+      dropOldQuestions();
+      if (!question.close) return;      // used, too old, or two newer ones came
+      const body = JSON.stringify({ handle: question.handle, choice });
+      question.close = null;
+      buttons.forEach((b) => { b.disabled = true; });
+      let text = 'That could not be saved.';
+      try {
+        const res = await fetch('/api/curiosity/feedback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+        if (res.ok) text = 'Thanks, noted.';
+        else if (res.status === 409) text = "This question can't be rated any more.";
+      } catch (_) {}
+      close(text, true);
+    }
+    message.appendChild(row);
     scrollToBottom();
   }
   function addSystemMessage(text) {

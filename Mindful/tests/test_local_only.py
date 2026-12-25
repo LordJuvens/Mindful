@@ -32,7 +32,8 @@ class LocalOnlyTest(unittest.TestCase):
 
     def test_other_websites(self):
         for h in ({"Origin": "https://evil.example"}, {"Origin": "null"}, {"Origin": "http://localhost:3000"}, {"Sec-Fetch-Site": "cross-site"}):
-            for path, method in (("/api/memory/summary", "GET"), ("/api/mic/start", "POST"), ("/api/skills/permission", "POST")):
+            for path, method in (("/api/memory/summary", "GET"), ("/api/mic/start", "POST"), ("/api/skills/permission", "POST"),
+                                 ("/api/curiosity/feedback", "POST")):
                 self.assertEqual(status({"Host": "localhost:7433", **h}, path, method), 403, (h, path))
 
     def test_dns_rebinding(self):

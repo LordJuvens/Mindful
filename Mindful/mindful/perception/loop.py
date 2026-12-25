@@ -661,7 +661,7 @@ class PerceptionLoop:
                 "timestamp": _now(),
                 "reason": f"curious about {choice.why}",
             }
-            if wonder.ask(choice, lambda: self.event_queue.put(event)):
+            if wonder.ask(choice, lambda: self.event_queue.put(event), event):
                 self._note_surfaced(EVENT_MUSE)
                 print("[loop] Curiosity question surfaced.")
         except Exception as e:

@@ -771,6 +771,37 @@ class LoopTest(Base):
             now.return_value=100+window.FRESH_S+1
             self.assertFalse(watcher.present)
 
+    def test_the_window_watcher_closes_its_database(self):
+        """Not only when Python collects them: until then Windows can't delete the file."""
+        opened, connect = [], sqlite3.connect
+
+        def remember(*args, **kwargs):
+            opened.append(connect(*args, **kwargs))
+            return opened[-1]
+
+        def assertClosed(count):
+            self.assertEqual(len(opened), count)
+            for c in opened:
+                with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+                    c.execute("SELECT 1")
+
+        path = os.path.join(os.path.dirname(self.db), "watched.db")
+        with patch.object(window.sqlite3, "connect", side_effect=remember):
+            watcher = window.WindowWatcher(path)
+            assertClosed(1)
+            watcher._pending = {("Editor", 9): 3600.0}
+            watcher._flush()
+            assertClosed(2)
+            self.assertEqual(watcher.routines()["top_apps"], [{"app": "Editor", "hours": 1.0}])     # it was committed
+            assertClosed(3)
+            watcher._pending = {("Editor", 9): 3600.0, ("Broken", object()): 1.0}
+            with self.assertRaises(sqlite3.Error):
+                watcher._flush()
+            assertClosed(4)
+            self.assertEqual(watcher.routines()["hours_observed"], 1.0)                             # rolled back as a whole
+            assertClosed(5)
+        os.unlink(path)
+
     def test_no_lock_is_held_during_the_model(self):
         held = []
         self.answer = lambda: held.append(self.book.changing._is_owned() or self.wonder._lock.locked()) or "Well?"
