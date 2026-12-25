@@ -2,8 +2,11 @@
    a made-up page. No browser and no server. Run: node tests/curiosity_feedback.test.js */
 const assert = require('assert'), fs = require('fs'), path = require('path'), vm = require('vm');
 const source = fs.readFileSync(path.join(__dirname, '../frontend/index.html'), 'utf8').replace(/\r\n/g, '\n');
-const take = (name) => source.match(new RegExp(`^  function ${name}\\([^)]*\\) \\{[\\s\\S]*?^  }$`, 'm'))[0];
-const OURS = ['questionIsFresh', 'dropQuestion', 'dropOldQuestions', 'addQuestionFeedback'];
+const take = (name) => source.match(new RegExp(`^  (?:async )?function ${name}\\([^)]*\\) \\{[\\s\\S]*?^  }$`, 'm'))[0];
+const OURS = ['questionIsFresh', 'closeQuestion', 'dropQuestion', 'dropOldQuestions', 'dropPendingRatings', 'ratingRow', 'addToMessage', 'addQuestionFeedback', 'sendRating'];
+// How rows are added and trimmed: tests/renderer_retention.test.js.
+const ROWS = ['cutText', 'chatText', 'staysInView', 'trimConversation', 'followsLatest', 'changeConversation', 'addRow'];
+const limits = source.match(/^  const CHAT_MAX_ROWS = [\s\S]*?^  let latestTop = [^\n]*$/m)[0];
 const kept = source.match(/^  const MAX_OPEN_QUESTIONS = [^\n]*\n  const openQuestions = \[\];$/m)[0];
 const HANDLE = 'aB3_-'.repeat(6) + 'xy';
 const [A, B, C, D] = ['A', 'B', 'C', 'D'].map((c) => c.repeat(32));
@@ -37,7 +40,7 @@ function open() {
   };
   page.conversation = conversation;
   vm.createContext(page);
-  vm.runInContext([kept, ...['escapeHtml', 'scrollToBottom', 'addCompanionMessage', ...OURS, 'handleCompanionEvent'].map(take)].join('\n'), page);
+  vm.runInContext([limits, kept, ...['escapeHtml', 'scrollToBottom', ...ROWS, 'addCompanionMessage', ...OURS, 'handleCompanionEvent'].map(take)].join('\n'), page);
 }
 const say = (event) => { page.handleCompanionEvent(event); return page.conversation.children.at(-1); };
 const ask = (feedback) => say({ type: 'MUSE', content: 'Well?', feedback });
@@ -133,7 +136,7 @@ function closed(message, old) {
   assert.deepStrictEqual(Array.from(known(), (q) => q.handle), [A, C]);
   assert.strictEqual(buttons(waiting).length, 2);
 
-  // One that makes room while its answer is on the way still ends with that answer.
+  // One that makes room while its answer is on the way is let go: that answer changes nothing.
   open();
   let arrive;
   answer = () => new Promise((done) => { arrive = done; });
@@ -143,7 +146,8 @@ function closed(message, old) {
   assert.strictEqual(known().length, 2);
   arrive({ ok: true, status: 200 });
   await settle();
-  assert.ok(note(onTheWay).textContent.includes('noted'));
+  assert.strictEqual(note(onTheWay).textContent, 'Rating no longer tracked here.');
+  assert.deepStrictEqual([buttons(onTheWay).length, focused.length], [0, 0]);
   assert.deepStrictEqual(sent(), [A]);
 
   // The same handle again: the words are shown, but there is one pair of buttons, also after it was used or is too old.

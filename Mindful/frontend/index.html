@@ -372,9 +372,11 @@
       display: flex;
       flex-direction: column;
       gap: 8px;
+      overflow-anchor: none;   /* changeConversation() keeps the place; both together would move it twice */
       scrollbar-width: thin;
       scrollbar-color: rgba(124, 106, 247, 0.3) transparent;
     }
+    #older-notice { align-self: center; font-size: 11px; color: var(--text-dim); }   /* no display here: it starts hidden */
     #conversation::-webkit-scrollbar { width: 6px; }
     #conversation::-webkit-scrollbar-thumb { background: rgba(124, 106, 247, 0.3); border-radius: 3px; }
 
@@ -776,7 +778,7 @@
         <span class="xp-level" id="xp-level">Lv 1</span>
       </div>
 
-      <div id="conversation"></div>
+      <div id="conversation"><div id="older-notice" role="note" hidden>Older messages are not shown in this view.</div></div>
 
       <div class="info-panel" id="info-details">
         <div><span>Identity:</span> <strong id="info-summary-identity">—</strong></div>
@@ -921,6 +923,7 @@
   let spriteEngine = null;
   let speechBubbleTimer = null;
   let sseSource = null;
+  let sseRetryTimer = null;
   let isWaitingForResponse = false;
   let isSleeping = false;
   let chatPanelOpen = false;
@@ -1028,6 +1031,7 @@
     installChatPanelDrag();
 
     setupInput();
+    watchPageLifecycle();
     connectSSE();
     pollState();
     pollXp();
@@ -1172,7 +1176,7 @@
     opts = opts || {};
     let content = ('' + text).trim();
     if (content.length > SPEECH_MAX_CHARS) {
-      content = content.slice(0, SPEECH_MAX_CHARS - 1).trimEnd() + '…';
+      content = cutText(content, SPEECH_MAX_CHARS - 1).trimEnd() + '…';
     }
 
     const bubble = document.getElementById('speech-bubble');
@@ -1406,16 +1410,45 @@
   }
 
   // ── SSE ─────────────────────────────────────────────────────────────────────
+  // One stream or one waiting retry, never both. A failed stream is closed at once, which
+  // stops the browser's own retry. Callbacks of a stream or timer that was replaced do nothing.
+  const SSE_RETRY_MS = 5000;
+  function closeSSE() {
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = null;
+    const old = sseSource;
+    sseSource = null;
+    if (!old) return;
+    old.onmessage = old.onerror = null;
+    try { old.close(); } catch (_) {}
+  }
+  function retrySSE() {
+    closeSSE();
+    const timer = setTimeout(() => {
+      if (timer === sseRetryTimer) connectSSE();
+    }, SSE_RETRY_MS);
+    sseRetryTimer = timer;
+  }
   function connectSSE() {
-    if (sseSource) try { sseSource.close(); } catch (_) {}
-    sseSource = new EventSource('/api/events');
-    sseSource.onmessage = (e) => {
+    closeSSE();
+    let source;
+    try { source = new EventSource('/api/events'); } catch (_) { retrySSE(); return; }
+    sseSource = source;
+    source.onmessage = (e) => {
+      if (source !== sseSource) return;
       try {
         const event = JSON.parse(e.data);
         handleCompanionEvent(event);
       } catch (_) { /* heartbeat/bad payload */ }
     };
-    sseSource.onerror = () => { setTimeout(connectSSE, 5000); };
+    source.onerror = () => { if (source === sseSource) retrySSE(); };
+  }
+  // The browser can keep a page that was left and show it again (persisted), without loading it.
+  function watchPageLifecycle() {
+    window.addEventListener('pagehide', () => { closeSSE(); dropPendingRatings(); });
+    window.addEventListener('pageshow', (e) => {
+      if (e.persisted && !sseSource && sseRetryTimer === null) connectSSE();
+    });
   }
 
   function handleCompanionEvent(event) {
@@ -1507,47 +1540,141 @@
   }
 
   // ── Conversation ───────────────────────────────────────────────────────────
-  function addUserMessage(text) {
+  // This view has the newest messages only. That is about what is drawn: what is sent, answered
+  // and remembered doesn't change, and what leaves the view is kept nowhere on this page.
+  // Text is counted in UTF-16 units. Rows and text include the notice and everything that has to
+  // stay (staysInView), which fits together with the newest message. An answer has at most 460
+  // tokens (personality.py: stage_budget), far below CHAT_STREAM_TEXT.
+  const CHAT_MAX_ROWS = 120, CHAT_MAX_TEXT = 100000;
+  const CHAT_ROW_TEXT = 12000, CHAT_STREAM_TEXT = 32000;   // one message; the answer to the owner
+  const CHAT_RATING_TEXT = 40;                             // the most that rating a question adds
+  const CHAT_CUT = '\n\n[Long message: only the first part is shown in this view.]';
+  const questionRows = new WeakMap();   // a message with a rating: how to let go of it
+  let activeChat = null;                // the rows of the message being answered: { user, stream }
+  let latestTop = Infinity;             // where the last scrollToBottom() ended
+
+  /** The first `max` units at most, without half a surrogate pair at the end. */
+  function cutText(text, max) {
+    if (text.length <= max) return text;
+    const last = text.charCodeAt(max - 1);
+    return text.slice(0, last >= 0xD800 && last <= 0xDBFF ? max - 1 : max);
+  }
+  function chatText(text, max) {
+    text = '' + text;
+    return text.length <= max ? text : cutText(text, max - CHAT_CUT.length) + CHAT_CUT;
+  }
+  function staysInView(row) {
+    return !!activeChat && (row === activeChat.user || row === activeChat.stream)
+      || row.id === 'typing-indicator-wrap'
+      || openQuestions.some((q) => q.message === row && questionIsFresh(q))
+      || row.contains(document.activeElement);
+  }
+  function trimConversation(conv) {
+    const notice = document.getElementById('older-notice');
+    const rows = Array.from(conv.children).filter((row) => row !== notice);
+    // The answer counts as if it were complete, so that nothing has to go while it comes in.
+    const size = (row) => activeChat && row === activeChat.stream ? CHAT_STREAM_TEXT
+      : row.textContent.length + (questionRows.has(row) ? CHAT_RATING_TEXT : 0);
+    let count = rows.length + 1, text = rows.reduce((sum, row) => sum + size(row), notice.textContent.length);
+    for (const row of rows) {
+      if (count <= CHAT_MAX_ROWS && text <= CHAT_MAX_TEXT) break;
+      if (staysInView(row)) continue;
+      count -= 1;
+      text -= size(row);
+      const forget = questionRows.get(row);
+      questionRows.delete(row);
+      if (forget) forget();
+      row.remove();
+      notice.hidden = false;
+    }
+  }
+  /** Is the end in view, or was it before the window or the input field changed size? */
+  function followsLatest(conv) {
+    return !chatPanelOpen || !(conv.scrollHeight - conv.scrollTop - conv.clientHeight > 40)
+      || conv.scrollTop >= latestTop - 40;
+  }
+  /** Every new row goes through here. Someone reading older messages stays where they are. */
+  function changeConversation(change, toLatest) {
+    const conv = document.getElementById('conversation'), seen = [];
+    const follow = toLatest || followsLatest(conv);
+    if (!follow) {
+      const top = conv.getBoundingClientRect().top, notice = document.getElementById('older-notice');
+      for (const row of Array.from(conv.children)) {
+        const r = row.getBoundingClientRect();
+        if (row !== notice && r.bottom > top) seen.push([row, r.top]);
+      }
+    }
+    change(conv);
+    trimConversation(conv);
+    if (follow) { scrollToBottom(); return; }
+    latestTop = Infinity;
+    const anchor = seen.find(([row]) => row.isConnected);
+    if (anchor) conv.scrollTop += anchor[0].getBoundingClientRect().top - anchor[1];
+  }
+  function addRow(div, toLatest) {
+    changeConversation((conv) => conv.appendChild(div), toLatest);
+  }
+  /** The answer so far. Called for every token, so it only looks at the scroll position. */
+  function showAnswer(bubble, text) {
+    const follow = followsLatest(document.getElementById('conversation'));
+    bubble.textContent = chatText(text, CHAT_STREAM_TEXT);
+    if (follow) scrollToBottom(); else latestTop = Infinity;
+  }
+  function addUserMessage(text, chat) {
     const div = document.createElement('div');
     div.className = 'message user';
-    div.innerHTML = `<div class="bubble">${escapeHtml(text)}</div>`;
-    document.getElementById('conversation').appendChild(div);
-    scrollToBottom();
+    div.innerHTML = `<div class="bubble">${escapeHtml(chatText(text, CHAT_ROW_TEXT))}</div>`;
+    if (chat) chat.user = div;          // before it is added, so that it can't be trimmed
+    addRow(div, true);
   }
   function addCompanionMessage(text) {
     const div = document.createElement('div');
     div.className = 'message companion';
-    div.innerHTML = `<div class="bubble">${escapeHtml(text)}</div>`;
-    document.getElementById('conversation').appendChild(div);
-    scrollToBottom();
+    div.innerHTML = `<div class="bubble">${escapeHtml(chatText(text, CHAT_ROW_TEXT))}</div>`;
+    addRow(div);
     return div;
   }
   // Under a question it asked out of curiosity: was it worth asking? Only a click sends
   // anything, once. openQuestions has the newest handles, the oldest first, only on this
-  // page. A used one stays in it without `close`, so that the same question sent again gets
-  // no new buttons. It counts for the two as well, and is the first to make room.
+  // page. `shown` and `message` are what a question holds of the page, `request` can cancel
+  // the rating on its way. An answered one stays in the list without these, so that the same
+  // question sent again gets no new buttons. It counts for the two, and is the first to make room.
   const MAX_OPEN_QUESTIONS = 2, QUESTION_LIFE = 30 * 60 * 1000;
   const openQuestions = [];
   function questionIsFresh(question) {
     const age = Date.now() - question.at, ticks = performance.now() - question.ticks;   // the second can't be set back
     return age >= 0 && age < QUESTION_LIFE && ticks >= 0 && ticks < QUESTION_LIFE;
   }
-  function dropQuestion(question) {
-    const close = question.close;
-    openQuestions.splice(openQuestions.indexOf(question), 1);
-    question.handle = question.close = null;
-    if (close) close("This question can't be rated any more.", false);
+  /** Words instead of the buttons, once; after that the question holds nothing of the page.
+      `mayFocus`: may the words take the focus, when it was at document.activeElement? */
+  function closeQuestion(question, text, mayFocus) {
+    const { shown, message } = question;
+    question.shown = question.message = question.request = null;
+    if (!shown) return;
+    questionRows.delete(message);
+    const here = mayFocus(document.activeElement, shown.buttons);
+    shown.buttons.forEach((b) => b.remove());
+    shown.note.textContent = text;
+    // Not when the owner is typing by now, closed the chat or is in another program.
+    if (here && document.hasFocus() && chatPanelOpen && shown.note.isConnected) shown.note.focus({ preventScroll: true });
+  }
+  /** Too old, no room, trimmed or the page is left. A rating on its way is cancelled and not
+      sent again, and its late answer finds nothing. The server may still have counted it. */
+  function dropQuestion(question, trimmed) {
+    const { request, used } = question, i = openQuestions.indexOf(question);
+    if (i >= 0) openQuestions.splice(i, 1);
+    question.handle = null;
+    closeQuestion(question, trimmed ? '' : used ? 'Rating no longer tracked here.' : "This question can't be rated any more.",
+      (at, buttons) => !trimmed && !used && buttons.includes(at));
+    if (request) request.abort();
   }
   function dropOldQuestions() {
-    openQuestions.filter((q) => !questionIsFresh(q)).forEach(dropQuestion);
+    openQuestions.filter((q) => !questionIsFresh(q)).forEach((q) => dropQuestion(q));
   }
-  function addQuestionFeedback(message, handle) {
-    const again = openQuestions.some((q) => q.handle === handle);
-    dropOldQuestions();
-    if (again) return;
-    while (openQuestions.length >= MAX_OPEN_QUESTIONS) dropQuestion(openQuestions.find((q) => !q.close) || openQuestions[0]);
-    const question = { handle, at: Date.now(), ticks: performance.now(), close };
-    openQuestions.push(question);
+  function dropPendingRatings() {
+    openQuestions.filter((q) => q.used && q.shown).forEach((q) => dropQuestion(q));
+  }
+  function ratingRow(send) {
     const row = document.createElement('div'), note = document.createElement('span');
     row.className = 'question-feedback';
     row.setAttribute('role', 'group');
@@ -1563,38 +1690,47 @@
       return button;
     });
     row.appendChild(note);
-    // clicked: the answer to a click, after which the browser may have no button focused.
-    function close(text, clicked) {
-      const at = document.activeElement;
-      const here = buttons.includes(at) || (clicked && (!at || at === document.body));
-      buttons.forEach((b) => b.remove());
-      note.textContent = text;
-      // Not when the owner is typing by now, closed the chat or is in another program.
-      if (here && document.hasFocus() && chatPanelOpen && row.isConnected) note.focus({ preventScroll: true });
-    }
-    async function send(choice) {
-      dropOldQuestions();
-      if (!question.close) return;      // used, too old, or two newer ones came
-      const body = JSON.stringify({ handle: question.handle, choice });
-      question.close = null;
-      buttons.forEach((b) => { b.disabled = true; });
-      let text = 'That could not be saved.';
-      try {
-        const res = await fetch('/api/curiosity/feedback', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
-        if (res.ok) text = 'Thanks, noted.';
-        else if (res.status === 409) text = "This question can't be rated any more.";
-      } catch (_) {}
-      close(text, true);
-    }
-    message.appendChild(row);
-    scrollToBottom();
+    return { row, note, buttons };
+  }
+  function addToMessage(message, row) {
+    changeConversation(() => message.appendChild(row));
+  }
+  function addQuestionFeedback(message, handle) {
+    const again = openQuestions.some((q) => q.handle === handle);
+    dropOldQuestions();
+    if (again || !message.isConnected) return;      // or there was no room for the message itself
+    // An answered one makes room first: dropping the oldest can cancel a rating on its way.
+    while (openQuestions.length >= MAX_OPEN_QUESTIONS) dropQuestion(openQuestions.find((q) => !q.shown) || openQuestions[0]);
+    const question = { handle, at: Date.now(), ticks: performance.now(), message, shown: null, request: null, used: false };
+    question.shown = ratingRow((choice) => sendRating(question, choice));
+    openQuestions.push(question);
+    questionRows.set(message, () => dropQuestion(question, true));
+    addToMessage(message, question.shown.row);
+  }
+  // This can wait for long, so it may reach the page only through `question`.
+  async function sendRating(question, choice) {
+    dropOldQuestions();
+    if (question.used || !question.shown) return;   // used, too old, or two newer ones came
+    question.used = true;
+    question.shown.buttons.forEach((b) => { b.disabled = true; });
+    if (typeof AbortController === 'function') question.request = new AbortController();
+    let text = 'That could not be saved.';
+    try {
+      const res = await fetch('/api/curiosity/feedback', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ handle: question.handle, choice }), signal: question.request ? question.request.signal : undefined });
+      if (res.ok) text = 'Thanks, noted.';
+      else if (res.status === 409) text = "This question can't be rated any more.";
+    } catch (_) {}
+    if (!question.shown) return;                    // dropped meanwhile
+    if (!questionIsFresh(question)) { dropQuestion(question); return; }
+    // After the click the browser may have no button focused.
+    closeQuestion(question, text, (at, buttons) => !at || at === document.body || buttons.includes(at));
   }
   function addSystemMessage(text) {
     const div = document.createElement('div');
     div.className = 'message system';
-    div.innerHTML = `<div class="bubble">${escapeHtml(text)}</div>`;
-    document.getElementById('conversation').appendChild(div);
-    scrollToBottom();
+    div.innerHTML = `<div class="bubble">${escapeHtml(chatText(text, CHAT_ROW_TEXT))}</div>`;
+    addRow(div);
   }
   function addTypingIndicator() {
     removeTypingIndicator();
@@ -1606,8 +1742,7 @@
         <div class="typing-dot"></div>
         <div class="typing-dot"></div>
       </div>`;
-    document.getElementById('conversation').appendChild(div);
-    scrollToBottom();
+    addRow(div);
   }
   function removeTypingIndicator() {
     const el = document.getElementById('typing-indicator-wrap');
@@ -1616,6 +1751,7 @@
   function scrollToBottom() {
     const conv = document.getElementById('conversation');
     conv.scrollTop = conv.scrollHeight;
+    latestTop = conv.scrollTop;
   }
 
   // ── Input ──────────────────────────────────────────────────────────────────
@@ -1641,7 +1777,8 @@
     input.value = '';
     input.style.height = 'auto';
 
-    addUserMessage(text);
+    const chat = activeChat = { user: null, stream: null };   // these two rows stay until `finally`
+    addUserMessage(text, chat);
     isWaitingForResponse = true;
     if (spriteEngine) spriteEngine.setState(window.MINDFUL_SPRITE_STATES.TALKING);
     document.getElementById('send-btn').disabled = true;
@@ -1653,10 +1790,10 @@
     const streamInner = document.createElement('div');
     streamInner.className = 'bubble';
     streamWrap.appendChild(streamInner);
-    document.getElementById('conversation').appendChild(streamWrap);
     // Show a blinking cursor while waiting for first token
     streamInner.innerHTML = '<span class="stream-cursor">▍</span>';
-    scrollToBottom();
+    chat.stream = streamWrap;
+    addRow(streamWrap, true);
 
     try {
       const response = await fetch('/api/chat/stream', {
@@ -1691,9 +1828,9 @@
 
           if (evt.t !== undefined) {
             // Token chunk — append and update bubble
-            accText += evt.t;
-            streamInner.textContent = accText;
-            scrollToBottom();
+            // (one unit over the limit is enough for chatText to say that there is more)
+            accText = (accText + evt.t).slice(0, CHAT_STREAM_TEXT + 1);
+            showAnswer(streamInner, accText);
           } else if (evt.retry) {
             // Quality check failed — clear and wait for committed text
             accText = '';
@@ -1701,16 +1838,14 @@
           } else if (evt.done) {
             // Committed final text
             finalText = evt.text || accText;
-            streamInner.textContent = finalText;
-            scrollToBottom();
+            showAnswer(streamInner, finalText);
             showSpeechBubble(finalText, 10000);
             if (evt.mood) {
               document.getElementById('mood-badge').textContent = evt.mood;
               document.getElementById('state-dot').className = 'mood-' + evt.mood;
             }
           } else if (evt.error) {
-            streamInner.textContent = evt.error;
-            scrollToBottom();
+            showAnswer(streamInner, evt.error);
           }
         }
       }
@@ -1719,8 +1854,7 @@
       streamWrap.removeAttribute('id');
 
     } catch (_) {
-      const wrap = document.getElementById('streaming-bubble-wrap');
-      if (wrap) wrap.remove();
+      streamWrap.remove();
       addSystemMessage("Couldn't reach Mindful.");
     } finally {
       isWaitingForResponse = false;
@@ -1728,6 +1862,7 @@
         spriteEngine.setState(window.MINDFUL_SPRITE_STATES.IDLE);
       }
       document.getElementById('send-btn').disabled = false;
+      changeConversation(() => { if (activeChat === chat) activeChat = null; });
       pollState();
       pollXp();
     }
