@@ -206,9 +206,12 @@ def begin_deep_sleep(
 
     # Stage 7: Generate wake message if no hatch
     if not hatch_happened:
-        wake_message = _generate_sleep_wake_message(
-            mind_bridge, state, len(screen_obs), may_think=_pause()
-        )
+        if mind_bridge.last_reflect_complete:
+            wake_message = _generate_sleep_wake_message(
+                mind_bridge, state, len(screen_obs), may_think=_pause()
+            )
+        else:
+            wake_message = "I'm back. The reflection was interrupted, so I'll leave it for another time."
 
     print("[sleep] Deep sleep complete.")
 

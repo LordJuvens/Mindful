@@ -800,7 +800,7 @@
 
       <div class="action-row">
         <button class="action-btn" id="reflect-btn">Reflect</button>
-        <button class="action-btn primary hidden" id="sleep-btn">Rest</button>
+        <button class="action-btn" id="sleep-btn" title="Start a deeper memory reflection">Deep sleep</button>
         <button class="action-btn" id="feed-btn" title="Share a document or text with your companion">Feed</button>
       </div>
     </div>
@@ -1097,6 +1097,7 @@
   }
 
   function updateState(state) {
+    const wasResting = currentState && currentState.resting === true;
     currentState = state;
     document.getElementById('companion-name').textContent =
       (state.is_hatched && state.name) ? state.name : (state.is_egg === false ? '?' : 'egg');
@@ -1107,7 +1108,7 @@
     const chip = document.getElementById('stage-chip');
     if (chip && state.stage_label) chip.textContent = state.stage_label;
 
-    const mood = state.mood || 'curious';
+    const mood = state.resting === true ? 'dreaming' : (state.mood || 'curious');
     document.getElementById('mood-badge').textContent = mood;
     document.getElementById('state-dot').className = 'mood-' + mood;
 
@@ -1126,11 +1127,11 @@
       showNameDialog(state);
     }
 
-    // Sleep rest button visibility (legacy fatigue path)
-    const sleepBtn = document.getElementById('sleep-btn');
-    const fatigue = parseInt(state.fatigue) || 0;
-    sleepBtn.classList.toggle('hidden', fatigue < 40);
-    sleepBtn.classList.toggle('visible', fatigue >= 40);
+    // Quiet self-rest has no popup, speech or owner action. Direct chat always wins.
+    if (spriteEngine && !isWaitingForResponse && !isSleeping) {
+      if (state.resting === true && !wasResting) spriteEngine.setState(window.MINDFUL_SPRITE_STATES.SLEEPING);
+      else if (wasResting && state.resting !== true) spriteEngine.setState(window.MINDFUL_SPRITE_STATES.IDLE);
+    }
   }
 
   function updateStatus(status) {
@@ -1467,15 +1468,9 @@
         break;
       }
       case 'TIRED':
-        showSpeechBubble(event.content, 9000);
-        addCompanionMessage(event.content);
-        break;
       case 'SLEEP':
       case 'REQUEST_SLEEP':
-        showSpeechBubble(event.content || 'I need to rest.', 9000);
-        addCompanionMessage(event.content || 'I need to rest.');
-        document.getElementById('sleep-btn').classList.remove('hidden');
-        document.getElementById('sleep-btn').classList.add('visible');
+        // Ignore queued legacy fatigue prompts. Rest is private and automatic.
         break;
       case 'REFLECT':
         addSystemMessage('Consolidating…');
@@ -1961,7 +1956,9 @@
           addCompanionMessage(data.wake_message);
           showSpeechBubble(data.wake_message, 9000);
         }
-        addSystemMessage('Deep sleep complete.');
+        addSystemMessage(data.reflection_complete === false ? 'Rest finished; reflection interrupted.' : 'Deep sleep complete.');
+      } else {
+        overlay.classList.remove('active');
       }
     } catch (_) {
       sleepText.textContent = 'Something interrupted the sleep.';

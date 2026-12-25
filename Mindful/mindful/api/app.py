@@ -380,6 +380,7 @@ async def get_state():
         "name": state_data.get("name"),
         "fatigue": int(state_data.get("fatigue", 0)),
         "mood": state_data.get("mood", "curious"),
+        "resting": bool(_perception_loop is not None and _perception_loop.resting()),
         "is_hatched": bool(state_data.get("is_hatched", 0)),
         "session_count": int(state_data.get("session_count", 0)),
         "hatch_date": state_data.get("hatch_date"),
@@ -505,7 +506,7 @@ async def trigger_deep_sleep():
     except Exception as e:
         print(f"[api] deep-reflect XP grant error: {e}")
 
-    return JSONResponse({"wake_message": wake_message})
+    return JSONResponse({"wake_message": wake_message, "reflection_complete": bool(_mind_bridge.last_reflect_complete)})
 
 
 def _still_right(event: dict) -> Optional[dict]:

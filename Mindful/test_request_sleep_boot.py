@@ -1,290 +1,145 @@
-"""
-test_request_sleep_boot.py — Boot test for REQUEST_SLEEP action.
-
-Covers:
-  1. EVENT_REQUEST_SLEEP constant exists and is distinct from other events
-  2. REQUEST_SLEEP is accepted by _decide() validation (not silenced)
-  3. REQUEST_SLEEP pushed to queue on first call (no prior cooldown)
-  4. REQUEST_SLEEP blocked within cooldown window
-  5. REQUEST_SLEEP fires again after cooldown expires
-  6. REQUEST_SLEEP and DEEP_REFLECT cooldowns are fully independent
-  7. Fallback content used when _decide() returns empty string
-  8. Cooldown log message emitted when suppressed
-  9. _last_request_sleep_time is set on fire, unchanged on block
-
-All tests are offline — no Ollama connection required.
-_decide() is patched to return controlled values throughout.
-"""
-
+"""Offline regression for quiet autonomous rest, replacing the obsolete request-to-owner contract."""
 from __future__ import annotations
 
 import queue
-import sys
-import time
 import unittest
-from io import StringIO
 from unittest.mock import MagicMock, patch
 
-# ── The Mindful directory is the working directory for pytest; the real
-#    `mindful` package is importable without any path manipulation. ─────────────
-
-from mindful.perception.loop import (
-    EVENT_DEEP_REFLECT,
-    EVENT_MUSE,
-    EVENT_OBSERVE,
-    EVENT_REQUEST_SLEEP,
-    EVENT_SILENT,
-    EVENT_SLEEP,
-    EVENT_TIRED,
-    PerceptionLoop,
-)
+from mindful.perception import loop as mod
+from mindful.companion import reflect
 
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+class QuietRestTest(unittest.TestCase):
+    def setUp(self):
+        self.state, self.mind, self.events = MagicMock(), MagicMock(), queue.Queue()
+        self.state.get.return_value = {"fatigue": 70, "xp_total": 0, "is_hatched": 1, "name": "Echo", "species": "wraith", "mood": "tired"}
+        self.loop = mod.PerceptionLoop(self.state, self.mind, self.events)
+        self.loop.running = True
+        self.loop._ticks_since_start = mod.STARTUP_GRACE_TICKS + 1
+        self.now, self.wall = 100.0, 10000.0
+        self.loop.last_conversation_time = self.wall - mod.CHAT_GRACE - 1
+        for change in (patch.object(mod.time, "monotonic", side_effect=lambda: self.now),
+                       patch.object(mod.time, "time", side_effect=lambda: self.wall),
+                       patch.object(mod, "_conversation_active", MagicMock(**{"is_set.return_value": False})),
+                       patch.object(mod, "_memory_revision", return_value=1)):
+            change.start()
+            self.addCleanup(change.stop)
 
-def _make_loop() -> tuple[PerceptionLoop, queue.Queue]:
-    """Return a PerceptionLoop wired to mock state/mind and a live Queue."""
-    state = MagicMock()
-    state.get.return_value = {
-        "fatigue": 70,
-        "is_hatched": 1,
-        "name": "Echo",
-        "species": "wraith",
-        "mood": "tired",
-    }
-    state.session_minutes.return_value = 45
+    def fire(self, action, content="You need to rest."):
+        with patch.object(self.loop, "_decide", return_value=(action, content, "synthetic")):
+            self.loop._run_full_perception()
 
-    mind = MagicMock()
-    mind.retrieve_recent.return_value = []
-    mind.get_beliefs.return_value = []
-    mind.count_since_reflect.return_value = 0
+    def test_legacy_constants_still_distinct(self):
+        self.assertEqual(mod.EVENT_REQUEST_SLEEP, "REQUEST_SLEEP")
+        self.assertEqual(len({mod.EVENT_SILENT, mod.EVENT_OBSERVE, mod.EVENT_MUSE, *mod._REST_ACTIONS, mod.EVENT_DEEP_REFLECT}), 7)
 
-    eq: queue.Queue = queue.Queue()
-    loop = PerceptionLoop(state=state, mind_bridge=mind, event_queue=eq)
-    return loop, eq
+    def test_legacy_model_rest_actions_never_speak_or_wait(self):
+        for action in mod._REST_ACTIONS:
+            self.fire(action)
+            self.fire(action, "")
+        self.assertTrue(self.events.empty())
+        self.assertFalse(self.loop._sleep_requested)
+        self.assertIsNone(self.loop._rest_started)
+        self.assertEqual(self.loop._last_request_sleep_time, 0.0)
 
+    def test_owner_fatigue_projection_is_not_an_observation(self):
+        for content in ("You should rest.", "You deserve a break.", "You look tired.", "You're really exhausted.", "You need to go to bed.", "You would be tired.", "Are you tired?", "I need to rest."):
+            self.fire(mod.EVENT_OBSERVE, content)
+            self.fire(mod.EVENT_MUSE, content)
+            self.fire(mod.EVENT_DEEP_REFLECT, content)
+        self.assertTrue(self.events.empty())
+        self.fire(mod.EVENT_OBSERVE, "The colors on that painting look beautiful.")
+        self.assertEqual(self.events.get_nowait()["content"], "The colors on that painting look beautiful.")
 
-def _fire(loop: PerceptionLoop, action: str, content: str = "need rest") -> None:
-    """Patch _decide() to return a fixed action and call _run_full_perception()."""
-    with patch.object(loop, "_decide", return_value=(action, content, "test reason")):
-        loop._run_full_perception()
+    def test_still_can_reflect_without_repeat(self):
+        self.fire(mod.EVENT_REQUEST_SLEEP)
+        self.fire(mod.EVENT_DEEP_REFLECT, "Consolidating memories.")
+        self.assertEqual(self.events.get_nowait()["type"], mod.EVENT_DEEP_REFLECT)
+        self.fire(mod.EVENT_DEEP_REFLECT, "Again.")
+        self.assertTrue(self.events.empty())
 
+    def test_threshold_uses_own_energy_not_model(self):
+        self.assertFalse(self.loop._quiet_rest_tick(mod.FATIGUE_SLEEP_SUGGESTION - 1))
+        self.assertTrue(self.loop._quiet_rest_tick(mod.FATIGUE_SLEEP_SUGGESTION))
+        self.assertTrue(self.loop.resting())
+        self.assertTrue(self.events.empty())
+        self.state.reduce_fatigue.assert_not_called()
 
-# ── Test classes ──────────────────────────────────────────────────────────────
+    def test_skip_all_background_during_rest(self):
+        self.assertTrue(self.loop._quiet_rest_tick(70))
+        with patch.object(self.loop, "_maybe_emerge", side_effect=AssertionError), patch.object(self.loop, "_refresh_window_line", side_effect=AssertionError), patch.object(self.loop, "_check_curiosity", side_effect=AssertionError), patch.object(self.loop, "_run_full_perception", side_effect=AssertionError), patch.object(self.loop, "_run_inner_monologue", side_effect=AssertionError):
+            self.loop.tick()
+        self.mind.count_since_reflect.assert_not_called()
+        self.state.add_fatigue.assert_not_called()
+        self.assertTrue(self.events.empty())
 
-class TestRequestSleepConstant(unittest.TestCase):
-    """EVENT_REQUEST_SLEEP constant must exist, be correctly valued, and be unique."""
+    def test_completes_once_without_progress_credit_and_cooldown(self):
+        self.loop._quiet_rest_tick(100)
+        self.now += mod.QUIET_REST_SECONDS - 1
+        self.assertTrue(self.loop._quiet_rest_tick(100))
+        self.state.reduce_fatigue.assert_not_called()
+        self.now += 1
+        self.assertTrue(self.loop._quiet_rest_tick(100))
+        self.state.reduce_fatigue.assert_called_once_with(mod.QUIET_REST_RELIEF)
+        self.assertFalse(self.loop.resting())
+        self.assertFalse(self.loop._quiet_rest_tick(100))
+        self.state.increment_reflect_count.assert_not_called()
+        self.state.add_xp.assert_not_called()
+        self.fire(mod.EVENT_DEEP_REFLECT, "Must rest again.")
+        self.assertTrue(self.events.empty())
+        self.now += mod.SELF_REFLECT_COOLDOWN
+        self.assertTrue(self.loop._quiet_rest_tick(100))
 
-    def test_constant_value(self):
-        self.assertEqual(EVENT_REQUEST_SLEEP, "REQUEST_SLEEP")
+    def test_owner_chat_wakes_immediately_without_fake_relief(self):
+        self.loop._quiet_rest_tick(70)
+        self.loop.record_conversation()
+        self.assertFalse(self.loop.resting())
+        self.now += mod.QUIET_REST_SECONDS
+        self.assertFalse(self.loop._quiet_rest_tick(70))
+        self.state.reduce_fatigue.assert_not_called()
+        self.assertTrue(self.events.empty())
 
-    def test_constant_is_unique(self):
-        other_events = {
-            EVENT_SILENT, EVENT_OBSERVE, EVENT_MUSE,
-            EVENT_TIRED, EVENT_SLEEP, EVENT_DEEP_REFLECT,
-        }
-        self.assertNotIn(
-            EVENT_REQUEST_SLEEP, other_events,
-            "REQUEST_SLEEP must be distinct from all other event constants",
-        )
+    def test_recent_or_active_chat_and_startup_grace_prevent_rest(self):
+        self.loop.last_conversation_time = self.wall
+        self.assertFalse(self.loop._quiet_rest_tick(100))
+        self.loop.last_conversation_time -= mod.CHAT_GRACE + 1
+        mod._conversation_active.is_set.return_value = True
+        self.assertFalse(self.loop._quiet_rest_tick(100))
+        mod._conversation_active.is_set.return_value = False
+        self.loop._ticks_since_start = mod.STARTUP_GRACE_TICKS
+        self.assertFalse(self.loop._quiet_rest_tick(100))
 
-    def test_loop_has_last_request_sleep_time(self):
-        """PerceptionLoop.__init__ must initialise _last_request_sleep_time."""
-        loop, _ = _make_loop()
-        self.assertTrue(
-            hasattr(loop, "_last_request_sleep_time"),
-            "PerceptionLoop must have _last_request_sleep_time attribute",
-        )
-        self.assertEqual(loop._last_request_sleep_time, 0.0)
+    def test_clock_rollback_and_stop_are_not_completed_rest(self):
+        self.loop._quiet_rest_tick(70)
+        self.now -= 1
+        self.assertTrue(self.loop._quiet_rest_tick(70))
+        self.assertFalse(self.loop.resting())
+        self.state.reduce_fatigue.assert_not_called()
+        self.now += mod.SELF_REFLECT_COOLDOWN + 1
+        self.loop._quiet_rest_tick(70)
+        self.loop.stop()
+        self.assertFalse(self.loop.resting())
+        self.state.reduce_fatigue.assert_not_called()
 
+    def test_manual_sleep_restart_suppresses_immediate_deep_rest(self):
+        self.loop._thread = MagicMock()
+        with patch.object(mod.threading, "Thread"):
+            self.loop.start()
+        self.loop._ticks_since_start = mod.STARTUP_GRACE_TICKS + 1
+        self.assertFalse(self.loop._quiet_rest_tick(100))
+        self.fire(mod.EVENT_DEEP_REFLECT)
+        self.assertTrue(self.events.empty())
 
-class TestDecideValidation(unittest.TestCase):
-    """
-    REQUEST_SLEEP must survive _decide() validation (not be silenced).
-    Known-bad actions must still be silenced.
-    """
-
-    def test_request_sleep_not_silenced(self):
-        """REQUEST_SLEEP must reach the handler and produce a queued event."""
-        loop, eq = _make_loop()
-        _fire(loop, "REQUEST_SLEEP")
-        self.assertFalse(eq.empty(), "Queue must not be empty after REQUEST_SLEEP")
-        event = eq.get_nowait()
-        self.assertEqual(event["type"], EVENT_REQUEST_SLEEP)
-
-    def test_unknown_action_still_silenced(self):
-        """
-        Unrecognised model responses must be silenced by _decide()'s validation.
-
-        The validation lives INSIDE _decide(), so we must let the real _decide()
-        run — we mock requests.post to return a controlled Ollama response carrying
-        an unknown action, then confirm nothing reaches the queue.
-        """
-        import json as _json
-        loop, eq = _make_loop()
-
-        mock_resp = MagicMock()
-        mock_resp.json.return_value = {
-            "response": _json.dumps({
-                "action": "TOTALLY_UNKNOWN_ACTION",
-                "content": "this should be silenced",
-                "reason": "test",
-            })
-        }
-        mock_resp.raise_for_status.return_value = None
-
-        with patch("requests.post", return_value=mock_resp):
-            loop._run_full_perception()
-
-        self.assertTrue(eq.empty(),
-                        "Unknown model actions must be silenced by _decide() validation")
-
-    def test_deep_reflect_validation_unaffected(self):
-        """Adding REQUEST_SLEEP must not break DEEP_REFLECT validation."""
-        loop, eq = _make_loop()
-        _fire(loop, "DEEP_REFLECT", "I need to reflect.")
-        self.assertFalse(eq.empty())
-        self.assertEqual(eq.get_nowait()["type"], EVENT_DEEP_REFLECT)
-
-
-class TestRequestSleepCooldown(unittest.TestCase):
-    """Cooldown mechanics: fire / block / expire cycle."""
-
-    def test_first_call_enqueues(self):
-        """First REQUEST_SLEEP must always be enqueued (no prior cooldown set)."""
-        loop, eq = _make_loop()
-        _fire(loop, "REQUEST_SLEEP")
-        self.assertFalse(eq.empty(), "First REQUEST_SLEEP must be enqueued")
-        self.assertEqual(eq.get_nowait()["type"], EVENT_REQUEST_SLEEP)
-
-    def test_second_call_blocked_by_cooldown(self):
-        """Immediate second REQUEST_SLEEP must be blocked."""
-        loop, eq = _make_loop()
-        _fire(loop, "REQUEST_SLEEP")
-        eq.get_nowait()           # consume first event
-        _fire(loop, "REQUEST_SLEEP")
-        self.assertTrue(eq.empty(), "Second REQUEST_SLEEP must be blocked by cooldown")
-
-    def test_fires_again_after_cooldown(self):
-        """REQUEST_SLEEP must fire again once the cooldown window has passed."""
-        loop, eq = _make_loop()
-        _fire(loop, "REQUEST_SLEEP")
-        eq.get_nowait()
-        # Backdate the timestamp past the 1800s cooldown
-        loop._last_request_sleep_time -= 1801
-        _fire(loop, "REQUEST_SLEEP")
-        self.assertFalse(eq.empty(), "REQUEST_SLEEP must fire again after cooldown expires")
-        self.assertEqual(eq.get_nowait()["type"], EVENT_REQUEST_SLEEP)
-
-    def test_cooldown_log_message_when_blocked(self):
-        """A log message with 'REQUEST_SLEEP cooldown active' must appear when blocked."""
-        loop, eq = _make_loop()
-        _fire(loop, "REQUEST_SLEEP")
-        eq.get_nowait()
-        captured = StringIO()
-        with patch("sys.stdout", captured):
-            _fire(loop, "REQUEST_SLEEP")
-        output = captured.getvalue()
-        self.assertIn("REQUEST_SLEEP cooldown active", output)
-        self.assertIn("remaining", output)
-
-    def test_event_content_from_decide(self):
-        """Content returned by _decide() must appear verbatim in the queued event."""
-        loop, eq = _make_loop()
-        _fire(loop, "REQUEST_SLEEP", content="The weight of it all — I need to rest.")
-        event = eq.get_nowait()
-        self.assertEqual(event["content"], "The weight of it all — I need to rest.")
-
-    def test_fallback_content_when_decide_returns_empty(self):
-        """Empty content from _decide() must be replaced by the non-empty fallback."""
-        loop, eq = _make_loop()
-        with patch.object(loop, "_decide",
-                          return_value=(EVENT_REQUEST_SLEEP, "", "fatigue")):
-            loop._run_full_perception()
-        event = eq.get_nowait()
-        self.assertTrue(bool(event["content"]),
-                        "Empty _decide() content must be replaced by fallback text")
-
-    def test_event_has_required_fields(self):
-        """Queued event must carry type, content, timestamp, and reason."""
-        loop, eq = _make_loop()
-        _fire(loop, "REQUEST_SLEEP", content="Resting now.")
-        event = eq.get_nowait()
-        for field in ("type", "content", "timestamp", "reason"):
-            self.assertIn(field, event, f"Event missing required field: {field}")
-
-
-class TestCooldownIndependence(unittest.TestCase):
-    """
-    REQUEST_SLEEP and DEEP_REFLECT cooldowns are independent:
-    triggering one must not affect the availability of the other.
-    """
-
-    def test_request_sleep_does_not_consume_deep_reflect_cooldown(self):
-        """After REQUEST_SLEEP fires, DEEP_REFLECT must still be immediately available."""
-        loop, eq = _make_loop()
-        _fire(loop, "REQUEST_SLEEP")
-        eq.get_nowait()
-
-        _fire(loop, "DEEP_REFLECT", "reflecting now")
-        self.assertFalse(
-            eq.empty(),
-            "DEEP_REFLECT must fire immediately after REQUEST_SLEEP; cooldowns are independent",
-        )
-        self.assertEqual(eq.get_nowait()["type"], EVENT_DEEP_REFLECT)
-
-    def test_deep_reflect_does_not_consume_request_sleep_cooldown(self):
-        """After DEEP_REFLECT fires, REQUEST_SLEEP must still be immediately available."""
-        loop, eq = _make_loop()
-        _fire(loop, "DEEP_REFLECT", "reflecting now")
-        eq.get_nowait()
-
-        _fire(loop, "REQUEST_SLEEP")
-        self.assertFalse(
-            eq.empty(),
-            "REQUEST_SLEEP must fire immediately after DEEP_REFLECT; cooldowns are independent",
-        )
-        self.assertEqual(eq.get_nowait()["type"], EVENT_REQUEST_SLEEP)
-
-    def test_both_cooldowns_active_simultaneously(self):
-        """After both fire once, both should be individually blocked on the next attempt."""
-        loop, eq = _make_loop()
-        _fire(loop, "REQUEST_SLEEP")
-        eq.get_nowait()
-        _fire(loop, "DEEP_REFLECT", "reflect")
-        eq.get_nowait()
-
-        _fire(loop, "REQUEST_SLEEP")
-        self.assertTrue(eq.empty(), "Second REQUEST_SLEEP must be blocked")
-
-        _fire(loop, "DEEP_REFLECT", "reflect again")
-        self.assertTrue(eq.empty(), "Second DEEP_REFLECT must be blocked")
-
-
-class TestTimestampTracking(unittest.TestCase):
-    """_last_request_sleep_time is set on fire and unchanged on block."""
-
-    def test_timestamp_set_on_fire(self):
-        loop, _ = _make_loop()
-        self.assertEqual(loop._last_request_sleep_time, 0.0)
-        before = time.time()
-        _fire(loop, "REQUEST_SLEEP")
-        after = time.time()
-        self.assertGreaterEqual(loop._last_request_sleep_time, before)
-        self.assertLessEqual(loop._last_request_sleep_time, after)
-
-    def test_timestamp_unchanged_on_block(self):
-        loop, eq = _make_loop()
-        _fire(loop, "REQUEST_SLEEP")
-        eq.get_nowait()
-        first_ts = loop._last_request_sleep_time
-
-        _fire(loop, "REQUEST_SLEEP")   # blocked
-        self.assertEqual(
-            loop._last_request_sleep_time, first_ts,
-            "Timestamp must not update when cooldown blocks the event",
-        )
+    def test_incomplete_manual_reflection_wake_is_truthful(self):
+        self.state.is_hatched = True
+        self.mind.last_reflect_complete = False
+        with patch.object(reflect, "_run_growth_work"), patch.object(reflect, "_generate_sleep_wake_message", side_effect=AssertionError), patch("mindful.soma.being.get", return_value=None), patch("mindful.companion.personality.clear_history"):
+            message = reflect.begin_deep_sleep(self.mind, self.state, self.events)
+        self.assertIn("reflection was interrupted", message)
+        self.state.set_fatigue.assert_not_called()
+        self.state.increment_reflect_count.assert_not_called()
+        self.state.reduce_fatigue.assert_called_once_with(reflect.FATIGUE_QUICK_REFLECT_REDUCTION)
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()

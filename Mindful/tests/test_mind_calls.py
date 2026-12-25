@@ -1312,8 +1312,10 @@ class SpokenTest(Base):
         self.book.add(WRONG)
         self.assertIsNone(api._still_right(waiting))
 
-    def test_a_request_to_sleep_goes_on_without_the_words(self):
-        waiting = self.say("REQUEST_SLEEP")
+    def test_a_legacy_request_to_sleep_goes_on_without_the_words(self):
+        # Old queued events still follow memory-revision redaction. New perception no
+        # longer creates this owner-facing request (test_request_sleep_boot.py).
+        waiting = {"type": "REQUEST_SLEEP", "content": "That feline again.", "reason": "the feline", "_revision": self.book.revision}
         self.book.add(WRONG)
         shown = api._still_right(waiting)
         self.assertEqual((shown["type"], shown["content"], shown["reason"]), ("REQUEST_SLEEP", "", ""))

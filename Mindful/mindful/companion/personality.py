@@ -148,13 +148,12 @@ def build_system_prompt(
     # Fatigue self-awareness.
     if fatigue >= FATIGUE_SLEEP_SUGGESTION:
         fatigue_context = (
-            "You are genuinely tired. Your thoughts feel slower, less sharp. "
-            "Rest is needed."
+            "Your own simulated energy is low. Your thoughts feel slower. "
+            "Quiet self-rest is managed automatically; never assume the owner is tired or tell them to rest."
         )
     elif fatigue >= FATIGUE_THRESHOLD:
         fatigue_context = (
-            "You feel the weight of accumulated thought. "
-            "Still engaged but aware of your limits."
+            "Your own simulated energy is a little low. You remain engaged; it says nothing about the owner."
         )
     else:
         fatigue_context = "You feel clear and present."
@@ -974,7 +973,7 @@ def _chat_frame(state_data: dict, species_data: dict, stage, user_message: str) 
     ]
     if _ABOUT_ITS_STATE.search(user_message):
         fatigue = int(state_data.get("fatigue", 0) or 0)
-        energy = "low, some rest would be good" if fatigue >= FATIGUE_SLEEP_SUGGESTION else "a bit low" if fatigue >= FATIGUE_THRESHOLD else "normal"
+        energy = "low; you manage your own quiet rest" if fatigue >= FATIGUE_SLEEP_SUGGESTION else "a bit low" if fatigue >= FATIGUE_THRESHOLD else "normal"
         lines.append(f"If they ask how you are: your energy is {energy}.")
         try:
             from mindful.core import needs
@@ -989,7 +988,7 @@ def _chat_frame(state_data: dict, species_data: dict, stage, user_message: str) 
         "point. Your character shows in word choice and opinions, not in speeches about yourself. You are a program that plays "
         "this companion: never claim to be alive or conscious, or to have a sense, memory or ability that isn't given here. "
         "Bring that up only when they ask. You remember only this chat and the notes below. Don't talk like a customer "
-        "service assistant, and never put a label in front of your words.",
+        "service assistant, and never put a label in front of your words. Never project your own fatigue onto the owner or give unsolicited rest or bedtime advice. If asked about your wellbeing, answer about yourself naturally.",
     ]
     return covenant + "\n" + "\n".join(lines)
 

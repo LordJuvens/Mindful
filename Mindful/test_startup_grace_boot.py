@@ -319,19 +319,17 @@ class TestStartClearsSleepFlag(unittest.TestCase):
 
 
 class TestRequestSleepSetsFlag(unittest.TestCase):
-    """The REQUEST_SLEEP handler in _run_full_perception() must set _sleep_requested."""
+    """Legacy REQUEST_SLEEP must not create a pending owner prompt."""
 
-    def test_fire_request_sleep_sets_sleep_requested(self):
-        """After REQUEST_SLEEP fires, _sleep_requested must be True."""
+    def test_fire_request_sleep_does_not_set_sleep_requested(self):
+        """A legacy model action is silent, with no pending flag or queue entry."""
         loop, eq = _make_loop()
         with patch.object(loop, "_decide",
                           return_value=(EVENT_REQUEST_SLEEP, "need rest", "fatigue high")):
             loop._run_full_perception()
 
-        self.assertTrue(
-            loop._sleep_requested,
-            "_sleep_requested must be True after REQUEST_SLEEP is pushed to queue",
-        )
+        self.assertFalse(loop._sleep_requested)
+        self.assertTrue(eq.empty())
 
     def test_fire_other_events_do_not_set_sleep_requested(self):
         """Non-REQUEST_SLEEP actions must not set _sleep_requested."""

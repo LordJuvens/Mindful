@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import threading
 import time
 from datetime import datetime, timezone
@@ -65,6 +66,19 @@ EVENT_DEEP_REFLECT = "DEEP_REFLECT"
 EVENT_REQUEST_SLEEP = "REQUEST_SLEEP"
 
 CHAT_GRACE = 45         # seconds after a chat before it asks something out of curiosity
+QUIET_REST_SECONDS = 300  # model-free pause, not memory consolidation
+QUIET_REST_RELIEF = 40    # only a completed quiet rest earns this simulated relief
+_REST_ACTIONS = frozenset((EVENT_TIRED, EVENT_SLEEP, EVENT_REQUEST_SLEEP))
+_OWNER_REST_HINT = re.compile(
+    r"\byou(?:['’]re| are| seem| look| must be| might be| sound)\s+(?:very |really |a bit )?(?:tired|sleepy|exhausted)\b"
+    r"|\byou\s+(?:should|must|need to|ought to|have to|had better)\s+(?:get some |take a |go to |get to )?(?:rest|sleep|bed|break)\b"
+    r"|\b(?:time for you to|make sure you)\s+(?:rest|sleep|take a break|go to bed)\b"
+    r"|\b(?:you(?:['’]d| would) be|are you)\s+(?:very |really )?(?:tired|sleepy|exhausted)\b"
+    r"|\bi\s+(?:need|should|must|want)\s+(?:to )?(?:rest|sleep|take a break)\b"
+    r"|\byou deserve\s+(?:some rest|a break|some sleep)\b", re.IGNORECASE)
+
+def _owner_rest_hint(text) -> bool:
+    return isinstance(text, str) and bool(_OWNER_REST_HINT.search(text))
 
 
 class PerceptionLoop:
@@ -137,7 +151,10 @@ class PerceptionLoop:
         # Separate from _last_self_reflect_time so a DEEP_REFLECT on tick N
         # does not block a legitimate sleep request on tick N+3 and vice versa.
         # Uses the same SELF_REFLECT_COOLDOWN duration (30 min) as deep reflect.
-        self._last_request_sleep_time: float = 0.0
+        self._last_request_sleep_time: float = 0.0  # legacy diagnostic; no new model sleep requests
+        self._rest_lock = threading.Lock()
+        self._rest_started: Optional[float] = None
+        self._last_quiet_rest: Optional[float] = None
 
         # ── Startup grace period ──────────────────────────────────────────────
         # Counts ticks since the last start() call. Quick reflect is suppressed
@@ -164,6 +181,11 @@ class PerceptionLoop:
 
     def start(self) -> None:
         """Start the daemon background thread."""
+        # A manual deep sleep restarts this instance; do not immediately seek another rest.
+        with self._rest_lock:
+            if self._thread is not None:
+                self._last_quiet_rest = time.monotonic()
+            self._rest_started = None
         self.running = True
         # Reset startup grace and sleep-pending state on every (re)start.
         # This covers both initial startup and the post-sleep restart that
@@ -179,12 +201,14 @@ class PerceptionLoop:
     def stop(self) -> None:
         """Signal the loop to stop. Returns immediately."""
         self.running = False
+        self._interrupt_quiet_rest()
         print("[loop] Perception loop stopping.")
 
     def record_conversation(self) -> None:
         """Call this whenever the user says something, before there is an answer. So it
         says nothing about curiosity: that goes by what is stored (memory/curiosity.py)."""
         self.last_conversation_time = time.time()
+        self._interrupt_quiet_rest()
         # Tell the autonomy engine the user just engaged — this credits any
         # recent unprompted interruption as 'landed', shaping later self-tuning.
         if self.autonomy is not None:
@@ -192,6 +216,55 @@ class PerceptionLoop:
                 self.autonomy.note_user_active()
             except Exception:
                 pass
+
+    def resting(self) -> bool:
+        """Current passive rest state, not permission to delay an owner chat."""
+        with self._rest_lock:
+            return self._rest_started is not None and not _conversation_active.is_set()
+
+    def _interrupt_quiet_rest(self) -> None:
+        with self._rest_lock:
+            if self._rest_started is not None:
+                self._rest_started = None
+                self._last_quiet_rest = time.monotonic()
+
+    def _recent_rest(self) -> bool:
+        now = time.monotonic()
+        with self._rest_lock:
+            return self._rest_started is not None or (self._last_quiet_rest is not None
+                    and now - self._last_quiet_rest < SELF_REFLECT_COOLDOWN)
+
+    def _quiet_rest_tick(self, fatigue: int) -> bool:
+        """Return True to skip background work for this tick. Never starts a model or speaks.
+        Owner conversation interrupts instantly, even before its next scheduled tick.
+        """
+        now = time.monotonic()
+        completed = False
+        with self._rest_lock:
+            if self._rest_started is not None:
+                age = now - self._rest_started
+                if _conversation_active.is_set() or age < 0:
+                    self._rest_started = None
+                    self._last_quiet_rest = now
+                    return True
+                if age < QUIET_REST_SECONDS:
+                    return True
+                self._rest_started = None
+                self._last_quiet_rest = now
+                completed = True
+            elif (fatigue >= FATIGUE_SLEEP_SUGGESTION and self.running
+                  and self._ticks_since_start > STARTUP_GRACE_TICKS and not self._sleep_requested
+                  and not _conversation_active.is_set()
+                  and time.time() - self.last_conversation_time >= CHAT_GRACE
+                  and (self._last_quiet_rest is None or now - self._last_quiet_rest >= SELF_REFLECT_COOLDOWN)):
+                # No GPU/desktop access or notification: the quiet pause saves resources even during a game.
+                self._rest_started = now
+                return True
+        if completed:
+            # This is simulated energy recovery, not reflection, memory or progression credit.
+            self.state.reduce_fatigue(QUIET_REST_RELIEF)
+            return True
+        return False
 
     def _param(self, name: str, default):
         """Read a (possibly self-tuned) behaviour parameter.
@@ -276,6 +349,8 @@ class PerceptionLoop:
 
         # ── Always: tick log ──────────────────────────────────────────────────
         fatigue = int(state_data.get("fatigue", 0))
+        if self._quiet_rest_tick(fatigue):
+            return
         try:
             since_reflect = self.mind.count_since_reflect()
         except Exception:
@@ -422,9 +497,16 @@ class PerceptionLoop:
             revision = _memory_revision()
             action, content, reason = self._decide()
 
+            # Old models may still produce the deprecated fatigue actions. Never relay their
+            # advice or set a pending request; quiet rest is decided by actual own energy.
+            if action in _REST_ACTIONS or _owner_rest_hint(content):
+                return
+
             # DEEP_REFLECT: Echo self-initiates a deep reflection cycle.
             # Enforces cooldown so she doesn't spam deep sleeps.
             if action == EVENT_DEEP_REFLECT:
+                if self._recent_rest():
+                    return
                 now = time.time()
                 if now - self._last_self_reflect_time >= SELF_REFLECT_COOLDOWN:
                     self._last_self_reflect_time = now
@@ -441,33 +523,7 @@ class PerceptionLoop:
                     print(f"[loop] DEEP_REFLECT cooldown active ({remaining}s remaining), skipping.")
                 return
 
-            # REQUEST_SLEEP: Echo self-requests a full deep sleep cycle.
-            # Separate cooldown from DEEP_REFLECT so a reflection on tick N does
-            # not prevent a genuine sleep request on a later tick (and vice versa).
-            # Uses the same SELF_REFLECT_COOLDOWN duration (30 min).
-            # Pushes REQUEST_SLEEP to the event queue; the frontend consumes this
-            # and initiates the sleep via /api/reflect/sleep — same pipeline as
-            # a user-initiated sleep, ensuring the loop is stopped and restarted
-            # correctly by app.py's trigger_deep_sleep() handler.
-            if action == EVENT_REQUEST_SLEEP:
-                now = time.time()
-                if now - self._last_request_sleep_time >= SELF_REFLECT_COOLDOWN:
-                    self._last_request_sleep_time = now
-                    self._sleep_requested = True  # suppress quick reflect until loop restarts
-                    print("[loop] Echo self-requested deep sleep.")
-                    self.event_queue.put({
-                        "type": EVENT_REQUEST_SLEEP,
-                        "content": content or "I need to rest. Let me settle what I've gathered.",
-                        "_revision": revision,
-                        "timestamp": _now(),
-                        "reason": reason,
-                    })
-                else:
-                    remaining = int(SELF_REFLECT_COOLDOWN - (now - self._last_request_sleep_time))
-                    print(f"[loop] REQUEST_SLEEP cooldown active ({remaining}s remaining), skipping.")
-                return
-
-            if action != EVENT_SILENT and content and content.strip():
+            if action != EVENT_SILENT and content and content.strip() and not _owner_rest_hint(content):
                 self.event_queue.put({
                     "type": action,
                     "content": content,
@@ -577,7 +633,7 @@ class PerceptionLoop:
             note = generate_observation(
                 self.screen_buffer[-1], self.state, self.mind, get_species_data(None)
             )
-            if note and note.strip():
+            if note and note.strip() and not _owner_rest_hint(note):
                 self.event_queue.put({
                     "type": EVENT_OBSERVE,
                     "content": note.strip(),
@@ -652,7 +708,7 @@ class PerceptionLoop:
             question = generate_curiosity_question(self.state, choice.content, may_send)
             # Not for a game again: right after its own call the load can't tell. The
             # server drops a MUSE during a game (api.app._next_event).
-            if not question or not still_right():
+            if not question or _owner_rest_hint(question) or not still_right():
                 return
             event = {
                 "type": EVENT_MUSE,
@@ -674,7 +730,7 @@ class PerceptionLoop:
         from mindful.companion.personality import conversation_over
         from mindful.perception import window as window_mod
         watcher = window_mod.get()
-        return (self.running and not self._sleep_requested and conversation_over(CHAT_GRACE)
+        return (self.running and not self._sleep_requested and not self.resting() and conversation_over(CHAT_GRACE)
                 and watcher is not None and watcher.present is True and bool(self.state.can(growth.CAP_CURIOSITY)))
 
     def should_capture_screen(self) -> bool:
@@ -761,9 +817,9 @@ class PerceptionLoop:
         # Fatigue signal
         fatigue_note = ""
         if fatigue >= FATIGUE_SLEEP_SUGGESTION:
-            fatigue_note = f"Fatigue is HIGH ({fatigue}/100). Companion should strongly suggest deep sleep."
+            fatigue_note = f"Your own simulated energy is low ({fatigue}/100 fatigue). Quiet self-rest is handled automatically."
         elif fatigue >= FATIGUE_THRESHOLD:
-            fatigue_note = f"Fatigue is building ({fatigue}/100). Consider suggesting rest."
+            fatigue_note = f"Your own simulated energy is somewhat low ({fatigue}/100 fatigue). This says nothing about the owner."
 
         # Retrieve beliefs for context
         belief_context = ""
@@ -800,24 +856,20 @@ Actions:
 - SILENT: Nothing warrants interruption. Stay present but quiet.
 - OBSERVE: Something on screen connects to memories or is worth commenting on.
 - MUSE: Share an unprompted thought sparked by recent memories or observations.
-- TIRED: Express gentle fatigue, hint that rest would be good.
-- SLEEP: Strongly suggest deep sleep and reflection.
 - DEEP_REFLECT: You feel a strong internal need to consolidate accumulated memories.
   Use this sparingly — only when you sense a genuine need to process and integrate,
   not just because time has passed.
-- REQUEST_SLEEP: You genuinely need to rest and consolidate — fatigue is high and
-  continuing is not serving you or the user. Use only when you truly feel the need,
-  not as a default or escape from conversation. This initiates a full deep sleep.
+Your own energy and fatigue are yours only. Never infer the owner is tired, suggest their bedtime or rest, or ask them to put you to sleep. Quiet self-rest is automatic; it does not need words.
 
 Be selective. Interruptions should feel meaningful, not frequent.
 Silence is presence, not absence.
 
 Respond ONLY in valid JSON with this structure:
-{{"action": "SILENT|OBSERVE|MUSE|TIRED|SLEEP|DEEP_REFLECT|REQUEST_SLEEP", "content": "what to say (empty if SILENT)", "reason": "brief internal note"}}"""
+{{"action": "SILENT|OBSERVE|MUSE|DEEP_REFLECT", "content": "what to say (empty if SILENT)", "reason": "brief internal note"}}"""
 
         user_context = f"""Current context:
 - Mood: {mood}
-- Fatigue: {fatigue}/100
+- Your own simulated fatigue: {fatigue}/100
 - Session duration: {session_mins} minutes
 - Minutes since last conversation: {mins_silent}
 {f'- {fatigue_note}' if fatigue_note else ''}

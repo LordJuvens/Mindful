@@ -593,7 +593,7 @@ class LoopTest(Base):
         self.talk(6)
         for failures, times in ((0, 1), (1, 1), (2, 2), (3, 4), (5, 16), (50, 16)):
             clock = SimpleNamespace(now=1_000_000.0)
-            with self.subTest(failures=failures), patch.object(loop_mod, "time", SimpleNamespace(time=lambda: clock.now)):
+            with self.subTest(failures=failures), patch.object(loop_mod, "time", SimpleNamespace(time=lambda: clock.now, monotonic=lambda: clock.now)):
                 loop = self.loop()
                 loop._ticks_since_start = STARTUP_GRACE_TICKS
                 self.bridge.reflect_failures = failures

@@ -165,7 +165,7 @@ const tests = {
     const gone = [];
     for (let i = 0; i < 10000; i++) {
       const text = odd[i % odd.length];
-      [() => say(text, 'TIRED'), () => page.addSystemMessage(text), () => page.addUserMessage(text), () => page.addCompanionMessage(text), () => ask(i)][i % 5]();
+      [() => say(text, 'OBSERVE'), () => page.addSystemMessage(text), () => page.addUserMessage(text), () => page.addCompanionMessage(text), () => ask(i)][i % 5]();
       if (i % 1000 === 0) gone.push(new WeakRef(last()));
       withinLimits();
       page.addSystemMessage('#' + i);
@@ -578,8 +578,10 @@ const tests = {
     streams[1].onmessage(hello);
     assert.strictEqual(polls, 2);
     // The same words twice are two events.
-    streams[1].onmessage({ data: '{"type":"TIRED","content":"Hm."}' }); streams[1].onmessage({ data: '{"type":"TIRED","content":"Hm."}' });
+    streams[1].onmessage({ data: '{"type":"OBSERVE","content":"Hm."}' }); streams[1].onmessage({ data: '{"type":"OBSERVE","content":"Hm."}' });
     assert.deepStrictEqual(texts(), ['Hm.', 'Hm.']);
+    for (const type of ['TIRED','SLEEP','REQUEST_SLEEP']) streams[1].onmessage({data:JSON.stringify({type,content:'You need to rest.'})});
+    assert.deepStrictEqual(texts(), ['Hm.', 'Hm.'], 'legacy fatigue prompts remain silent');
 
     // Connecting while a retry waits, also when that was already about to run.
     streams[1].onerror();
