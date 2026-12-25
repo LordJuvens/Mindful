@@ -1,5 +1,10 @@
 # Changelog
 
+## 2026-12-25: Avoid redundant periodic Windows backdrop updates
+
+- Keep the existing initial, recreated-window and unknown-state backdrop recovery. For a known window's periodic check, skip rewriting the backdrop only when Windows confirms it is already disabled; failed, unsupported or different values preserve the restore operation. Recheck the window binding after the query. No silhouette, lead, click-through or transparency changes.
+- A synthetic motion analysis confirmed that predictive swept geometry can expose the opaque page background. Across 168 simplified rectangular-path, timing and DPI scenarios, reducing the 40 ms prediction to 20 ms increased clipping in 105 cases; removing it increased clipping in 120. Neither is shipped. Actual WebView2 composition, the reported motion flicker and visual acceptance remain unverified. This change only avoids redundant backdrop writes, not a confirmed visual fix.
+- Independent review and 50 targeted mock native-window checks passed. The full isolated regression passed 1,418 Python tests, one platform-specific skip, and all JavaScript suites including 716 exact mask comparisons and 30 mock-nest checks. No real model, desktop interaction or live application restart was performed.
 ## 2026-12-25: Adaptive curiosity from committed owner conversations
 
 - Add an optional intrinsic curiosity policy based on lexical novelty, habituation and bounded recency. Off by default; enable explicitly with MINDFUL_ADAPTIVE_CURIOSITY=1. It learns only from actual committed owner exchanges with exact dual-store receipts, not screen descriptions or unconfirmed feedback. Progress remains deliberately zero. Explicit talk denial wins over the opt-in; actual permission changes invalidate pending evidence and cues.
