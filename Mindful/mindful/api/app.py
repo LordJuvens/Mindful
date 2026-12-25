@@ -246,7 +246,7 @@ async def chat(request: ChatRequest):
     if _state is None or _mind_bridge is None:
         raise HTTPException(status_code=503, detail="Companion not initialised")
 
-    from mindful.companion.personality import generate_response
+    from mindful.companion.personality import NoReply, generate_response
     from mindful.core.species import get_species_data
     from mindful.core.config import XP_PER_CONVERSATION
 
@@ -275,14 +275,16 @@ async def chat(request: ChatRequest):
     # Grant conversation XP. This runs regardless of whether the
     # personality layer chose to write a memory — the exchange itself
     # is valuable. LEVEL_UP events are emitted automatically by add_xp.
-    try:
-        _state.add_xp(XP_PER_CONVERSATION, reason="conversation")
-        _note_chat()
-    except Exception as e:
-        print(f"[api] conversation XP grant error: {e}")
+    # Without an answer there was no exchange, as in the streaming endpoint.
+    if not isinstance(response_text, NoReply):
+        try:
+            _state.add_xp(XP_PER_CONVERSATION, reason="conversation")
+            _note_chat()
+        except Exception as e:
+            print(f"[api] conversation XP grant error: {e}")
 
     return ChatResponse(
-        response=response_text,
+        response=str(response_text),
         mood=_state.mood,
     )
 

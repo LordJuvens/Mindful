@@ -211,6 +211,50 @@ class ChatTest(Base):
                     self.ask(stream)
                     self.assertEqual(self.days(), 0)
 
+    def post(self, stream, message="hello there"):
+        """(all that the endpoint answers, how often conversation XP and company were given)"""
+        async def ask():
+            request = api.ChatRequest(message=message)
+            if not stream:
+                return (await api.chat(request)).response
+            return "".join([chunk async for chunk in (await api.chat_stream(request)).body_iterator])
+
+        with patch.object(api, "_perception_loop", None), patch.object(api, "_note_chat") as noted, \
+                patch.object(api._state, "add_xp") as xp:
+            text = asyncio.run(ask())
+        # A memory that is kept gives XP of its own.
+        return text, (sum(call.kwargs.get("reason") == "conversation" for call in xp.call_args_list), noted.call_count)
+
+    def test_the_endpoints_award_only_an_answer(self):
+        def unreachable():
+            raise personality.requests.exceptions.ConnectionError("x")
+
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                personality.clear_history()
+                self.reply = lambda: "Tea sounds good."
+                text, given = self.post(stream)
+                self.assertIn("Tea sounds good.", text)
+                self.assertEqual(given, (1, 1))
+                for reply, message in ((unreachable, "hello"), (lambda: "", "hello"), (lambda: "Tea.", "x" * 20_000)):
+                    self.reply = reply
+                    text, given = self.post(stream, message)
+                    self.assertIn("No reply", text)
+                    self.assertEqual(given, (0, 0))
+                with patch.object(personality, "_outdated", return_value=True):
+                    text, given = self.post(stream)
+                self.assertIn("being changed", text)
+                self.assertEqual(given, (0, 0))
+
+    def test_an_embryo_that_stirs_is_an_answer(self):
+        egg = CompanionState(str(Path(self.own_db).with_name("egg.db")))
+        with patch.object(api, "_state", egg):
+            for stream in (False, True):
+                with self.subTest(stream=stream):
+                    text, given = self.post(stream)
+                    self.assertTrue(any(gesture in text for gesture in personality._EMBRYO_GESTURES), text)
+                    self.assertEqual(given, (1, 1))
+
     def test_not_before_adolescence(self):
         young = CompanionState(str(Path(self.own_db).with_name("young.db")))
         young.add_xp(growth.STAGES[1].min_xp_total)

@@ -29,7 +29,9 @@ from pathlib import Path
 from typing import NamedTuple, Optional, Protocol
 
 MODELS = ("qwen3.5:4b", "gemma4:e4b")
-ARMS = ("current", "grounded")
+ARMS = ("current", "grounded")          # both of the frozen prompt, see build()
+PRODUCTION_ARMS = ("frozen_legacy", "production_chat")      # see build_production()
+PRODUCTION_VERSION = "mindful-production-chat-v1"
 SEEDS = (7, 19, 43)
 NUM_CTX = 4096
 MAX_INPUT_BYTES = 12_000             # bounded bytes, not a tokenizer guarantee
@@ -372,7 +374,8 @@ def build(snapshot: Path, seeds=(SEEDS[0],)):
                 p._push_history(role,content)
             bridge = FakeBridge(case,box["book"])
             ctx = p._build_response_context(case.question, FakeState(),
-                        bridge, list(case.screen), copy.deepcopy(SYNTH_SPECIES))
+                        bridge, list(case.screen), copy.deepcopy(SYNTH_SPECIES),
+                        legacy_style=True)      # both arms are of the frozen prompt, not of today's chat
             if bridge.violations:
                 raise GuardViolation(f"unexpected synthetic bridge use: {bridge.violations}")
             if ctx["stage"].key != "mature":
@@ -437,6 +440,83 @@ def build(snapshot: Path, seeds=(SEEDS[0],)):
             "covenant_sha256":sha(covenant.encode("utf-8")),
             "audit_refusals":guard_count,"model_calls":0,"jobs":jobs,
             "note":"Dry-run synthetic payloads only. No tokenizer, retrieval benchmark or model quality result."}
+
+
+def build_production(snapshot: Path, seeds=(SEEDS[0],)):
+    """The prompt that chat really sends, next to the frozen one it replaced.
+
+    A separate comparison with its own arms and answer ids; build() doesn't change.
+    Matched: synthetic data, conversation, model, seed, options and byte ceiling. The
+    system prompts differ on purpose, in what they show and in their rules, so no bytes
+    are claimed to be the same. Only payloads: the live runner refuses these arms.
+    """
+    if tuple(seeds) not in ((SEEDS[0],), SEEDS):
+        raise ValueError("use the fixed pilot seed or all three fixed seeds")
+    jobs = []
+    with isolated_production(snapshot) as (p,gpu,growth,alignment,box,hashes,guard):
+        if growth.stage_for_xp(SYNTH_STATE["xp_total"]).key != "mature" or gpu.NUM_CTX != NUM_CTX:
+            raise GuardViolation("expected production mature stage/context contract")
+        covenant = alignment.get_alignment_preamble()
+        for case in CASES:
+            contexts = {}
+            for arm in PRODUCTION_ARMS:
+                box["case"], box["book"] = case, FakeBook(case)
+                p.clear_history()
+                for role,content in case.history:
+                    p._push_history(role,content)
+                bridge = FakeBridge(case,box["book"])
+                old = {"legacy_style":True} if arm == "frozen_legacy" else {}
+                ctx = p._build_response_context(case.question, FakeState(), bridge, list(case.screen),
+                                                copy.deepcopy(SYNTH_SPECIES), **old)
+                system = ctx["system_prompt"]
+                if bridge.violations:
+                    raise GuardViolation(f"unexpected synthetic bridge use: {bridge.violations}")
+                if ctx["stage"].key != "mature" or not system.startswith(covenant):
+                    raise GuardViolation("stage or covenant changed")
+                if (p._REPLY_ALWAYS in system, p._CHAT_ALWAYS in system) != (bool(old), not old):
+                    raise GuardViolation(f"{arm} has the rules of the other arm")
+                if system.count("HOW TO REPLY:") != 1:
+                    raise GuardViolation("reply rules are missing or repeated")
+                contexts[arm] = ctx
+            legacy, production = contexts["frozen_legacy"], contexts["production_chat"]
+            if legacy["messages"] != production["messages"] or legacy["stage_budget"] != production["stage_budget"]:
+                raise GuardViolation("conversation or reply budget differs between the arms")
+            for seed in seeds:
+                for model in MODELS:
+                    for arm,ctx in contexts.items():
+                        system = ctx["system_prompt"]
+                        payload = {
+                            "model":model, "system":system,
+                            "messages":copy.deepcopy(ctx["messages"]), "stream":True,
+                            "think":False, "keep_alive":"90s",
+                            "options":{"temperature":0.7,"top_p":0.9,"top_k":40,
+                                       "num_predict":ctx["stage_budget"],"num_ctx":NUM_CTX,
+                                       "seed":seed},
+                        }
+                        gpu._system_into_messages(payload)
+                        if [m["role"] for m in payload["messages"]].count("system") != 1 or payload["messages"][0]["role"] != "system":
+                            raise GuardViolation("production system-message placement changed")
+                        if any(marker in json.dumps(payload) for marker in case.hidden):
+                            raise GuardViolation("erased synthetic content entered payload")
+                        byte_count = sum(len(m["content"].encode("utf-8")) for m in payload["messages"])
+                        if byte_count > MAX_INPUT_BYTES:
+                            raise GuardViolation("synthetic prompt exceeds byte ceiling")
+                        rules = system[system.index("HOW TO REPLY:"):]
+                        jobs.append({"answer_id":sha(canonical([PRODUCTION_VERSION,case.key,seed,model,arm]))[:16],
+                                     "case":case.key,"seed":seed,"model":model,"arm":arm,
+                                     "fixture_sha256":sha(canonical({"state":SYNTH_STATE,"species":SYNTH_SPECIES,
+                                                                     "self":SYNTH_SELF,"case":vars(case)})),
+                                     "conversation_sha256":sha(canonical(ctx["messages"])),
+                                     "system_sha256":sha(system.encode("utf-8")),
+                                     "rules":rules,"rules_sha256":sha(rules.encode("utf-8")),
+                                     "input_text_bytes":byte_count,"payload_sha256":sha(canonical(payload)),
+                                     "payload":payload})
+        guard_count = len(guard.refused)
+    return {"schema":1,"comparison":PRODUCTION_VERSION,"arms":list(PRODUCTION_ARMS),"stage":"mature",
+            "seeds":list(seeds),"source_hashes":hashes,"covenant_sha256":sha(covenant.encode("utf-8")),
+            "max_input_bytes":MAX_INPUT_BYTES,"audit_refusals":guard_count,"model_calls":0,"jobs":jobs,
+            "note":"Dry-run synthetic payloads only, not validated for a live run. The system prompts differ in "
+                   "content as well as style, so a difference in answers can't be put down to style alone."}
 
 
 class Transport(Protocol):
@@ -543,6 +623,8 @@ class MockSession:
         model=payload["model"]
         if model not in MODELS:
             raise SafetyAbort("model outside pilot candidates")
+        if job.get("arm",ARMS[0]) not in ARMS:
+            raise SafetyAbort("this comparison is offline only")
         require_idle(self.busy)
         if model not in model_names(self.transport.installed(),installed=True):
             raise SafetyAbort("candidate is not installed locally")
@@ -579,6 +661,8 @@ def main(argv=None):
     parser.add_argument("--source-root",type=Path,default=Path(__file__).resolve().parents[1])
     parser.add_argument("--out",type=Path,help="new folder inside OS temp directory")
     parser.add_argument("--seed-variants",type=int,choices=(1,3),default=1)
+    parser.add_argument("--comparison",choices=("style","production"),default="style",
+                        help="style: two styles of the frozen prompt; production: today's chat prompt against the frozen one")
     args=parser.parse_args(argv)
     temp=Path(tempfile.gettempdir()).resolve()
     if args.out:
@@ -590,7 +674,8 @@ def main(argv=None):
         out=Path(tempfile.mkdtemp(prefix="Mindful-model-quality-dry-run-"))
     snapshot=out/"snapshot"
     hashes=snapshot_sources(args.source_root,snapshot)
-    report=build(snapshot,SEEDS if args.seed_variants==3 else (SEEDS[0],))
+    builder=build_production if args.comparison=="production" else build
+    report=builder(snapshot,SEEDS if args.seed_variants==3 else (SEEDS[0],))
     if report["source_hashes"]!=hashes:
         raise GuardViolation("source snapshot hash changed")
     write_artifacts(report,out/"dry-run")

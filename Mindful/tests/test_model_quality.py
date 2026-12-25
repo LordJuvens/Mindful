@@ -1,12 +1,14 @@
 """Offline-only benchmark contract tests against an isolated source snapshot."""
 import copy
 import csv
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from functools import wraps
 from pathlib import Path
 
@@ -182,6 +184,85 @@ class TestBuild(unittest.TestCase):
             self.assertTrue(all(not r["answer"] and not r["natural_clarity_0_2"] for r in rows))
             self.assertEqual(json.loads((out/"payloads.json").read_bytes()),self.report)
             with self.assertRaises(FileExistsError):q.write_artifacts(self.report,out)
+
+
+    @isolated_test
+    def test_production_arm_is_the_real_chat_prompt(self):
+        report=q.build_production(self.snapshot)
+        jobs=report["jobs"]
+        self.assertEqual({(j["case"],j["seed"],j["model"],j["arm"]) for j in jobs},
+                         {(c.key,7,m,a) for c in q.CASES for m in q.MODELS for a in q.PRODUCTION_ARMS})
+        self.assertEqual((len(jobs),report["model_calls"],report["audit_refusals"]),(24,0,0))
+        self.assertEqual(report["comparison"],q.PRODUCTION_VERSION)
+        self.assertEqual(report["source_hashes"],self.report["source_hashes"])
+        self.assertEqual(q.canonical(q.build_production(self.snapshot)),q.canonical(report))
+        with q.isolated_production(self.snapshot) as (p,gpu,growth,alignment,box,hashes,guard):
+            p._build_legacy_context=None            # going through it would fail
+            for case in q.CASES:
+                box["case"],box["book"]=case,q.FakeBook(case)
+                p.clear_history()
+                for role,content in case.history:p._push_history(role,content)
+                ctx=p._build_response_context(case.question,q.FakeState(),q.FakeBridge(case,box["book"]),
+                                              list(case.screen),copy.deepcopy(q.SYNTH_SPECIES))
+                for job in (j for j in jobs if j["case"]==case.key and j["arm"]=="production_chat"):
+                    messages=job["payload"]["messages"]
+                    self.assertEqual(messages[0]["content"],ctx["system_prompt"])
+                    self.assertEqual(messages[1:],ctx["messages"])
+                    self.assertIn(p._CHAT_ALWAYS,job["rules"])
+                    self.assertTrue(messages[0]["content"].endswith(job["rules"]))
+
+    @isolated_test
+    def test_production_comparison_matches_all_but_the_system_prompt(self):
+        jobs=q.build_production(self.snapshot)["jobs"]
+        frozen={(j["case"],j["model"]):j for j in self.jobs if j["arm"]=="current"}
+        for case in q.CASES:
+            for model in q.MODELS:
+                pair={j["arm"]:j for j in jobs if (j["case"],j["model"])==(case.key,model)}
+                old,new=(pair[a] for a in q.PRODUCTION_ARMS)
+                self.assertEqual(old["payload"],frozen[case.key,model]["payload"])      # the same frozen baseline
+                a,b=(copy.deepcopy(j["payload"]) for j in (old,new))
+                self.assertNotEqual(a["messages"].pop(0),b["messages"].pop(0))
+                self.assertEqual(a,b)
+                for same in ("fixture_sha256","conversation_sha256"):
+                    self.assertEqual(old[same],new[same])
+                for differs in ("system_sha256","rules_sha256","payload_sha256","answer_id"):
+                    self.assertNotEqual(old[differs],new[differs])
+                for job in (old,new):
+                    self.assertNotIn("nonstyle_sha256",job)         # nothing of the kind is claimed
+                    self.assertEqual(job["rules_sha256"],q.sha(job["rules"].encode()))
+                    self.assertEqual(job["payload_sha256"],q.sha(q.canonical(job["payload"])))
+                    self.assertLessEqual(job["input_text_bytes"],q.MAX_INPUT_BYTES)
+                system=new["payload"]["messages"][0]["content"]
+                self.assertNotIn(q.ERASED,q.canonical(new["payload"]).decode())
+                if case.key=="status":
+                    self.assertIn("7.5 GiB",system);self.assertIn("12%",system)
+                elif case.key=="correction":
+                    self.assertIn("I prefer orchestral music",system)
+                    self.assertIn("I cannot stand loud rock music",system)
+                    self.assertNotIn("The user loves loud rock music",system)
+
+    @isolated_test
+    def test_production_payloads_are_refused_by_every_runner(self):
+        import model_quality_live as live
+        report=q.build_production(self.snapshot)
+        with self.assertRaises(live.Stop):live.plan(report,0)
+        for job in report["jobs"]:
+            with self.assertRaises(live.Stop):live.validate_job(job)
+            transport=TestTransport.Fake()
+            with self.assertRaises(q.SafetyAbort):q.MockSession(transport,busy=lambda:False).run(job)
+            self.assertEqual(transport.calls,[])
+
+    @isolated_test
+    def test_command_builds_the_chosen_comparison(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name,extra,expected in (("style",[],self.report),
+                                        ("production",["--comparison","production"],q.build_production(self.snapshot))):
+                out=Path(tmp)/name
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(q.main(["--source-root",str(self.snapshot),"--out",str(out),*extra]),0)
+                self.assertEqual(json.loads((out/"dry-run"/"payloads.json").read_bytes()),expected)
+                with (out/"dry-run"/"blind_score_sheet.csv").open(newline="",encoding="utf-8") as f:
+                    self.assertNotIn("arm",csv.DictReader(f).fieldnames)
 
 
 def packet(text="",**other):
