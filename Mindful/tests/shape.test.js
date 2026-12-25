@@ -19,7 +19,7 @@ function page() {
   };
   const ctx = { setTransform() {}, clearRect() {}, getImageData: (x, y, w, h) => ({ data: p.mask || new Uint8ClampedArray(w * h * 4).fill(255) }) };
   p.cut = { width: 0, height: 0, getContext: () => ctx };
-  vm.runInNewContext(['sameNumbers', 'sameShape', 'coveredRects', 'reportShape', 'pollSense'].map(grab).join('\n'), p);
+  vm.runInNewContext(['sameNumbers', 'sameShape', 'coveredRects', 'localPaintBounds', 'newPaintBounds', 'extendPaintBounds', 'readShapeRects', 'reportShape', 'pollSense'].map(grab).join('\n'), p);
   vm.runInNewContext('const originalJoin = Array.prototype.join; Array.prototype.join = function(...args) { joinCalls++; return originalJoin.apply(this,args); };', p);
   p.joinCalls = 0;
   // Positive control: prove instrumentation observes a real join in this VM.
@@ -60,6 +60,69 @@ const tests = {
       compare(w,h,Array.from({length:w*h},()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed>>>24;})); }
     assert.strictEqual(p.joinCalls,0); assert.ok(oldJoins>0);
     console.log(`  parity: ${cases} masks, old row joins ${oldJoins}, candidate joins ${p.joinCalls}`);
+  },
+  async 'ROI remaps exact spans and preserves full fallback semantics'() {
+    const p = page(), w=20,h=18; let pixels=new Uint32Array(w*h), calls=[];
+    const ctx={getImageData(x,y,rw,rh){
+      calls.push([x,y,rw,rh]);
+      const data=new Uint32Array(rw*rh);
+      for(let j=0;j<rh;j++) data.set(pixels.subarray((y+j)*w+x,(y+j)*w+x+rw),j*rw);
+      return {data};
+    }};
+    const cmp=(bounds,expectedCalls) => {
+      calls=[];
+      assert.strictEqual(JSON.stringify(p.readShapeRects(ctx,w,h,bounds)),JSON.stringify(oldCoveredRects(pixels,w,h).out));
+      assert.strictEqual(JSON.stringify(calls),JSON.stringify(expectedCalls));
+    };
+    pixels[5*w+8]=0x80000000; pixels[6*w+9]=0xff000000;
+    cmp({valid:true,x0:8,y0:5,x1:10,y1:7},[[5,2,8,8]]);
+    pixels.fill(0);pixels[0]=0xff000000;
+    cmp({valid:true,x0:-5,y0:-6,x1:1,y1:1},[[0,0,4,4]]);
+    pixels.fill(0);pixels[w-1]=0xff000000;
+    cmp({valid:true,x0:19,y0:-2,x1:25,y1:1},[[16,0,4,4]]);
+    pixels.fill(0);pixels[(h-1)*w]=0xff000000;
+    cmp({valid:true,x0:-2,y0:17,x1:1,y1:22},[[0,14,4,4]]);
+    pixels.fill(0);pixels[w*h-1]=0xff000000;
+    cmp({valid:true,x0:19,y0:17,x1:30,y1:25},[[16,14,4,4]]);
+    for(const bounds of [null,{valid:false},{valid:true,x0:NaN,y0:0,x1:1,y1:1},{valid:true,x0:99,y0:99,x1:100,y1:100},{valid:true,x0:0,y0:0,x1:w,y1:h}])
+      cmp(bounds,[[0,0,w,h]]);
+    // An empty crop is not proof of an empty full canvas.
+    cmp({valid:true,x0:4,y0:4,x1:5,y1:5},[[1,1,7,7],[0,0,w,h]]);
+    const good=ctx.getImageData; ctx.getImageData=(x,y,rw,rh)=>{
+      if(x||y){calls.push([x,y,rw,rh]);throw Error('ROI unavailable');}
+      return good(x,y,rw,rh);
+    };
+    cmp({valid:true,x0:19,y0:17,x1:30,y1:25},[[16,14,4,4],[0,0,w,h]]);
+    // Failure in a full fallback remains a failure, never an extra retry.
+    calls=[];ctx.getImageData=(x,y,rw,rh)=>{calls.push([x,y,rw,rh]);if(x||y)return {data:new Uint32Array(rw*rh)};throw Error('full unavailable')};
+    assert.throws(()=>p.readShapeRects(ctx,w,h,{valid:true,x0:4,y0:4,x1:5,y1:5}),/full unavailable/);
+    assert.strictEqual(JSON.stringify(calls),JSON.stringify([[1,1,7,7],[0,0,w,h]]));
+  },
+  async 'local geometry and affine stroke bounds fail closed'() {
+    const p=page(), el=(tagName,attrs)=>({tagName,getAttribute:(a)=>attrs[a]??null,getBBox(){throw Error('CSS geometry must not be used for primitives')}});
+    assert.strictEqual(JSON.stringify(p.localPaintBounds(el('rect',{x:3,y:4,width:15,height:20}))),JSON.stringify([3,4,18,24]));
+    assert.strictEqual(JSON.stringify(p.localPaintBounds(el('ellipse',{cx:6,cy:7,rx:4,ry:8}))),JSON.stringify([2,-1,10,15]));
+    assert.strictEqual(JSON.stringify(p.localPaintBounds(el('circle',{cx:5,cy:6,r:2}))),JSON.stringify([3,4,7,8]));
+    assert.strictEqual(p.localPaintBounds(el('rect',{width:-1,height:3})),null);
+    assert.strictEqual(p.localPaintBounds(el('circle',{r:0})),null);
+    const path=el('path',{d:'M0 0 L10 3'});
+    path.getBBox=()=>({x:0,y:0,width:10,height:3});
+    p.document={createElementNS:()=>({style:{setProperty(){},getPropertyValue(){return 'path("M 0 0 L 10 3")'}}})};
+    p.getComputedStyle=()=>({d:'path("M 0 0 L 10 3")',display:'inline'});
+    assert.strictEqual(JSON.stringify(p.localPaintBounds(path)),JSON.stringify([0,0,10,3]));
+    p.getComputedStyle=()=>({d:'path("M 0 0 L 1 1")',display:'inline'});
+    assert.strictEqual(p.localPaintBounds(path),null);
+    p.getComputedStyle=()=>({d:'path("M 0 0 L 10 3")',display:'none'});
+    assert.strictEqual(p.localPaintBounds(path),null);
+    p.getComputedStyle=()=>({d:'path("M 0 0 L 10 3")',display:'inline'});
+    for(const r of [{x:0,y:0,width:0,height:0},{x:0,y:0,width:-1,height:1},{x:NaN,y:0,width:1,height:1}]){
+      path.getBBox=()=>r;assert.strictEqual(p.localPaintBounds(path),null);
+    }
+    const b=p.newPaintBounds();p.extendPaintBounds(b,[0,0,10,0],{a:-1,b:2,c:3,d:1,e:20,f:10},1.5,-4,5,8);
+    assert.strictEqual(JSON.stringify(b),JSON.stringify({valid:true,x0:-15,y0:-3,x1:54,y1:70.5}));
+    for(const [box,m,stroke] of [[null,{a:1,b:0,c:0,d:1,e:0,f:0},1],[[0,0,1,1],{a:Infinity,b:0,c:0,d:1,e:0,f:0},1],[[0,0,1,1],{a:1,b:0,c:0,d:1,e:0,f:0},-1]]){
+      const q=p.newPaintBounds();p.extendPaintBounds(q,box,m,1,0,0,stroke);assert.strictEqual(q.valid,false);
+    }
   },
   async 'a pet that sits still sends its outline once'() {
     const p = page();

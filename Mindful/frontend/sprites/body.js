@@ -526,6 +526,7 @@
     }
     sil = els.map((el) => ({
       el, path: shapePath(el), width: el.getAttribute('stroke') ? +el.getAttribute('stroke-width') || 1 : 0,
+      bounds: localPaintBounds(el),
       open: el.dataset.sil === 'line' || (el.dataset.sil == null && el.getAttribute('fill') === 'none'),
     }));
     return sil;
@@ -543,12 +544,73 @@
     headAt = p;
   }
 
-  function paintPet(ctx, k) {
+  // Only an optimization hint. Unknown geometry falls back to the full canvas.
+  // Cache local bounds alongside the same immutable Path2D, never independently
+  // from that path. Canvas stroke and sweep are added after the live transform.
+  function localPaintBounds(el) {
+    try {
+      // Match shapePath's attribute parser, not computed CSS geometry. A
+      // rectangle/ellipse drawn from attributes cannot use a smaller CSS box.
+      const n = (a) => +el.getAttribute(a) || 0;
+      let box;
+      if (el.tagName === 'rect') {
+        const x = n('x'), y = n('y'), w = n('width'), h = n('height');
+        if (w < 0 || h < 0) return null;
+        box = [x, y, x + w, y + h];
+      } else if (['ellipse', 'circle'].includes(el.tagName)) {
+        const x = n('cx'), y = n('cy'), rx = n('rx') || n('r'), ry = n('ry') || n('r');
+        if (rx < 0 || ry < 0) return null;
+        box = [x - rx, y - ry, x + rx, y + ry];
+      } else if (el.tagName === 'path') {
+        // getBBox describes CSS geometry, while Path2D uses the d attribute.
+        // Ask the browser to serialize that attribute as CSS d; if it differs
+        // from the live computed d, or cannot be represented, never crop.
+        const d = el.getAttribute('d');
+        if (!d || !/^[\s\dEeMmZzLlHhVvCcSsQqTtAa+.,-]+$/.test(d)) return null;
+        const style = document.createElementNS('http://www.w3.org/2000/svg', 'path').style;
+        style.setProperty('d', 'path("' + d + '")');
+        const expected = style.getPropertyValue('d'), cs = getComputedStyle(el);
+        if (!expected || expected === 'none' || cs.d !== expected || cs.display === 'none') return null;
+        const r = el.getBBox();
+        if (r.width < 0 || r.height < 0) return null;
+        box = [r.x, r.y, r.x + r.width, r.y + r.height];
+      } else return null;
+      return box.every(Number.isFinite) && box[0] <= box[2] && box[1] <= box[3]
+        && (box[0] !== box[2] || box[1] !== box[3]) ? box : null;
+    } catch (_) { return null; }
+  }
+
+  function newPaintBounds() {
+    return { valid: true, x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+  }
+
+  function extendPaintBounds(b, box, m, k, dx = 0, dy = 0, stroke = 0) {
+    if (!b || !b.valid) return;
+    if (!box || ![...box, m.a, m.b, m.c, m.d, m.e, m.f, k, dx, dy, stroke].every(Number.isFinite)
+        || k <= 0 || stroke < 0 || box[0] > box[2] || box[1] > box[3]) {
+      b.valid = false; return;
+    }
+    const half = stroke / 2;
+    const ax0 = m.a * (box[0] - half), ax1 = m.a * (box[2] + half);
+    const cy0 = m.c * (box[1] - half), cy1 = m.c * (box[3] + half);
+    const bx0 = m.b * (box[0] - half), bx1 = m.b * (box[2] + half);
+    const dy0 = m.d * (box[1] - half), dy1 = m.d * (box[3] + half);
+    const x0 = (Math.min(ax0, ax1) + Math.min(cy0, cy1) + m.e + Math.min(0, dx)) * k;
+    const x1 = (Math.max(ax0, ax1) + Math.max(cy0, cy1) + m.e + Math.max(0, dx)) * k;
+    const y0 = (Math.min(bx0, bx1) + Math.min(dy0, dy1) + m.f + Math.min(0, dy)) * k;
+    const y1 = (Math.max(bx0, bx1) + Math.max(dy0, dy1) + m.f + Math.max(0, dy)) * k;
+    if (![x0, y0, x1, y1].every(Number.isFinite)) { b.valid = false; return; }
+    b.x0 = Math.min(b.x0, x0); b.y0 = Math.min(b.y0, y0);
+    b.x1 = Math.max(b.x1, x1); b.y1 = Math.max(b.y1, y1);
+  }
+
+  function paintPet(ctx, k, bounds) {
     const dx = clamp(headV.x * LEAD_MS, -14, 14), dy = clamp(headV.y * LEAD_MS, -14, 14);
     const steps = Math.hypot(dx, dy) < 1 ? 0 : Math.ceil(Math.hypot(dx, dy) / 3);
     silhouette().forEach((s) => {
       const m = s.el.getScreenCTM();
       if (!m) return;
+      extendPaintBounds(bounds, s.bounds, m, k, steps ? dx : 0, steps ? dy : 0, s.width);
       ctx.lineWidth = s.width;
       for (let i = 0; i <= steps; i++) {
         const f = steps ? i / steps : 0;
@@ -568,15 +630,18 @@
     });
   }
 
-  function paintUi(ctx, k) {
+  function paintUi(ctx, k, bounds) {
     ctx.setTransform(k, 0, 0, k, 0, 0);
+    const identity = {a:1, b:0, c:0, d:1, e:0, f:0};
     CUT_UI.forEach((sel) => document.querySelectorAll(sel).forEach((el) => {
       const q = shown(el); if (!q) return;
+      extendPaintBounds(bounds, [q.left, q.top, q.left + q.width, q.top + q.height], identity, k);
       ctx.beginPath();
       ctx.roundRect(q.left, q.top, q.width, q.height, corners(el, q));
       ctx.fill();
       if (el.id === 'speech-bubble') {        // its little tail
         const cx = (q.left + q.right) / 2;
+        extendPaintBounds(bounds, [cx - 10, q.bottom - 1, cx + 10, q.bottom + 9], identity, k);
         ctx.beginPath(); ctx.moveTo(cx - 10, q.bottom - 1); ctx.lineTo(cx, q.bottom + 9); ctx.lineTo(cx + 10, q.bottom - 1); ctx.fill();
       }
     }));
@@ -618,6 +683,23 @@
     return out;
   }
 
+  function readShapeRects(ctx, w, h, bounds) {
+    const full = () => coveredRects(new Uint32Array(ctx.getImageData(0, 0, w, h).data.buffer), w, h);
+    if (!bounds || !bounds.valid || ![bounds.x0, bounds.y0, bounds.x1, bounds.y1].every(Number.isFinite)) return full();
+    // Round outwards and allow extra pixels for anti-aliasing. Do not change
+    // the painted image or alpha threshold; these are readback bounds only.
+    const x = Math.max(0, Math.floor(bounds.x0 - 3)), y = Math.max(0, Math.floor(bounds.y0 - 3));
+    const right = Math.min(w, Math.ceil(bounds.x1 + 3)), bottom = Math.min(h, Math.ceil(bounds.y1 + 3));
+    const rw = right - x, rh = bottom - y;
+    if (rw <= 0 || rh <= 0 || rw * rh >= w * h * 0.8) return full();
+    let rects;
+    try {
+      rects = coveredRects(new Uint32Array(ctx.getImageData(x, y, rw, rh).data.buffer), rw, rh);
+    } catch (_) { return full(); }
+    if (!rects.length) return full(); // an unexpectedly empty crop must not hide a nonempty mask
+    return rects.map(([l,t,r,b]) => [l + x, t + y, r + x, b + y]);
+  }
+
   function shown(el) {
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return null;
@@ -646,9 +728,10 @@
     cutCtx.setTransform(1, 0, 0, 1, 0, 0);
     cutCtx.clearRect(0, 0, w, h);
     cutCtx.lineJoin = cutCtx.lineCap = 'round';
-    paintPet(cutCtx, k);
-    paintUi(cutCtx, k);
-    const rects = coveredRects(new Uint32Array(cutCtx.getImageData(0, 0, w, h).data.buffer), w, h);
+    const bounds = newPaintBounds();
+    paintPet(cutCtx, k, bounds);
+    paintUi(cutCtx, k, bounds);
+    const rects = readShapeRects(cutCtx, w, h, bounds);
     if (!rects.length) return;       // an empty list would bring the full rectangle back
     if (sameShape(lastShape, w, h, rects)) return;
     lastShape = { w, h, rects }; shapeBusy = true;
