@@ -26,6 +26,7 @@ import threading
 from typing import TYPE_CHECKING, Optional
 
 import requests
+from mindful.core import gpu
 from mindful.core.gpu import llm_post, note_usage
 
 from mindful.core.alignment import get_alignment_preamble
@@ -594,6 +595,19 @@ def _nonverbal_response(
     return gesture
 
 
+def _begin_conversation(state: "CompanionState") -> Optional[tuple]:
+    """For its chapters, see CompanionState.begin_completion()."""
+    from mindful.core.progression import Kind
+    return state.begin_completion(Kind.CONVERSATION)
+
+
+def _owner_style() -> str:
+    """How the owner said it should talk, as one sentence, or ""."""
+    from mindful.memory import preferences
+    said = preferences.stated_style()
+    return f" Within that, your owner asked for {said}." if said else ""
+
+
 # ── Response generation ───────────────────────────────────────────────────────
 
 
@@ -865,7 +879,8 @@ def _build_response_context(
     ) if body else ""
     # Notes and rules go before the conversation, their words come last and bare. With
     # the notes in between, the model answered the notes, or the question before.
-    system_prompt += f"\n\n{background}{body}HOW TO REPLY: {_reply_rule(stage)}{body_rule}"
+    style = _owner_style() if stage.index >= 2 else ""      # a hatchling only has a few words
+    system_prompt += f"\n\n{background}{body}HOW TO REPLY: {_reply_rule(stage)}{style}{body_rule}"
     return {
         "system_prompt": system_prompt,
         "messages": messages,
@@ -881,28 +896,41 @@ def _run_response_postprocessing(
     state: "CompanionState",
     mind_bridge: "MINDBridge",
     revision: Optional[int] = None,
+    begun: Optional[tuple] = None,
 ) -> None:
     """Run all post-generation side effects.
 
     Updates conversation history, stores memory, awards fatigue.
     Called once by both the blocking and streaming paths on the committed text.
 
+    begun: from state.begin_completion(), only for a real and whole answer. Then
+    this conversation counts for its chapters, in the same step that checks that
+    nothing was corrected or erased meanwhile.
+
     When the owner corrected or erased something while the reply was written, the
     reply may repeat it in any wording. The exchange has then been shown, but
     leaves no trace: not in the history (and so not in a later summary) and not
     in memory. The question goes too, as it may name the erased thing itself.
     """
-    from mindful.memory import corrections
-    with corrections.get().unchanged_since(revision) as current:
-        if current:
-            _push_history("user", user_message)
-            _push_history("assistant", companion_text)
-            _push_recent_response(companion_text)
-            try:
-                mind_bridge.store_conversation(user_message, companion_text)
-                state.increment_memory_count()
-            except Exception as e:
-                print(f"[personality] Memory store error: {e}")
+    from mindful.memory import corrections, embedding_service
+    # What takes long comes first: nothing may be loaded while the lock is held.
+    embedding_service.warm(mind_bridge)
+    try:
+        with embedding_service.ready_exchange(user_message, companion_text, revision), \
+                corrections.get().unchanged_since(revision) as current:
+            if current:
+                _push_history("user", user_message)
+                _push_history("assistant", companion_text)
+                _push_recent_response(companion_text)
+                try:
+                    mind_bridge.store_conversation(user_message, companion_text)
+                    state.increment_memory_count()
+                except Exception as e:
+                    print(f"[personality] Memory store error: {e}")
+                if begun is not None and any(ch.isalnum() for ch in companion_text):    # not "..."
+                    state.finish_completion(begun)
+    except embedding_service.Invalidated:       # before any of that began
+        current = False
 
     if current:
         try:
@@ -965,7 +993,9 @@ def _generate_response_inner(
     species_data: dict,
 ) -> str:
     """Inner implementation called by generate_response() under the priority lock."""
-    ctx = _build_response_context(user_message, state, mind_bridge, recent_screen, species_data)
+    begun = _begin_conversation(state)
+    with gpu.part_of_chat():
+        ctx = _build_response_context(user_message, state, mind_bridge, recent_screen, species_data)
     system_prompt = ctx["system_prompt"]
     messages = ctx["messages"]
     stage_budget = ctx["stage_budget"]
@@ -1000,6 +1030,9 @@ def _generate_response_inner(
             break
 
         if attempt < max_attempts - 1:
+            if gpu.gpu_busy():          # during a game, one answer has to do
+                companion_text = candidate
+                break
             print(
                 f"[personality] Response quality check failed "
                 f"(attempt {attempt + 1}, similar={is_similar}, "
@@ -1010,8 +1043,11 @@ def _generate_response_inner(
             companion_text = best_candidate
         print("[personality] Max regeneration attempts reached, returning best available response")
 
+    if companion_text != best_candidate:        # an error message, or nothing at all
+        begun = None
     companion_text = _fit_to_stage(companion_text, ctx["stage"])
-    _run_response_postprocessing(user_message, companion_text, state, mind_bridge, ctx["revision"])
+    with gpu.part_of_chat():
+        _run_response_postprocessing(user_message, companion_text, state, mind_bridge, ctx["revision"], begun)
     return companion_text
 
 
@@ -1053,7 +1089,9 @@ def generate_response_stream(
 
     _conversation_active.set()
     try:
-        ctx = _build_response_context(user_message, state, mind_bridge, recent_screen, species_data)
+        begun = _begin_conversation(state)
+        with gpu.part_of_chat():
+            ctx = _build_response_context(user_message, state, mind_bridge, recent_screen, species_data)
         system_prompt = ctx["system_prompt"]
         messages = ctx["messages"]
         stage_budget = ctx["stage_budget"]
@@ -1062,6 +1100,7 @@ def generate_response_stream(
         # Stream first attempt
         streamed_text = ""
         stream_error = None
+        whole = False               # the answer was not cut off
 
         try:
             payload = {
@@ -1096,6 +1135,7 @@ def generate_response_stream(
                         streamed_text += token
                         yield f'data: {_json.dumps({"t": token})}\n\n'
                     if chunk.get("done"):
+                        whole = True
                         note_usage("reply", chunk)
                         break
 
@@ -1111,7 +1151,8 @@ def generate_response_stream(
         if stream_error:
             companion_text = stream_error
             yield f'data: {_json.dumps({"error": companion_text})}\n\n'
-            _run_response_postprocessing(user_message, companion_text, state, mind_bridge, ctx["revision"])
+            with gpu.part_of_chat():
+                _run_response_postprocessing(user_message, companion_text, state, mind_bridge, ctx["revision"])
             return
 
         streamed_text = streamed_text.strip()
@@ -1122,14 +1163,15 @@ def generate_response_stream(
                 companion_text = _ollama_generate_blocking(
                     system_prompt, messages, stage_budget, attempt=0
                 ) or "..."
+                whole = True
             except Exception:
                 companion_text = "..."
         else:
             is_similar = _check_response_similarity(streamed_text, _recent_companion_responses)
             has_bad_opener = _detect_repetitive_openers(streamed_text)
 
-            if not is_similar and not has_bad_opener:
-                companion_text = streamed_text
+            if (not is_similar and not has_bad_opener) or gpu.gpu_busy():
+                companion_text = streamed_text      # during a game, one answer has to do
             else:
                 print(
                     f"[personality] Stream quality check failed "
@@ -1139,6 +1181,8 @@ def generate_response_stream(
 
                 companion_text = streamed_text  # fallback if retries also fail
                 for retry_attempt in range(1, 3):
+                    if gpu.gpu_busy():      # also the first time: a game may have started since the yield
+                        break
                     try:
                         candidate = _ollama_generate_blocking(
                             system_prompt, messages, stage_budget, attempt=retry_attempt
@@ -1147,14 +1191,16 @@ def generate_response_stream(
                             continue
                         is_sim2 = _check_response_similarity(candidate, _recent_companion_responses)
                         bad2 = _detect_repetitive_openers(candidate)
-                        companion_text = candidate
+                        companion_text, whole = candidate, True
                         if not is_sim2 and not bad2:
                             break
                     except Exception as e:
                         print(f"[personality] Retry {retry_attempt} error: {e}")
 
         companion_text = _fit_to_stage(companion_text, stage_for_fit)
-        _run_response_postprocessing(user_message, companion_text, state, mind_bridge, ctx["revision"])
+        with gpu.part_of_chat():
+            _run_response_postprocessing(user_message, companion_text, state, mind_bridge, ctx["revision"],
+                                         begun if whole else None)
         yield f'data: {_json.dumps({"done": True, "text": companion_text, "mood": state.mood})}\n\n'
 
     finally:

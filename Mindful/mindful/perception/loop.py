@@ -408,7 +408,7 @@ class PerceptionLoop:
     def _run_inner_monologue(self) -> None:
         """Generate and store an inner thought. Never surfaces to user."""
         from mindful.companion.monologue import generate_inner_thought, store_inner_thought
-        from mindful.memory import corrections
+        from mindful.memory import corrections, embedding_service
         try:
             book = corrections.get()
             revision = book.settled_revision()
@@ -418,9 +418,12 @@ class PerceptionLoop:
                 self.screen_buffer,
                 self.last_conversation_time,
             )
+            if not thought:
+                return
             # A thought about something corrected or erased meanwhile is dropped.
-            with book.unchanged_since(revision) as current:
-                if thought and current:
+            embedding_service.warm(self.mind)       # nothing may be loaded while the lock is held
+            with embedding_service.ready(embedding_service.inner(thought), revision=revision), book.unchanged_since(revision) as current:
+                if current:
                     store_inner_thought(thought, self.mind)
         except Exception as e:
             print(f"[loop] Monologue error: {e}")
@@ -646,7 +649,7 @@ class PerceptionLoop:
                     "reason": f"curiosity threshold reached ({self._curiosity:.1f})",
                 })
                 self._note_surfaced(EVENT_MUSE)
-                print(f"[loop] Curiosity question surfaced ({self._curiosity:.1f}): {question[:60]}...")
+                print(f"[loop] Curiosity question surfaced ({self._curiosity:.1f}).")
             # Decay curiosity whether or not generation succeeded — prevent looping
             self._curiosity = max(0.0, self._curiosity - CURIOSITY_QUESTION_DECAY)
         except Exception as e:

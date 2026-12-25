@@ -36,12 +36,14 @@ import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 import requests
 from mindful.core.gpu import llm_post
 
+from mindful.core import bounded
 from mindful.core.alignment import validate_proposal
 from mindful.core.config import (
     CONVERSATION_MODEL,
@@ -206,6 +208,7 @@ class AutonomyEngine:
                     "VALUES (?, ?, ?, ?, ?)",
                     (name, before, after, (rationale or "")[:300], _now_iso()),
                 )
+                bounded.keep_newest(conn, "tuning_log", bounded.TUNINGS)
         finally:
             conn.close()
         return (before, after)
@@ -416,6 +419,7 @@ class AutonomyEngine:
                     "VALUES (?, ?, ?, 'draft', ?)",
                     (title[:200], target_path[:200], filename, _now_iso()),
                 )
+                bounded.keep_newest(conn, "proposals", bounded.PROPOSALS)       # the file stays
         finally:
             conn.close()
         print(f"[autonomy] Proposal saved for review: {filename}")
@@ -453,6 +457,10 @@ def draft_proposals_during_sleep(
     from mindful.core.growth import CAP_CODE_PROPOSALS
 
     if not state.can(CAP_CODE_PROPOSALS):
+        return []
+    # Nobody is waiting for the 21st. Deleting or moving some lets it go on.
+    if sum(1 for _ in islice(Path(PROPOSALS_DIR).glob("*.md"), bounded.WAITING)) >= bounded.WAITING:
+        print("[autonomy] Enough proposals are waiting in the folder, so it writes no new one.")
         return []
 
     outcomes = autonomy.outcomes()

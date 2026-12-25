@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from mindful.core.config import MIND_PATH, DB_PATH
+from mindful.memory import embedding_service
 from mindful.memory.erasure import ERASED, ERASING, RETURNED, AnotherStore, Erasure, JournalUnavailable, MindStore
 from mindful.memory.reflection_progress import Overtaken, ReflectionProgress
 
@@ -56,6 +57,8 @@ class MINDBridge:
     Database calls go through MIND's own modules, except where MIND has no
     function for it: sessions, owner corrections and erasing.
     """
+
+    stores_in_mind = True           # for embedding_service.warm()
 
     def __init__(self, mind_db_path: Optional[str] = None):
         """
@@ -100,6 +103,7 @@ class MINDBridge:
         self._memories_since_reflect: int = 0
         self._open_session()
         self.recount()                  # what earlier sessions left for a reflection
+        embedding_service.start()       # does nothing unless it is switched on
 
     # ── Session management ────────────────────────────────────────────────────
 
@@ -140,6 +144,7 @@ class MINDBridge:
             self._close_session(memory_count)
         except Exception as e:
             print(f"[bridge] Close error: {e}")
+        embedding_service.stop()
 
     # ── Storage ───────────────────────────────────────────────────────────────
 
@@ -153,7 +158,9 @@ class MINDBridge:
             "confidence": confidence,
         }
         try:
-            mem_id = save_memory(self._db_path, candidate, self._session_id or 0)
+            embedding_service.need(self)                # MIND asks for the vector inside its transaction
+            with embedding_service.ready(content), embedding_service.storing():
+                mem_id = save_memory(self._db_path, candidate, self._session_id or 0)
         except Exception as e:
             print(f"[bridge] Save error: {e}")
             return None
@@ -197,15 +204,15 @@ class MINDBridge:
             user_msg: What the user said.
             companion_msg: What the companion said.
         """
-        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+        said, answer = embedding_service.exchange(user_msg, companion_msg, embedding_service.stamp_for(user_msg, companion_msg))
         self._save(
-            f"{timestamp} [user] {user_msg}",
+            said,
             mem_type="EPISODIC",
             source="USER_STATED",
             confidence=1.0,
         )
         self._save(
-            f"{timestamp} [companion] {companion_msg}",
+            answer,
             mem_type="EPISODIC",
             source="SYSTEM_INFERRED",
             confidence=0.9,
@@ -417,7 +424,8 @@ class MINDBridge:
         condition = self.recover()      # not inside reflecting(): it waits for that to end
         progress = newest = None        # known below, before anything is written
         with mind_calls.reflecting(may_write=lambda: self.memory_condition() == "clear",
-                                   same_store=lambda c: newest is not None and progress.is_in(c, newest)):
+                                   same_store=lambda c: newest is not None and progress.is_in(c, newest),
+                                   prepare=lambda: embedding_service.need(self)):
             # A game may have started since this was asked for. The model calls would
             # be refused, but MIND also compares memories on the processor before those.
             if gpu.gaming():
@@ -576,7 +584,8 @@ class MINDBridge:
         """The only way to erase, and what every read asks first. Made at first
         use, so nothing can forget to. Raises JournalUnavailable, and is then
         tried again the next time."""
-        from mindful.memory import corrections, mind_calls, recall
+        from mindful.core import progression_store
+        from mindful.memory import corrections, derived, mind_calls, recall
         book = corrections.get()
         if self._journal[0] is not book:
             with book.changing:
@@ -585,12 +594,20 @@ class MINDBridge:
                         from mindful.companion import personality
                         personality.apply_corrections()
 
+                    def void(*args):
+                        derived.void_within(*args)
+                        embedding_service.invalidate()      # before the commit: too early rather than too late
+
                     def protect():
                         recall.forget()         # the vectors of what was erased go too
+                        embedding_service.forget()
                         self.apply_corrections()
 
                     self._journal = (book, Erasure(
                         book, MindStore(self._db_path), book._db,
+                        # Looked up at each erasure. All of it is in the same database as the journal.
+                        within=lambda c, marks: progression_store.forget_for_erasure(c),
+                        derived=void,
                         exclusive=mind_calls.no_reflection,
                         matches=lambda correction_id: [m["id"] for m in self.memories_matching(correction_id)],
                         before_scrub=clean_chat,
@@ -644,6 +661,12 @@ class MINDBridge:
             rows = [conn.execute("SELECT id, content FROM memories WHERE id=?", (i,)).fetchone()
                     for i in sorted(journal.scope(direct), reverse=True)]
         return [{**dict(r), "summary": r["id"] not in direct} for r in rows if r]
+
+    def made_of(self, memory_ids: list, correction_id: Optional[int] = None) -> dict:
+        """What else goes when these are erased, and what stays. See derived.py."""
+        from mindful.memory import corrections, derived
+        _, stamps = MindStore(self._db_path).look(memory_ids)
+        return derived.preview(corrections.get()._db, stamps, correction_id)
 
     # ── Full memory access ────────────────────────────────────────────────────
 
@@ -747,13 +770,13 @@ class MINDBridge:
             mem_type = "SEMANTIC"
 
         mem_id = self._save(
-            f"[self-noted] {content}",
+            embedding_service.note(content),
             mem_type=mem_type,
             source="SELF_NOTED",
             confidence=0.85,
         )
         if mem_id:
-            print(f"[bridge] Echo wrote {mem_type} memory: {content[:60]}...")
+            print(f"[bridge] It noted a {mem_type} memory itself.")      # not what: that would outlive an erasure
         return mem_id
 
     def store_inner_thought(self, thought: str) -> None:
@@ -768,9 +791,8 @@ class MINDBridge:
         Args:
             thought: The inner monologue text to store.
         """
-        content = f"[inner] {thought}"
         self._save(
-            content,
+            embedding_service.inner(thought),
             mem_type="EPISODIC",
             source="INNER_MONOLOGUE",
             confidence=0.6,

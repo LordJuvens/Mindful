@@ -132,6 +132,6 @@ def store_inner_thought(thought: str, mind_bridge: "MINDBridge") -> None:
     """Store inner thought in MIND as INNER_MONOLOGUE source memory."""
     try:
         mind_bridge.store_inner_thought(thought)
-        print(f"[monologue] Stored: {thought[:60]}...")
+        print("[monologue] Stored a thought.")
     except Exception as e:
         print(f"[monologue] Storage error: {e}")

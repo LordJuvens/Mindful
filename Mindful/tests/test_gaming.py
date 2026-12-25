@@ -4,6 +4,7 @@ Run: python -m pytest tests/test_gaming.py
 
 G and C numbers: see "Gaming and consent" in docs/architecture.md."""
 import asyncio
+import json
 import os
 import queue
 import sys
@@ -19,7 +20,7 @@ from mindful.api import app as api  # noqa: E402
 from mindful.companion import autonomy, hatch, personality, reflect as sleep_mod, self_model  # noqa: E402
 from mindful.core import gpu  # noqa: E402
 from mindful.memory import corrections, mind_calls  # noqa: E402
-from mindful.perception import loop as loop_mod  # noqa: E402
+from mindful.perception import loop as loop_mod, screen  # noqa: E402
 from mindful.soma import being  # noqa: E402
 from mindful.skills import desktop_icons, tidy_nest  # noqa: E402
 from mindful.skills.registry import SkillManager  # noqa: E402
@@ -239,7 +240,7 @@ class ModelTest(Base):
     def test_its_own_load_seen_by_the_status_page_is_no_game(self):
         self.assertFalse(self.chat())
         self.now += 4
-        self.load = 90                      # a long reply is still being streamed
+        self.load = 90                      # Ollama is still at it, though the call has ended for us
         self.assertTrue(gpu.gpu_busy())
         self.load = 0
         gpu.note_usage("chat", {"eval_count": 5})       # its last words
@@ -276,6 +277,243 @@ class ModelTest(Base):
         self.now -= 3600
         self.load = 90
         self.assertFalse(self.think())
+
+
+class Stream:
+    """A streamed reply, as requests gives it: leaving "with" closes it."""
+
+    def __init__(self, text="hello", close=lambda: None):
+        self.text, self._close = text, close
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        self.close()
+
+    def close(self):
+        self._close()
+
+    def raise_for_status(self):
+        pass
+
+    def iter_lines(self):
+        yield json.dumps({"message": {"content": self.text}, "done": True}).encode()
+
+
+class OneAtATimeTest(Base):
+    def stream(self, reply=None):
+        self.post.side_effect = lambda url, **kwargs: reply or Stream()
+        response = gpu.llm_post(URL, json={"model": "m", "prompt": "p"}, foreground=True, stream=True)
+        self.post.side_effect = self.answer
+        return response
+
+    def during_a_background_call(self, action):
+        """What action gives while a background call is under way."""
+        seen = []
+
+        def answer(url, **kwargs):
+            self.post.side_effect = self.answer
+            seen.append(action())
+            return self.answer(url, **kwargs)
+
+        self.post.side_effect = answer
+        self.assertTrue(self.think())
+        return seen[0]
+
+    def test_a_second_background_call_is_refused_at_once(self):
+        self.assertFalse(self.during_a_background_call(self.think))
+        self.assertEqual((self.post.call_count, gpu._stats["deferred"], self.now), (1, 1, 1010))
+        self.assertTrue(self.think())
+
+    def test_two_background_calls_look_at_the_same_moment(self):
+        """Both find the card free before either is counted."""
+        both, refused, sent, results = threading.Barrier(2, timeout=10), threading.Event(), [], []
+
+        def busy():
+            both.wait()
+            return False
+
+        def post(url, **kwargs):
+            sent.append(url)
+            refused.wait(10)
+            return MagicMock()
+
+        def call():
+            try:
+                gpu.llm_post(URL, json={"model": "m", "prompt": "p"})
+                results.append("answered")
+            except gpu.LLMDeferred:
+                results.append("refused")
+                refused.set()
+
+        self.post.side_effect = post
+        with patch.object(gpu, "gpu_busy", busy):
+            threads = [threading.Thread(target=call, daemon=True) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(20)
+        self.assertEqual((sorted(results), len(sent), gpu._inflight), (["answered", "refused"], 1, 0))
+
+    def test_the_owner_never_waits_for_a_background_call(self):
+        self.assertFalse(self.during_a_background_call(self.chat))       # answered, and on the card
+        self.assertEqual((self.post.call_count, gpu._inflight), (2, 0))
+
+    def test_a_stream_counts_until_it_is_closed(self):
+        reply = self.stream()
+        self.now += 60
+        self.load = 95                      # its own
+        self.assertFalse(gpu.gpu_busy())
+        self.assertFalse(self.think())
+        self.assertFalse(gpu.surely_no_game())
+        reply.close()
+        reply.close()
+        self.assertEqual((gpu._inflight, gpu._last_own_call_end), (0, self.now))
+        self.assertTrue(self.think())
+
+    def test_a_stream_that_breaks_off_counts_no_longer(self):
+        def fail():
+            raise OSError("already gone")
+
+        with self.assertRaises(ValueError), self.stream():
+            raise ValueError
+        self.assertEqual(gpu._inflight, 0)
+        with self.assertRaises(OSError), self.stream(Stream(close=fail)):
+            pass
+        self.assertEqual(gpu._inflight, 0)
+
+    def test_a_call_that_fails_counts_no_longer(self):
+        self.post.side_effect = OSError("no server")
+        for options in ({}, {"foreground": True}, {"foreground": True, "stream": True}):
+            with self.subTest(options=options):
+                with self.assertRaises(OSError):
+                    gpu.llm_post(URL, json={"model": "m", "prompt": "p"}, **options)
+                self.assertEqual(gpu._inflight, 0)
+
+    def test_what_belongs_to_a_chat_is_not_refused(self):
+        """Next to a reflection, but not during a game, and only in the thread of the chat."""
+        self.patch(gpu, "_inflight", 1)
+        elsewhere = []
+        with self.assertRaises(ValueError), gpu.part_of_chat():
+            with gpu.part_of_chat():
+                pass
+            self.assertTrue(self.think())
+            thread = threading.Thread(target=lambda: elsewhere.append(self.think()))
+            thread.start()
+            thread.join(10)
+            self.game = "Some Game"
+            self.assertFalse(self.think())
+            self.game = None
+            raise ValueError
+        self.assertEqual(elsewhere, [False])
+        self.assertFalse(self.think())
+
+    def test_sharing_switched_off(self):
+        self.patch(gpu, "POLITE", False)
+        self.assertTrue(self.during_a_background_call(self.think))
+
+
+class ChatTest(Base):
+    """The real chat, with a made-up prompt. Nothing is remembered."""
+
+    def setUp(self):
+        super().setUp()
+        self.similar = True                 # so that every answer fails the quality check
+        self.context = {"system_prompt": "s", "messages": [{"role": "user", "content": "hi"}], "stage_budget": 50, "stage": None, "revision": 0}
+        self.post.side_effect = self.reply
+        for name, value in {"_build_response_context": lambda *a: self.context, "_run_response_postprocessing": MagicMock(),
+                            "_check_response_similarity": lambda *a: self.similar, "_detect_repetitive_openers": lambda *a: False,
+                            "_fit_to_stage": lambda text, stage: text, "_recent_companion_responses": []}.items():
+            self.patch(personality, name, value)
+
+    def reply(self, url, **kwargs):
+        reply = self.answer(url, **kwargs)
+        reply.json.return_value = {"message": {"content": "hello"}}
+        return Stream() if kwargs.get("stream") else reply
+
+    def ask(self, stream):
+        """(the answer, how many calls it took, whether the bubble was cleared)"""
+        self.now += 10
+        self.post.reset_mock()
+        args = ("hi", MagicMock(mood="content"), MagicMock(), [], {})
+        if not stream:
+            return personality.generate_response(*args), self.post.call_count, False
+        events = [json.loads(line[len("data: "):]) for line in personality.generate_response_stream(*args)]
+        self.assertTrue(events[-1]["done"])
+        self.assertEqual(gpu._inflight, 0)
+        return events[-1]["text"], self.post.call_count, {"retry": True} in events
+
+    def test_no_second_try_during_a_game(self):
+        for stream in (False, True):
+            for game, load in (("Some Game", 0), (None, 90)):
+                with self.subTest(stream=stream, game=game):
+                    self.game, self.load = game, load
+                    self.assertEqual(self.ask(stream), ("hello", 1, False))
+
+    def test_better_tries_without_a_game(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.assertEqual(self.ask(stream), ("hello", 3, stream))
+
+    def test_a_game_starts_during_the_second_try(self):
+        def reply(url, **kwargs):
+            if self.post.call_count == 2:
+                self.game = "Some Game"
+            return self.reply(url, **kwargs)
+
+        self.post.side_effect = reply
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.game = None
+                self.assertEqual(self.ask(stream), ("hello", 2, stream))
+
+    def test_a_game_starts_right_after_the_bubble_is_cleared(self):
+        texts = []
+        for line in personality.generate_response_stream("hi", MagicMock(mood="content"), MagicMock(), [], {}):
+            event = json.loads(line[len("data: "):])
+            if event.get("retry"):
+                self.game = "Some Game"
+            texts.append(event.get("text"))
+        self.assertEqual((texts[-1], self.post.call_count), ("hello", 1))
+
+    def test_an_abandoned_chat_lets_no_background_call_in(self):
+        """On the same thread, after its first word. Closing it frees the place."""
+        chat = personality.generate_response_stream("hi", MagicMock(mood="content"), MagicMock(), [], {})
+        self.assertIn("hello", next(chat))
+        self.assertFalse(self.think())
+        chat.close()
+        self.assertEqual(gpu._inflight, 0)
+        self.assertTrue(self.think())
+
+    def test_its_helper_calls_run_next_to_a_reflection(self):
+        """The summary before the answer, and what to remember after it."""
+        self.similar, helped = False, []
+
+        def help_out(*args):
+            helped.append(self.think())
+            return self.context
+
+        self.patch(personality, "_build_response_context", help_out)
+        self.patch(personality, "_run_response_postprocessing", help_out)
+        for answer in (personality.generate_response, lambda *args: list(personality.generate_response_stream(*args))):
+            with patch.object(gpu, "_inflight", 1):
+                answer("hi", MagicMock(mood="content"), MagicMock(), [], {})
+                self.assertFalse(self.think())          # the chat is over
+        self.assertEqual(helped, [True] * 4)
+
+
+class ScreenTest(Base):
+    def test_a_look_that_is_put_off_is_no_observation(self):
+        self.patch(screen, "_image_to_base64", lambda *a, **k: "picture")
+        self.game = "Some Game"
+        self.assertEqual(screen.describe_screen(None), "")
+        self.game = None
+        with patch.object(gpu, "_inflight", 1):
+            self.assertEqual(screen.describe_screen(None), "")
+        self.post.assert_not_called()
+        self.post.side_effect = screen.requests.exceptions.ConnectionError("no server")
+        self.assertEqual(screen.describe_screen(None), "")
 
 
 class ReflectionTest(Base):

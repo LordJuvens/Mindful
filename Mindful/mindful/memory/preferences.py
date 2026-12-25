@@ -1,8 +1,9 @@
 """
 preferences.py: what the companion may conclude about how its owner likes things.
 
-NOT CONNECTED YET. Nothing in Mindful imports this module; see "Learned
-preferences" in docs/architecture.md for the points where it has to be connected.
+ONLY PARTLY CONNECTED: the owner can state how it should talk (say(), STYLE), and
+the chat follows that. Nothing is observed, learned or asked. Before that starts,
+erasing has to reach this too; see "Learned preferences" in docs/architecture.md.
 
 No model is involved. Everything follows from counting and from what the owner said:
 
@@ -739,3 +740,51 @@ class Preferences:
                                                  for r in p.evidence]})
             return {"generation": self._generation(c), "consent": {k: self._consent(c, k)[0] for k in sorted(CATEGORIES)},
                     "said": said, "learned": learned}
+
+
+# ── The connected part: what the owner states about how it talks ─────────────
+
+STYLE = ("reply_length", "tone")        # the subjects the chat follows; the others do nothing yet
+
+_instance: Preferences | None = None
+
+
+def get() -> Preferences:
+    """On the same database as the corrections. Makes its tables at first use."""
+    global _instance
+    from mindful.memory import corrections
+    book, found = corrections.get(), _instance
+    if found is None or found._book is not book:
+        found = _instance = Preferences(book, book._db)
+    return found
+
+
+def state_style(subject: str, value: str) -> bool:
+    """The owner chooses this. Returns whether it is something else than what held
+    until now; choosing the same again changes nothing. ValueError when unknown."""
+    if subject not in STYLE:
+        raise ValueError("unknown subject or value")
+    _subject(subject, value)
+    prefs = get()
+    with prefs._book.changing:          # nothing can come between looking and saying
+        before = prefs.choose(subject)
+        if before.value == value:
+            return False
+        prefs.say(subject, value)
+        return prefs.choose(subject).value == value
+
+
+def stated_style() -> str:
+    """For the chat prompt: "short replies and a playful tone", or "" when the
+    owner stated nothing other than the default. Makes no tables and never raises
+    for a database that can't be read: then it talks as usual."""
+    from mindful.memory import corrections
+    try:
+        with closing(sqlite3.connect(corrections.get()._db, timeout=2)) as c:
+            if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='preferences'").fetchone():
+                return ""
+        chosen = [(SUBJECTS[subject], get().choose(subject)) for subject in STYLE]
+    except (sqlite3.Error, ValueError) as e:
+        print(f"[preferences] not used for this reply: {type(e).__name__}")
+        return ""
+    return " and ".join(spec.values[c.value] for spec, c in chosen if c.why == "stated" and c.value != spec.default)

@@ -6,6 +6,8 @@ Tables:
                    session count, XP/level, and developmental stage.
   session_log      One row per Mindful session — timestamps, memory count.
   hatch_profile    Accumulated personality signal scores for species determination.
+  companion_progression  Single row with the chapters after adolescence
+                   (core/progression.py, core/progression_store.py).
 
 All writes are synchronised through the CompanionState class.
 The database is separate from MIND's database — Mindful owns it exclusively.
@@ -27,7 +29,7 @@ from mindful.core.config import (
     XP_PER_MEMORY,
     XP_PER_SESSION,
 )
-from mindful.core import growth
+from mindful.core import bounded, growth, progression, progression_store
 
 # ── DDL ───────────────────────────────────────────────────────────────────────
 
@@ -99,6 +101,7 @@ class CompanionState:
         self._initialise_db()
         self._ensure_state_row()
         self._migrate_xp_columns()
+        self._ensure_progression()
         self._close_dangling_sessions()
 
     def bind_event_queue(self, q) -> None:
@@ -214,6 +217,82 @@ class CompanionState:
         ):
             self._update(stage=stage.key, stage_index=stage.index)
 
+    # ── Chapters after adolescence ────────────────────────────────────────────
+    # Separate from the stages above: they grant no capability and no permission.
+    # What counts, and where that is recorded: docs/progression.md.
+
+    def _progression_change(self, action):
+        """Run action(connection) as one transaction."""
+        with self._lock:
+            conn = _get_connection(self._db_path)
+            try:
+                with progression_store.transaction(conn):
+                    return action(conn)
+            finally:
+                conn.close()
+
+    def _ensure_progression(self) -> None:
+        """A progression that can't be read must not keep the companion from starting."""
+        try:
+            self._progression_change(progression_store.ensure)
+        except (progression_store.Unavailable, sqlite3.Error) as e:
+            print(f"[state] Progression unavailable, left as it is: {e}")
+
+    def progression(self) -> Optional[progression.State]:
+        """The stored state, or None when it can't be trusted. For use inside
+        Mindful: it holds the generation token. Writes nothing."""
+        try:
+            conn = _get_connection(self._db_path)
+            try:
+                return progression_store.load(conn)
+            finally:
+                conn.close()
+        except (progression_store.Unavailable, sqlite3.Error):
+            return None
+
+    def record_completion(self, completion: progression.Completion) -> progression.Transition:
+        """Count one trusted, completed interaction of today (UTC), or refuse it.
+        Raises progression_store.Unavailable when the stored state can't be trusted.
+        Never for an API payload, given XP or something Mindful did by itself."""
+        return self._progression_change(lambda conn: progression_store.record(conn, completion))
+
+    def begin_completion(self, kind: progression.Kind) -> Optional[tuple]:
+        """Before the work: which companion, on which day. None when it can't count
+        today (any more), so that most conversations write nothing. Something
+        erased before finish_completion() closes this day, also when that call
+        comes after midnight."""
+        now, today = self.progression(), progression_store.utc_today()
+        if now is None:
+            return None
+        event = progression.Completion(now.generation, today, kind, progression.Outcome.COMPLETE)
+        return (now.generation, today, kind) if progression.apply(now, event, today=today).accepted else None
+
+    def finish_completion(self, begun: Optional[tuple]) -> bool:
+        """After the work, only when it succeeded. Checks everything again. Never
+        raises: a chapter is not worth a conversation."""
+        if begun is None:
+            return False
+        try:
+            result = self.record_completion(progression.Completion(*begun, progression.Outcome.COMPLETE))
+        except (progression_store.Unavailable, sqlite3.Error, ValueError) as e:
+            print(f"[state] Completion not counted: {type(e).__name__}")
+            return False
+        if self._event_queue is not None and (result.chapters_gained or result.eligible_gained):
+            labels = {c.id: c.label for c in progression.CHAPTERS}
+            self._event_queue.put({
+                "type": "CHAPTER",
+                "content": "",
+                "chapter_label": labels[result.chapters_gained[-1]] if result.chapters_gained else None,
+                "milestones": [progression_store.MILESTONES[e][0] for e in result.eligible_gained],
+                "timestamp": _now_iso(),
+            })
+        return result.accepted
+
+    def forget_progression_evidence(self) -> None:
+        """Drop the counters that could go back to something erased. Chapters and
+        eligibility stay, and nothing more counts today."""
+        self._progression_change(progression_store.forget)
+
     # ── Sprite position ───────────────────────────────────────────────────────
 
     def get_sprite_position(self) -> dict:
@@ -322,6 +401,7 @@ class CompanionState:
         snap["named_by"] = row.get("named_by")
         snap["proposed_name"] = row.get("proposed_name")
         snap["is_hatched"] = bool(row.get("is_hatched", 0))
+        snap["progression"] = progression_store.snapshot(self.progression())
         return snap
 
     # ── Emergence / naming ────────────────────────────────────────────────────
@@ -595,6 +675,7 @@ class CompanionState:
                         (_now_iso(),),
                     )
                     self._session_id = cur.lastrowid
+                    bounded.keep_newest(conn, "session_log", bounded.SESSIONS)      # the count is kept apart
             finally:
                 conn.close()
             self._session_start = _now_iso()

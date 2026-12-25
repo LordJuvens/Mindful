@@ -40,6 +40,14 @@ _may_write = lambda: True   # noqa: E731  see reflecting()
 _same_store = None          # the same
 
 
+def nothing() -> None:
+    pass
+
+
+answered = nothing          # called after each usable answer, with no lock held: embedding_service.py
+_prepare = nothing          # the same, only during a reflection: see reflecting()
+
+
 def memory_reflection(url: str, json: dict, **kwargs):
     """Stands in for requests.post inside MIND. Its name is the purpose shown in
     the usage list. After one failure the rest of the run is refused at once:
@@ -67,6 +75,13 @@ def memory_reflection(url: str, json: dict, **kwargs):
     except Exception:
         _fail()
         raise
+    if not _cut_short:
+        answered()              # can take a while, so before looking at the owner
+        try:
+            _prepare()
+        except Exception:
+            _fail()             # the write that follows can't be done, so the rest is refused
+            raise
     if _cut_short:
         # The owner corrected or erased something while the model was busy with
         # the old memories. What it made of them must not be stored.
@@ -293,7 +308,7 @@ def _owner_evidence():
 
 
 @contextmanager
-def reflecting(may_write=lambda: True, same_store=None):
+def reflecting(may_write=lambda: True, same_store=None, prepare=nothing):
     """Around a whole reflection, from choosing the memories to the last write.
     Afterwards `was_cut_short` tells whether it got to the end. The first refused
     write can end it with LLMDeferred.
@@ -303,14 +318,20 @@ def reflecting(may_write=lambda: True, same_store=None):
 
     same_store: asked after that, with the connection that is about to write and
     already holds the write transaction: whether it is the database that was read.
-    It may only read, and only with that connection."""
-    global _cut_short, _stopped, _failed, _may_write, _same_store
+    It may only read, and only with that connection.
+
+    prepare: called after each usable answer, with no lock held, for what would take
+    too long inside the write that follows. When it raises, the reflection has failed."""
+    global _cut_short, _stopped, _failed, _may_write, _same_store, _prepare
     with _running:
         install()
         _cut_short = _stopped = _failed = False
-        _may_write, _same_store = may_write, same_store
-        with _owner_evidence():
-            yield
+        _may_write, _same_store, _prepare = may_write, same_store, prepare
+        try:
+            with _owner_evidence():
+                yield
+        finally:
+            _prepare = nothing
 
 
 def was_cut_short() -> bool:

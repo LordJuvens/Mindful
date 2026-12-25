@@ -1,7 +1,7 @@
 """The being's life: what happened to it, what it wants, how that shapes it.
 
 Events are plain facts with a time, a weight and a tone. Heavy ones are remembered
-for good, light ones fade. Dreams are kept here only and are marked as dreams, so that
+for years, light ones fade. Dreams are kept here only and are marked as dreams, so that
 they never turn into beliefs about the real world.
 """
 
@@ -10,10 +10,11 @@ from __future__ import annotations
 import json
 import time
 
+from mindful.core.bounded import MILESTONES, keep_newest
 from mindful.soma.learn import connect
 
 KEEP_LIGHT_S = 14 * 86400
-REMEMBER = 0.6           # from this weight on, an event is kept for good
+REMEMBER = 0.6           # from this weight on, an event is kept for years (the newest MILESTONES)
 
 
 class Life:
@@ -40,6 +41,20 @@ class Life:
         with connect(self._db) as c:
             c.execute("INSERT INTO soma_life (t, kind, text, weight, tone) VALUES (?,?,?,?,?)", (t, kind, text, weight, tone))
             c.execute("DELETE FROM soma_life WHERE weight < ? AND t < ?", (REMEMBER, t - KEEP_LIGHT_S))
+            if weight >= REMEMBER:
+                keep_newest(c, "soma_life", MILESTONES, f"weight >= {REMEMBER} AND kind != 'birth'")
+
+    def keep_dream(self, text: str, t: float, still) -> bool:
+        """Unless still() says no. That is asked with the write lock held, and an erasure
+        holds the same lock from before it says so until it is written down. So a dream
+        comes before it, and is erased with the rest, or after it, and is dropped here."""
+        with connect(self._db) as c:
+            c.execute("BEGIN IMMEDIATE")
+            if not still():
+                return False
+            c.execute("INSERT OR REPLACE INTO soma_meta VALUES ('dream',?)", (json.dumps({"t": t, "text": text}),))
+            c.execute("INSERT INTO soma_life (t, kind, text, weight, tone) VALUES (?,'dream',?,0.3,0.0)", (t, text))
+        return True
 
     def meet(self, kind: str, name: str, t: float) -> dict:
         """Count a meeting. Returns how it was before: times (0 = never met) and last."""
@@ -59,10 +74,14 @@ class Life:
         with connect(self._db) as c:
             return c.execute("SELECT COUNT(*) FROM soma_life WHERE kind=? AND t > ?", (kind, since)).fetchone()[0]
 
-    def for_dreaming(self, since: float) -> list[dict]:
-        """The day's strongest moments and one old memory."""
+    def for_dreaming(self, since: float, asked=lambda: None) -> tuple:
+        """(what asked() says, the day's strongest moments and one old memory). Both with
+        the write lock held, so not while an erasure is halfway: that has said so
+        already, while its entries can still be read until it is written down."""
         with connect(self._db) as c:
+            c.execute("BEGIN IMMEDIATE")
+            answer = asked()
             new = c.execute("SELECT * FROM soma_life WHERE t > ? AND kind != 'dream' ORDER BY weight DESC LIMIT 4", (since,)).fetchall()
             old = c.execute("SELECT * FROM soma_life WHERE t <= ? AND kind != 'dream' AND weight >= ? ORDER BY RANDOM() LIMIT 1",
                             (since, REMEMBER)).fetchall()
-        return [dict(r) for r in [*new, *old]]
+        return answer, [dict(r) for r in [*new, *old]]

@@ -131,5 +131,10 @@ class Affect:
         self.feeling, self.strength, self.because, self._since = feeling, strength, why, t
         return True
 
+    def forget_why(self) -> None:
+        """The feelings stay, the words about where they come from go."""
+        self.because = ""
+        self._after = [(feeling, strength, until, "") for feeling, strength, until, _ in self._after]
+
     def pulse(self) -> float:
         return clamp(52 + 70 * self.now["arousal"] + 25 * self.now["tension"], 44, 150)

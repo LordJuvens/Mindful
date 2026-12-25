@@ -582,11 +582,25 @@
     }));
   }
 
+  // These arrays contain only integer pixel coordinates. Exact numeric
+  // equality is equivalent to the old comma/semicolon serialized keys.
+  function sameNumbers(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  function sameShape(previous, w, h, rects) {
+    if (!previous || previous.w !== w || previous.h !== h || previous.rects.length !== rects.length) return false;
+    for (let i = 0; i < rects.length; i++) if (!sameNumbers(previous.rects[i], rects[i])) return false;
+    return true;
+  }
+
   // Covered pixels (alpha of at least half) as [left, top, right, bottom];
   // identical rows are merged into one band.
   function coveredRects(pixels, w, h) {
     const out = [];
-    let band = [], bandKey = null;
+    let band = [], bandRow = null;
     for (let y = 0; y < h; y++) {
       const row = [], o = y * w;
       let x = 0;
@@ -597,9 +611,8 @@
         while (x < w && pixels[o + x] >>> 31) x++;
         row.push(from, x);
       }
-      const key = row.join();
-      if (key === bandKey) { band.forEach((r) => { r[3] = y + 1; }); continue; }
-      band = []; bandKey = key;
+      if (sameNumbers(row, bandRow)) { band.forEach((r) => { r[3] = y + 1; }); continue; }
+      band = []; bandRow = row;
       for (let i = 0; i < row.length; i += 2) { const r = [row[i], y, row[i + 1], y + 1]; band.push(r); out.push(r); }
     }
     return out;
@@ -637,9 +650,8 @@
     paintUi(cutCtx, k);
     const rects = coveredRects(new Uint32Array(cutCtx.getImageData(0, 0, w, h).data.buffer), w, h);
     if (!rects.length) return;       // an empty list would bring the full rectangle back
-    const key = `${w}x${h}:${rects.join(';')}`;
-    if (key === lastShape) return;
-    lastShape = key; shapeBusy = true;
+    if (sameShape(lastShape, w, h, rects)) return;
+    lastShape = { w, h, rects }; shapeBusy = true;
     post('/api/window/shape', { rects, inner_w: w, inner_h: h })
       .then((r) => r.ok, () => false)
       .then((ok) => { shapeBusy = false; if (!ok) { lastShape = ''; lastShapeAt = now() + 500; } });   // try again shortly
@@ -851,20 +863,38 @@
     }));
   }
 
+  // What else goes, and what stays. null: the server can't tell (memory/derived.py).
+  function eraseNote(d) {
+    const say = [];
+    if (d.description === null) say.push('It can\'t be told whether its description of itself rests on this.');
+    else if (d.description && d.description.length) say.push(`Its description of itself may rest on this, so these parts start over from its first words: ${d.description.join(', ')}.`);
+    else say.push('Its present description of itself doesn\'t rest on this, so that stays.');
+    say.push('Old versions of that description are emptied.');
+    if (d.diary === null) say.push('It can\'t be told whether its diary contains this.');
+    else if (d.diary) say.push(`${d.diary} in its own diary ${d.diary === 1 ? 'goes' : 'go'} too.`);
+    say.push('Its count of meaningful days starts again. Its name, its chapters and what you chose for it stay.');
+    for (const [n, what, where] of [[d.projects, 'your projects', 'under Growth'], [d.proposals, 'its proposals', 'in the proposals folder']]) {
+      if (n === null) say.push(`It can't be told whether ${what} contain these words.`);
+      else if (n) say.push(`${n} of ${what} ${n === 1 ? 'has' : 'have'} these words too. That is not erased; you can delete it yourself ${where}.`);
+    }
+    say.push('Backups are not changed, and the same thing in other words can be missed.');
+    return say.join(' ');
+  }
+
   // Show exactly which memories would go. Nothing is deleted before the second click.
   // back: memories that were erased before and came with a backup; those can also be kept.
   async function previewErase(row, url, say, back) {
     const old = row.querySelector('.erase-list'); if (old) { old.remove(); return; }
     const res = await fetch(url + '/matches');
     if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(typeof d.detail === 'string' ? d.detail : 'That did not work.'); }
-    const { memories } = await res.json();
+    const shown = await res.json(), { memories } = shown;
     const list = document.createElement('div'); list.className = 'erase-list';
     memories.forEach((m) => {
       const p = document.createElement('div');
       p.textContent = '• ' + m.content + (m.summary ? ' (a summary made of these)' : ''); list.appendChild(p);
     });
     // One id for this list, so that clicking again after an error goes on with the same erasing.
-    const body = JSON.stringify({ ids: memories.map((m) => m.id), operation: crypto.randomUUID() });
+    const body = JSON.stringify({ ids: memories.map((m) => m.id), operation: crypto.randomUUID(), description: shown.description });
     const button = (text, path, done) => {
       const b = document.createElement('button'); b.className = 'fix-undo'; b.textContent = text;
       b.addEventListener('click', async () => {
@@ -879,6 +909,9 @@
       list.appendChild(b);
     };
     if (memories.length || !back) {
+      const note = document.createElement('div');
+      note.textContent = eraseNote(shown);
+      list.appendChild(note);
       button(memories.length ? `Erase these ${memories.length} for good` : 'Nothing stored. Erase this note', '/erase', (d, b) => {
         if (d.status === 'done' || d.status === 'unclean') {
           say(`Erased ${d.erased}.` + (d.clean ? '' : ' A file was in use, so old text may still be left inside it. That is cleaned up later.'));

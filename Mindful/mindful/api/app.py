@@ -524,7 +524,7 @@ _NOT_OVER_A_GAME = frozenset({"OBSERVE", "MUSE", "TIRED", "SLEEP", "STIR", "SKIL
 # These wait until it is over. They start a reflection, or are about something
 # that lasts. Dropping REQUEST_SLEEP would also leave the loop waiting for it.
 # Everything else goes on: what the owner says into the microphone, for example.
-_AFTER_A_GAME = frozenset({"REFLECT", "DEEP_REFLECT", "REQUEST_SLEEP", "EMERGE", "HATCH", "STAGE_UP"})
+_AFTER_A_GAME = frozenset({"REFLECT", "DEEP_REFLECT", "REQUEST_SLEEP", "EMERGE", "HATCH", "STAGE_UP", "CHAPTER"})
 
 
 def _depends_on_game(event: dict) -> bool:
@@ -615,9 +615,10 @@ async def companion_rename(request: RenameRequest):
 
 
 @app.get("/api/memory/summary")
-async def memory_summary():
+def memory_summary():
     """
-    Return a summary of the companion's memory and session state.
+    Return a summary of the companion's memory and session state. It reads all beliefs
+    and patterns, so in a thread of its own and not in the loop that serves the rest.
 
     Returns counts of memories by type plus session count.
     """
@@ -692,6 +693,7 @@ def add_correction(request: CorrectionRequest):
     from mindful.companion.personality import apply_corrections
     from mindful.memory import corrections, mind_calls
     book = corrections.get()
+    begun = _begin_owner_action("MEMORY_REVIEW")
     with book.changing:
         try:
             row = book.add(request.wrong, request.right)
@@ -699,7 +701,23 @@ def add_correction(request: CorrectionRequest):
             raise HTTPException(status_code=400, detail=str(e))
         mind_calls.stop()       # it may be thinking about the wrong version right now
         apply_corrections()
-        return JSONResponse({**row, "hidden": _sort_corrected_memories()})
+        hidden = _sort_corrected_memories()
+        if hidden:              # it was about something that is really stored
+            _finish_owner_action(begun)
+        return JSONResponse({**row, "hidden": hidden})
+
+
+def _begin_owner_action(kind: str) -> Optional[tuple]:
+    """Something the owner does that counts for its chapters when it succeeds; kind
+    is the name of a progression.Kind. Only the endpoints themselves know whether
+    it really happened; none takes it as input."""
+    from mindful.core.progression import Kind
+    return _state.begin_completion(Kind[kind]) if _state is not None else None
+
+
+def _finish_owner_action(begun: Optional[tuple]) -> None:
+    if _state is not None:
+        _state.finish_completion(begun)
 
 
 def _sort_corrected_memories() -> int:
@@ -729,8 +747,11 @@ class EraseRequest(BaseModel):
     """Body for POST .../erase: the memories the owner was shown and agreed to.
 
     ``operation`` is made once per confirmation, so that a request that is sent
-    twice is carried out once."""
+    twice is carried out once. ``description``: the parts of its self-description
+    the owner was told about. If it would be more by now, or if they were not told,
+    nothing is erased."""
     ids: list[int]
+    description: Optional[list[str]] = Field(default=None, max_length=5)
     operation: str = Field(default_factory=lambda: uuid.uuid4().hex, pattern=r"^[A-Za-z0-9-]{8,64}$")
 
 
@@ -742,9 +763,10 @@ def _erasable(correction_id: Optional[int]) -> JSONResponse:
     if _mind_bridge is None:
         raise HTTPException(status_code=503, detail="Not initialised")
     try:
-        return JSONResponse({"memories": _mind_bridge.erasable(correction_id)})
+        memories = _mind_bridge.erasable(correction_id)
     except JournalUnavailable:
         raise HTTPException(status_code=503, detail=_CANT_TELL)
+    return JSONResponse({"memories": memories, **_mind_bridge.made_of([m["id"] for m in memories], correction_id)})
 
 
 def _erase(correction_id: Optional[int], request: EraseRequest) -> JSONResponse:
@@ -753,7 +775,8 @@ def _erase(correction_id: Optional[int], request: EraseRequest) -> JSONResponse:
     if _mind_bridge is None:
         raise HTTPException(status_code=503, detail="Not initialised")
     try:
-        outcome = _mind_bridge.erasure().start(request.operation, request.ids, correction_id, restored=correction_id is None)
+        outcome = _mind_bridge.erasure().start(request.operation, request.ids, correction_id,
+                                                restored=correction_id is None, agreed=request.description or [])
     except JournalUnavailable:
         raise HTTPException(status_code=503, detail=_CANT_TELL)
     except OperationConflict:
@@ -765,16 +788,23 @@ def _erase(correction_id: Optional[int], request: EraseRequest) -> JSONResponse:
     if outcome.status == "not_started":
         if outcome.reason == "no such correction":
             raise HTTPException(status_code=404, detail="No such correction")
-        if outcome.reason == "the memories changed":
+        if outcome.reason in ("the memories changed", "Unseen"):
             raise HTTPException(status_code=409, detail="Its memories changed meanwhile. Please look at the list again.")
         raise HTTPException(status_code=503, detail="Its memory is busy. Nothing was erased; please try again in a minute.")
+    if _perception_loop is not None:
+        _perception_loop.screen_buffer = []     # what it saw last can show the same thing, and no correction hides it now
     return JSONResponse({"status": outcome.status, "erased": outcome.erased, "remaining": outcome.remaining,
                          "clean": outcome.status == "done"})
 
 
 @app.get("/api/memory/corrections/{correction_id}/matches")
 def correction_matches(correction_id: int):
-    """Exactly what "erase for good" would delete, summaries made of it included."""
+    """Exactly what "erase for good" would delete, summaries made of it included.
+
+    What was made of it: ``description`` has the parts of its self-description that
+    start over, ``diary`` how many entries of its body's diary go. How many
+    ``projects`` and ``proposals`` contain the same words; those stay. None: it
+    can't be told, and the owner is told that."""
     return _erasable(correction_id)
 
 
@@ -806,6 +836,7 @@ def keep_restored(request: EraseRequest):
     from mindful.memory.erasure import JournalUnavailable
     if _mind_bridge is None:
         raise HTTPException(status_code=503, detail="Not initialised")
+    begun = _begin_owner_action("MEMORY_REVIEW")
     try:
         kept = _mind_bridge.erasure().keep(request.ids)
     except JournalUnavailable:
@@ -815,6 +846,7 @@ def keep_restored(request: EraseRequest):
         raise HTTPException(status_code=503, detail="Its memory is busy. Please try again in a minute.")
     if not kept:
         raise HTTPException(status_code=409, detail="Its memories changed meanwhile. Please look at the list again.")
+    _finish_owner_action(begun)
     return JSONResponse({"kept": len(request.ids)})
 
 
@@ -1374,9 +1406,206 @@ async def get_self_model():
             "available": True,
             "model": _self_model.get(),
             "revisions": _self_model.revisions(limit=30),
+            "review": _self_model.for_review(),
         })
     except Exception as e:
         return JSONResponse({"available": False, "error": str(e)}, status_code=500)
+
+
+class SelfReviewRequest(BaseModel):
+    """Body for POST /api/selfmodel/review. ``revision`` is the change the owner was
+    shown. keep=False: those parts start over from its first words."""
+    revision: int
+    keep: bool
+
+
+@app.post("/api/selfmodel/review")
+def review_self_model(request: SelfReviewRequest):
+    """The owner decides about the last change it made to its self-description."""
+    import sqlite3
+    if _self_model is None:
+        raise HTTPException(status_code=503, detail="Not initialised")
+    begun = _begin_owner_action("PROGRESS_REVIEW")
+    try:
+        decided = _self_model.decide(request.revision, request.keep)
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="That could not be saved. Please try again in a minute.")
+    if not decided:
+        raise HTTPException(status_code=409, detail="This was decided already, or it changed again. Please look once more.")
+    _finish_owner_action(begun)
+    return JSONResponse({"ok": True})
+
+
+# ── How the owner wants it to talk ───────────────────────────────────────────
+
+
+class StyleRequest(BaseModel):
+    """Body for POST /api/style. Both come from the fixed lists in preferences.py."""
+    subject: str
+    value: str
+
+
+def _style() -> JSONResponse:
+    from mindful.memory import preferences
+    prefs = preferences.get()
+    return JSONResponse({"subjects": [
+        {"id": name, "value": prefs.choose(name).value, "values": list(preferences.SUBJECTS[name].values)}
+        for name in preferences.STYLE]})
+
+
+@app.get("/api/style")
+def get_style():
+    """What the owner chose. Read when the growth panel opens."""
+    import sqlite3
+    try:
+        return _style()
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="That can't be read now.")
+
+
+@app.post("/api/style")
+def set_style(request: StyleRequest):
+    """The owner chooses. Every following reply goes by it."""
+    import sqlite3
+    from mindful.memory import preferences
+    begun = _begin_owner_action("PREFERENCE")
+    try:
+        changed = preferences.state_style(request.subject, request.value)
+        if changed:
+            _finish_owner_action(begun)
+        return _style()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Unknown choice")
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="That could not be saved. Please try again in a minute.")
+
+
+# ── What it changed about itself ─────────────────────────────────────────────
+
+
+@app.get("/api/autonomy")
+def get_autonomy():
+    """The last changes to its own settings, and the titles of its proposals. Only to
+    read: a proposal is a file for the owner, and nothing carries it out."""
+    import sqlite3
+    from mindful.memory import corrections
+    if _autonomy is None:
+        return JSONResponse({"available": False, "tuning_log": [], "proposals": []})
+    try:
+        tuned, proposals = _autonomy.tuning_log(limit=5), _autonomy.list_proposals(limit=20)
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="That can't be read now.")
+    hides = corrections.get().hides         # a title is made by the model, so it can repeat something corrected
+    return JSONResponse({
+        "available": True,
+        "tuning_log": [{k: t[k] for k in ("param", "before", "after", "rationale")} for t in tuned],
+        "proposals": [{"title": p["title"], "filename": p["filename"]} for p in proposals if not hides(p["title"] or "")][:5],
+    })
+
+
+# ── Planning together: the pretend nest and projects (companion/planning.py) ─
+
+
+class NestPlanRequest(BaseModel):
+    """Body for POST /api/nest: the plan the owner is looking at. ``revision`` is that
+    of the plan that was kept before."""
+    place: int
+    pinned: list[str] = Field(max_length=4)
+    revision: int
+
+
+class ProjectRequest(BaseModel):
+    title: str = Field(max_length=500)
+    steps: list[str] = Field(max_length=20)
+
+
+class ProjectStepRequest(BaseModel):
+    revision: int
+    step: int
+    state: str
+
+
+class LookBackRequest(BaseModel):
+    """Both answers come from the fixed lists in planning.py."""
+    revision: int
+    went: str
+    helped: str
+
+
+def _today():
+    from mindful.core import progression_store
+    return progression_store.utc_today()
+
+
+def _planned(work):
+    """work(planning.get()), with what can go wrong in words for the owner."""
+    import sqlite3
+    from mindful.companion import planning
+    try:
+        return work(planning.get())
+    except planning.Outdated:
+        raise HTTPException(status_code=409, detail="This was changed meanwhile. Please look once more.")
+    except planning.NotNow as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except (ValueError, OverflowError):
+        raise HTTPException(status_code=400, detail="Unknown choice")
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="That could not be read or saved. Please try again in a minute.")
+
+
+@app.get("/api/nest")
+def get_nest():
+    """The plan the owner kept, or one it suggests. A drawing, not the desktop."""
+    return JSONResponse(_planned(lambda p: p.nest()))
+
+
+@app.get("/api/nest/look")
+def look_at_nest(pinned: str = "", place: Optional[int] = None):
+    """Another plan to look at. Stores nothing."""
+    from mindful.companion import planning
+    return JSONResponse({"plan": _planned(lambda _: planning.plan(place, [n for n in pinned.split(",") if n]))})
+
+
+@app.post("/api/nest")
+def keep_nest(request: NestPlanRequest):
+    """The owner keeps this plan. Only another plan than before is a decision."""
+    begun = _begin_owner_action("MOCK_NEST_REVIEW")
+    if _planned(lambda p: p.keep_nest(request.place, request.pinned, request.revision)):
+        _finish_owner_action(begun)
+    return get_nest()
+
+
+@app.get("/api/projects")
+def get_projects():
+    return JSONResponse(_planned(lambda p: p.projects(_today())))
+
+
+@app.post("/api/projects")
+def add_project(request: ProjectRequest):
+    _planned(lambda p: p.add(request.title, request.steps, _today()))
+    return get_projects()
+
+
+@app.post("/api/projects/{project_id}/step")
+def tick_project_step(project_id: int, request: ProjectStepRequest):
+    _planned(lambda p: p.tick(project_id, request.revision, request.step, request.state))
+    return get_projects()
+
+
+@app.post("/api/projects/{project_id}/look-back")
+def look_back_on_project(project_id: int, request: LookBackRequest):
+    """The owner looks back on a project of which every step is settled, once."""
+    begun = _begin_owner_action("PROJECT_REVIEW")
+    _planned(lambda p: p.look_back(project_id, request.revision, request.went, request.helped, _today()))
+    _finish_owner_action(begun)
+    return get_projects()
+
+
+@app.delete("/api/projects/{project_id}")
+def remove_project(project_id: int):
+    if not _planned(lambda p: p.remove(project_id)):
+        raise HTTPException(status_code=404, detail="No such project")
+    return get_projects()
 
 
 # ── Skills ──────────────────────────────────────

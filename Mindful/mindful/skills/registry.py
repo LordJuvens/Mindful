@@ -28,7 +28,7 @@ from mindful.core.config import (
     XP_PER_SKILL_LEARNED,
     XP_PER_SKILL_PRACTICE,
 )
-from mindful.core import gpu, growth
+from mindful.core import bounded, gpu, growth
 from mindful.skills.base import PracticeContext, PracticeResult, Skill
 from mindful.skills.expressive import WanderSkill, GazeSkill, DoodleSkill
 from mindful.skills.desktop_icons import DesktopIconsSkill
@@ -259,6 +259,9 @@ class SkillManager:
                             _now_iso(),
                         ),
                     )
+                    # What undo_all_real() can still put back is not counted and stays.
+                    bounded.keep_newest(conn, "skill_log", bounded.PRACTICES,
+                                        "NOT (COALESCE(real,0)=1 AND COALESCE(undone,0)=0 AND undo_token IS NOT NULL)")
             finally:
                 conn.close()
 

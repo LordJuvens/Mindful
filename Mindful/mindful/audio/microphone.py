@@ -348,7 +348,7 @@ class Microphone:
         if not text:
             return
 
-        print(f"[mic] transcription: {text!r}")
+        print(f"[mic] transcribed {len(text)} characters")       # never the words
         self._emit({
             "type": "TRANSCRIPTION",
             "content": text,

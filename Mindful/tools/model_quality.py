@@ -320,6 +320,7 @@ def isolated_production(snapshot: Path):
             gpu.llm_post = p.llm_post = p._call_ollama_simple = guard.forbidden
             p._run_response_postprocessing = guard.forbidden
             p._self_model_text_for = lambda state:SYNTH_SELF
+            p._owner_style = lambda:""              # would read the owner's stated preferences
             gpu.gpu_busy = guard.forbidden
             yield p, gpu, growth, alignment, case_box, hashes, guard
     finally:

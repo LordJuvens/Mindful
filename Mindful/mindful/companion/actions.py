@@ -311,8 +311,10 @@ def maybe_write_memory(
             mem_type = str(data.get("type", "SEMANTIC")).upper()
             content = str(data["content"]).strip()
             if content:
-                from mindful.memory import corrections
-                with corrections.get().unchanged_since(revision) as current:
+                from mindful.memory import corrections, embedding_service
+                embedding_service.warm(mind_bridge)
+                with (embedding_service.ready(embedding_service.note(content), revision=revision),
+                      corrections.get().unchanged_since(revision) as current):
                     if current:
                         mind_bridge.store_self_memory(content, mem_type)
 

@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING, Optional
 import requests
 from mindful.core.gpu import llm_post
 
+from mindful.core import bounded
 from mindful.core.alignment import validate_self_text
 from mindful.core.config import CONVERSATION_MODEL, DB_PATH, OLLAMA_BASE_URL
 
@@ -145,6 +146,9 @@ class SelfModel:
                             _now_iso(),
                         ),
                     )
+                # The last revision the owner decided about, see decide().
+                if "reviewed" not in {r["name"] for r in conn.execute("PRAGMA table_info(self_model)")}:
+                    conn.execute("ALTER TABLE self_model ADD COLUMN reviewed INTEGER NOT NULL DEFAULT 0")
         finally:
             conn.close()
 
@@ -306,6 +310,7 @@ class SelfModel:
                                 _now_iso(),
                             ),
                         )
+                    bounded.keep_newest(conn, "self_model_revisions", bounded.REVISIONS)
             finally:
                 conn.close()
 
@@ -314,6 +319,114 @@ class SelfModel:
                 + (f"; rejected {[r[0] for r in rejected]}" if rejected else "")
             )
             return {"applied": applied, "rejected": rejected, "revision": new_revision}
+
+    # ── The owner decides about the last change ───────────────────────────────
+
+    _COLUMNS = {"identity": "identity", "values": "values_json", "goals": "goals_json",
+                "curiosities": "curio_json", "voice": "voice"}
+
+    def _undecided(self, conn, row) -> list:
+        """The parts in the newest revision, when the owner has not decided about it."""
+        if row is None or row["revision"] <= row["reviewed"]:
+            return []
+        return [r["field"] for r in conn.execute("SELECT field FROM self_model_revisions WHERE revision=? ORDER BY id",
+                                                 (row["revision"],))]
+
+    def for_review(self) -> Optional[dict]:
+        """Which parts of itself it changed last, until the owner decides. The new
+        text is what get() returns. The text from before and its reason are left
+        out, because they may quote something that was erased since."""
+        conn = _conn(self._db_path)
+        try:
+            row = conn.execute("SELECT * FROM self_model WHERE id=1").fetchone()
+            fields = self._undecided(conn, row)
+            return {"revision": row["revision"], "fields": fields} if fields else None
+        finally:
+            conn.close()
+
+    def decide(self, revision: int, keep: bool) -> bool:
+        """The owner keeps that revision, or has it start those parts over, from the
+        same words it began with. Not from the text before: see for_review().
+        False, and nothing changes, when it is not the one waiting for a decision
+        (any more). So each change can be decided about once."""
+        with self._lock:
+            conn = _conn(self._db_path)
+            try:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    row = conn.execute("SELECT * FROM self_model WHERE id=1").fetchone()
+                    fields = self._undecided(conn, row)
+                    if not fields or row["revision"] != revision:
+                        return False
+                    now, changed = _now_iso(), 0
+                    for field in ([] if keep else fields):
+                        column, seed = self._COLUMNS[field], _seed(field)
+                        if row[column] == seed:
+                            continue
+                        changed = 1
+                        conn.execute(f"UPDATE self_model SET {column}=? WHERE id=1", (seed,))
+                        conn.execute("INSERT INTO self_model_revisions (revision, field, before, after, rationale, created_at) "
+                                     "VALUES (?,?,?,?,?,?)", (revision + 1, field, row[column], seed, "The owner had this part start over.", now))
+                    bounded.keep_newest(conn, "self_model_revisions", bounded.REVISIONS)
+                    conn.execute("UPDATE self_model SET revision=?, reviewed=?, updated_at=? WHERE id=1",
+                                 (revision + changed, revision + changed, now if changed else row["updated_at"]))
+                    return True
+            finally:
+                conn.close()
+
+
+# ── When memories are erased (memory/derived.py) ─────────────────────────────
+
+
+def resting_on(c: sqlite3.Connection, memories: bool, about) -> list:
+    """The parts of the present description that may rest on what is erased. Only reads.
+
+    memories: real memories go. Then these are all parts that it wrote itself. It
+    writes them from its memories in its own words, and nothing keeps of which. Times
+    don't tell either: a clock can be set back, and a database can come from a backup.
+    Without memories: the parts that about(text) recognises. The words it began with
+    rest on nothing."""
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='self_model'").fetchone():
+        return []
+    row = c.execute("SELECT * FROM self_model WHERE id=1").fetchone()
+    if row is None:
+        return []
+    found = []
+    for field, column in SelfModel._COLUMNS.items():
+        if row[column] == _seed(field):
+            continue
+        text = row[column] or ""
+        if memories or about(text if field in ("identity", "voice") else " ".join(map(str, _loads(text)))):
+            found.append(field)
+    return found
+
+
+def start_over_within(c: sqlite3.Connection, fields: list) -> None:
+    """These parts get the words they began with, in a new revision. It needs no
+    decision of the owner, who just made one."""
+    if not fields:
+        return
+    revision, now = c.execute("SELECT revision FROM self_model WHERE id=1").fetchone()[0] + 1, _now_iso()
+    for field in fields:
+        c.execute(f"UPDATE self_model SET {SelfModel._COLUMNS[field]}=? WHERE id=1", (_seed(field),))
+        c.execute("INSERT INTO self_model_revisions (revision, field, before, after, rationale, created_at) VALUES (?,?,'',?,?,?)",
+                  (revision, field, _seed(field), "It may have rested on memories that were erased.", now))
+    bounded.keep_newest(c, "self_model_revisions", bounded.REVISIONS)
+    c.execute("UPDATE self_model SET revision=?, reviewed=?, updated_at=? WHERE id=1", (revision, revision, now))
+
+
+def forget_words_within(c: sqlite3.Connection) -> None:
+    """The log says what the description was before, and why it changed. That was made
+    of memories, and nothing tells of which. So all words in it go; which part changed
+    and when stays."""
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='self_model_revisions'").fetchone():
+        c.execute("UPDATE self_model_revisions SET before='', after='', rationale=''")
+
+
+def _seed(field: str) -> str:
+    """The words a part began with, as they are stored."""
+    seed = SEED_MODEL[field]
+    return json.dumps(seed) if isinstance(seed, list) else seed
 
 
 def _loads(blob) -> list:
@@ -432,18 +545,21 @@ def revise_during_sleep(
             return None
         report = self_model.apply_revision(data, rationale=rationale)
 
-        # If the being changed how it understands itself, let it remember that it
-        # did — a memory of self-authorship, stored in MIND.
-        if report.get("applied"):
-            try:
-                mind_bridge.store_self_memory(
-                    f"During sleep I revised my sense of self ({', '.join(report['applied'])}): "
-                    f"{rationale or 'no stated reason'}",
-                    "IDENTITY",
-                )
-            except Exception:
-                pass
-        return report
+    # If the being changed how it understands itself, let it remember that it
+    # did — a memory of self-authorship, stored in MIND. A step of its own, because
+    # its vector may take a while and the lock isn't held for that.
+    if report.get("applied"):
+        from mindful.memory import embedding_service
+        # Not the reason: it can repeat a memory in other words, and would outlive it.
+        text = f"During sleep I revised my sense of self ({', '.join(report['applied'])})."
+        try:
+            embedding_service.warm(mind_bridge)
+            with embedding_service.ready(embedding_service.note(text), revision=revision), book.unchanged_since(revision) as unchanged:
+                if unchanged:
+                    mind_bridge.store_self_memory(text, "IDENTITY")
+        except Exception:
+            pass
+    return report
 
 
 def current_stage_label(state: "CompanionState") -> str:

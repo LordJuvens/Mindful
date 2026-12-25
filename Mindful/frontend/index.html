@@ -670,6 +670,15 @@
     .cap-pill { font-size: 10px; padding: 2px 7px; border-radius: 6px; background: rgba(72,187,120,0.14); border: 1px solid rgba(72,187,120,0.3); color: #9ae6b4; }
     .cap-pill.locked { background: rgba(74,85,104,0.15); border-color: rgba(74,85,104,0.3); color: var(--text-muted); }
 
+    /* chapters after adolescence */
+    .chapter-track { display: flex; gap: 4px; margin-top: 8px; }
+    .chapter-track span { flex: 1; height: 6px; border-radius: 4px; background: rgba(124,106,247,0.12); }
+    .chapter-track .reached { background: linear-gradient(90deg,#7c6af7,#5b8af0); }
+    .chapter-need { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-size: 10.5px; color: var(--text-dim); }
+    .chapter-need span:first-child { width: 88px; }
+    .chapter-need .stage-progress { flex: 1; height: 5px; margin-top: 0; }
+    .chapter-note { font-size: 10.5px; color: var(--text-dim); margin-top: 8px; line-height: 1.4; }
+
     /* skills */
     .skill-card { background: rgba(30,37,53,0.55); border:1px solid rgba(124,106,247,0.14); border-radius: 10px; padding: 9px 11px; margin-bottom: 7px; }
     .skill-card.locked { opacity: 0.5; }
@@ -693,6 +702,15 @@
     .selfmodel-block { background: rgba(30,37,53,0.5); border-radius: 9px; padding: 9px 11px; font-size: 11px; color: var(--text-dim); line-height: 1.45; margin-bottom:6px; }
     .selfmodel-block b { color: var(--text); }
     .log-line { font-size: 10.5px; color: var(--text-muted); padding: 3px 0; border-bottom: 1px solid rgba(124,106,247,0.08); }
+
+    /* the pretend nest and projects */
+    .nest-map { display: block; width: 100%; border-radius: 6px; background: rgba(124,106,247,0.08); }
+    .project-step { display: flex; align-items: center; gap: 5px; margin-top: 5px; }
+    .project-step span { flex: 1; overflow-wrap: anywhere; }
+    .project-step .settled { opacity: 0.6; text-decoration: line-through; }
+    .project-step .perm-btn { flex: none; }
+    .project-field { width: 100%; box-sizing: border-box; margin-top: 6px; padding: 6px 8px; border-radius: 7px; font: inherit; font-size: 11px;
+      color: var(--text); background: rgba(22,27,39,0.9); border: 1px solid rgba(124,106,247,0.3); resize: vertical; }
 
     /* small icon button in chat header for growth panel */
     .chat-btn.growth-open { font-size: 13px; }
@@ -837,6 +855,15 @@
       <h3>✦ Growth <button class="panel-close" id="growth-panel-close">×</button></h3>
       <div id="growth-summary"></div>
 
+      <div class="sub-h">How it talks to you</div>
+      <div id="style-view"></div>
+
+      <div class="sub-h">A pretend nest</div>
+      <div id="nest-view"></div>
+
+      <div class="sub-h">Your projects</div>
+      <div id="projects-view"></div>
+
       <div class="sub-h">Skills</div>
       <div id="skills-list"></div>
       <button class="panel-btn warn" id="undo-skills-btn">Put everything back</button>
@@ -920,7 +947,7 @@
   function syncKeyboardInput() {
     const api = window.pywebview && window.pywebview.api;
     if (!api || !api.set_keyboard_input) return;
-    const enabled = chatPanelOpen || nameDialogShown ||
+    const enabled = chatPanelOpen || nameDialogShown || growthPanelOpen ||
       !!document.getElementById('feed-overlay')?.classList.contains('active');
     // Serialize asynchronous bridge calls so a late open cannot beat a close.
     keyboardSync = keyboardSync.catch(() => {}).then(() => api.set_keyboard_input(!!enabled)).catch(() => {});
@@ -1426,6 +1453,10 @@
         break;
       case 'STAGE_UP':
         handleStageUp(event);
+        break;
+      case 'CHAPTER':
+        showGrowthToast(event.chapter_label ? `A new chapter: ${event.chapter_label}` : 'A new milestone', (event.milestones || []).join(', '));
+        if (growthPanelOpen) refreshGrowthPanel();
         break;
       case 'SKILL_PRACTICE':
         animateSkillPractice(event);
@@ -1978,9 +2009,11 @@
   // ── Growth / skills / self panel ────────────────────────────────────────────
   function toggleGrowthPanel() {
     growthPanelOpen = !growthPanelOpen;
+    syncKeyboardInput();            // a project is typed in here
     document.getElementById('growth-panel').classList.toggle('open', growthPanelOpen);
     if (growthPanelOpen) {
       setClickthrough(false);
+      delete document.getElementById('nest-view').dataset.looking;
       refreshGrowthPanel();
     }
   }
@@ -1997,7 +2030,141 @@
       if (s) renderSkills(s);
       if (sm) renderSelfModel(sm);
       if (au) renderAutonomy(au);
+      const st = await fetch('/api/style').then(r => r.ok ? r.json() : null).catch(() => null);
+      if (st) renderStyle(st);
+      // Not while the owner is looking at another plan, or typing: this also runs after events.
+      const nestEl = document.getElementById('nest-view'), projectsEl = document.getElementById('projects-view');
+      const [n, p] = await Promise.all([
+        nestEl.dataset.looking ? null : fetch('/api/nest').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('/api/projects').then(r => r.ok ? r.json() : null).catch(() => null),
+      ]);
+      if (n && !nestEl.dataset.looking) renderNest(n);
+      const typing = document.activeElement;
+      if (p && !(projectsEl.contains(typing) && /^(INPUT|TEXTAREA|SELECT)$/.test(typing.tagName))) renderProjects(p);
     } catch (_) {}
+  }
+
+  // ── Planning together. Both only use what the server gives, see companion/planning.py ──
+  function nestHtml(n) {
+    const p = n.plan, x = Number(p.house.x), y = Number(p.house.y);
+    const tiles = p.tiles.map((t) => `<g><rect x="${Number(t.x) + 0.08}" y="${Number(t.y) + 0.14}" width="0.84" height="0.72" rx="0.12" fill="${t.pin ? '#f6ad55' : '#8f80f8'}"/>` +
+      `<text x="${Number(t.x) + 0.5}" y="${Number(t.y) + 0.66}" font-size="0.46" text-anchor="middle" fill="#10141e">${escapeHtml(t.label.slice(0, 2))}</text></g>`).join('');
+    const where = p.tiles.map((t) => `${t.label} ${t.pin ? 'stays' : 'goes'} in column ${Number(t.x) + 1}, row ${Number(t.y) + 1}`).join('; ');
+    const pins = p.tiles.map((t) => `<button class="perm-btn ${t.pin ? 'active-grant' : ''}" aria-pressed="${t.pin === true}" data-pin="${escapeHtml(t.id)}">${escapeHtml(t.label)}</button>`).join('');
+    return `<div class="selfmodel-block"><svg class="nest-map" viewBox="0 0 12 6" role="img" aria-label="${escapeHtml('Pretend nest. ' + where)}">` +
+      `<path d="M${x} ${y + 1} L${x + 2} ${y + 0.1} L${x + 4} ${y + 1} V${y + 3} H${x} Z" fill="rgba(246,173,85,0.16)" stroke="#f6ad55" stroke-width="0.06"/>${tiles}</svg>` +
+      `<div class="chapter-note">${n.kept ? 'The plan you kept.' : 'Its suggestion.'} These should stay where they are:</div><div class="perm-row">${pins}</div>` +
+      `<div class="perm-row"><button class="perm-btn" data-nest="next">Another place</button><button class="perm-btn" data-nest="keep"${n.kept ? ' disabled' : ''}>Keep this plan</button></div>` +
+      '<div class="chapter-note">Only a drawing with pretend folders. Your real desktop and files are not used or moved.</div><div class="chapter-note" role="status"></div></div>';
+  }
+  function renderNest(n) {
+    const el = document.getElementById('nest-view'), p = n.plan;
+    el.innerHTML = nestHtml(n);
+    const say = (text) => { el.querySelector('[role="status"]').textContent = text; };
+    const look = async (query) => {
+      el.dataset.looking = 'yes';
+      try {
+        const res = await fetch('/api/nest/look?' + query), d = await res.json();
+        if (res.ok) renderNest({ revision: n.revision, kept: false, plan: d.plan });
+        else say(typeof d.detail === 'string' ? d.detail : 'That did not work.');
+      } catch (_) { say('That did not work.'); }
+    };
+    el.querySelectorAll('[data-pin]').forEach((b) => b.addEventListener('click', () => {
+      const id = b.dataset.pin, pinned = p.pinned.includes(id) ? p.pinned.filter((x) => x !== id) : [...p.pinned, id];
+      look('pinned=' + pinned.join(','));
+    }));
+    el.querySelector('[data-nest="next"]').addEventListener('click', () =>
+      look(`pinned=${p.pinned.join(',')}&place=${p.places[(p.places.indexOf(p.place) + 1) % p.places.length]}`));
+    el.querySelector('[data-nest="keep"]').addEventListener('click', () =>
+      ownerDecides(el, '/api/nest', { place: p.place, pinned: p.pinned, revision: n.revision }));
+  }
+
+  function projectHtml(p) {
+    const settled = p.waits_for === 'reviewed';
+    const steps = p.steps.map((s, i) => `<div class="project-step"><span class="${s.state === 'open' ? '' : 'settled'}">${escapeHtml(s.text)}</span>` +
+      (settled ? '' : [['done', 'Done'], ['dropped', 'Drop']].map(([state, label]) =>
+        `<button class="perm-btn ${s.state === state ? 'active-grant' : ''}" aria-pressed="${s.state === state}" aria-label="${escapeHtml(`${label}: ${s.text}`)}" data-step="${i}" data-state="${s.state === state ? 'open' : state}">${label}</button>`).join('')) +
+      '</div>').join('');
+    const notes = { steps: '', tomorrow: 'From tomorrow you can look back on it together.' };
+    const end = settled ? `<div class="chapter-note">${escapeHtml(p.went || '')}. What helped: ${escapeHtml(p.helped || '')}.</div>`
+      : p.waits_for ? `<div class="chapter-note">${notes[p.waits_for] || ''}</div>`
+      : '<div class="chapter-note">Look back on it: how did it go, and what helped?</div><div class="perm-row"><select class="project-field" data-went aria-label="How did it go"></select>' +
+        '<select class="project-field" data-helped aria-label="What helped"></select></div><button class="panel-btn" data-back>Looked back</button>';
+    return `<div class="selfmodel-block" data-project="${Number(p.id)}"><b>${escapeHtml(p.title)}</b>${steps}${end}` +
+      '<div class="perm-row"><button class="perm-btn" data-remove>Remove</button></div><div class="chapter-note" role="status"></div></div>';
+  }
+  function renderProjects(d) {
+    const el = document.getElementById('projects-view');
+    const typed = [...el.querySelectorAll('[name]')].map((f) => [f.name, f.value]);
+    el.innerHTML = d.projects.map(projectHtml).join('') + (d.back ? `<div class="chapter-note">${escapeHtml(d.back)}</div>` : '') +
+      (d.room ? `<div class="selfmodel-block" data-new><input class="project-field" name="title" maxlength="${Number(d.limits.title)}" placeholder="Something you want to do" aria-label="Project title">` +
+        `<textarea class="project-field" name="steps" rows="3" placeholder="One step on each line" aria-label="Steps, one on each line"></textarea>` +
+        `<button class="panel-btn" data-add>Add project</button><div class="chapter-note" role="status"></div></div>`
+        : '<div class="chapter-note">The list is full. Remove a project to add another.</div>') +
+      '<div class="chapter-note">Only for you: it doesn\'t read these, and they go into no conversation or memory.</div>';
+    if (!el.dataset.added) typed.forEach(([name, value]) => { const f = el.querySelector(`[name="${name}"]`); if (f) f.value = value; });
+    delete el.dataset.added;
+    const fill = (box, from) => Object.entries(from).forEach(([id, label]) => box.add(new Option(label, id)));
+    d.projects.forEach((p) => {
+      const box = el.querySelector(`[data-project="${Number(p.id)}"]`), url = '/api/projects/' + Number(p.id);
+      box.querySelectorAll('[data-step]').forEach((b) => b.addEventListener('click', () =>
+        ownerDecides(box, url + '/step', { revision: p.revision, step: Number(b.dataset.step), state: b.dataset.state })));
+      const back = box.querySelector('[data-back]');
+      if (back) {
+        const went = box.querySelector('[data-went]'), helped = box.querySelector('[data-helped]');
+        fill(went, d.went); fill(helped, d.helped);
+        back.addEventListener('click', () => ownerDecides(box, url + '/look-back', { revision: p.revision, went: went.value, helped: helped.value }));
+      }
+      const remove = box.querySelector('[data-remove]');
+      remove.addEventListener('click', () => {
+        if (!remove.dataset.sure) { remove.dataset.sure = 'yes'; remove.textContent = 'Remove for good?'; return; }
+        ownerDecides(box, url, null, 'DELETE');
+      });
+    });
+    const add = el.querySelector('[data-add]');
+    if (add) add.addEventListener('click', () => {
+      const box = el.querySelector('[data-new]');
+      const steps = box.querySelector('[name="steps"]').value.split('\n').map((s) => s.trim()).filter(Boolean);
+      ownerDecides(box, '/api/projects', { title: box.querySelector('[name="title"]').value, steps }, 'POST', () => { el.dataset.added = 'yes'; });
+    });
+  }
+
+  // ── What the owner decides about how it talks and who it says it is ─────────
+  function styleHtml(st) {
+    const names = { reply_length: 'Replies', tone: 'Tone' };
+    return st.subjects.map((s) => `<div class="chapter-note">${escapeHtml(names[s.id] || s.id)}</div><div class="perm-row">` +
+      s.values.map((v) => `<button class="perm-btn ${v === s.value ? 'active-grant' : ''}" aria-pressed="${v === s.value}" ` +
+        `data-subject="${escapeHtml(s.id)}" data-value="${escapeHtml(v)}">${escapeHtml(v)}</button>`).join('') + '</div>').join('');
+  }
+  function renderStyle(st) {
+    const el = document.getElementById('style-view');
+    el.innerHTML = styleHtml(st) + '<div class="chapter-note" role="status"></div>';
+    el.querySelectorAll('button').forEach((b) => b.addEventListener('click', () =>
+      ownerDecides(el, '/api/style', { subject: b.dataset.subject, value: b.dataset.value })));
+  }
+  function reviewHtml(review) {
+    if (!review) return '';
+    return `<div class="selfmodel-block"><b>It changed this itself: ${escapeHtml(review.fields.join(', '))}.</b>` +
+      `<div class="perm-row"><button class="perm-btn" data-keep="yes">Keep it</button>` +
+      `<button class="perm-btn" data-keep="no">Start this over</button></div>` +
+      `<div class="chapter-note">Starting over goes back to its very first words for this. It can change them again in a later sleep.</div>` +
+      `<div class="chapter-note" role="status"></div></div>`;
+  }
+  async function ownerDecides(el, url, body, method = 'POST', done = null) {
+    const buttons = [...el.querySelectorAll('button')];
+    buttons.forEach((b) => { b.disabled = true; });
+    let problem = 'That did not work.';
+    try {
+      const res = await fetch(url, body === null ? { method } : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (res.ok || res.status === 409) delete el.dataset.looking;      // what is stored is shown again
+      if (res.ok) { if (done) done(); refreshGrowthPanel(); return; }
+      const d = await res.json();
+      if (typeof d.detail === 'string') problem = d.detail;
+      if (res.status === 409) await refreshGrowthPanel();
+    } catch (_) {}
+    buttons.forEach((b) => { b.disabled = false; });
+    const status = el.querySelector('[role="status"]');
+    if (status) status.textContent = problem;
   }
 
   const CAP_LABELS = {
@@ -2021,7 +2188,40 @@
         <div class="stage-progress"><div style="width:${pct}%"></div></div>
         <div style="font-size:10px;color:var(--text-muted);margin-top:4px;">${escapeHtml(next)}</div>
         <div class="cap-list">${caps}</div>
-      </div>`;
+      </div>${chapterHtml(g.progression)}`;
+  }
+
+  // The chapters after adolescence. Only shows what /api/growth says: nothing in
+  // here can be clicked, asked for or switched on.
+  function chapterHtml(p) {
+    if (!p) return '';
+    const card = (inside) => `<div class="sub-h">Chapters</div><div class="stage-summary">${inside}</div>`;
+    const note = (text) => `<div class="chapter-note">${escapeHtml(text)}</div>`;
+    if (!p.available) return card(note('Its chapters can\'t be read right now. They were left as they are, and nothing counts until they can.'));
+    if (!p.started) return card(note('These begin once it is an adolescent. They grow with real days together, not with XP.'));
+    const days = (n) => `${n} meaningful ${n === 1 ? 'day' : 'days'}`;
+    const reached = p.track.filter((c) => c.reached).length;
+    const track = p.track.map((c) => `<span class="${c.reached ? 'reached' : ''}" title="${escapeHtml(c.label)}"></span>`).join('');
+    const need = (label, part) => `<div class="chapter-need"><span>${label}</span>
+      <div class="stage-progress"><div style="width:${Math.round(100 * part.have / part.need)}%"></div></div>
+      <span>${Number(part.have)} / ${Number(part.need)}</span></div>`;
+    let html = `<div class="stage-name">${escapeHtml(p.chapter_label || 'No chapter yet')}</div>
+      <div class="stage-blurb">${days(Number(p.meaningful_days))} counted${p.chapter_label ? '. What it reached stays' : ''}.</div>
+      <div class="chapter-track" role="img" aria-label="${reached} of ${p.track.length} chapters reached">${track}</div>`;
+    if (p.next) {
+      html += `<div class="chapter-note">Next: <b>${escapeHtml(p.next.label)}</b></div>` +
+        need('Days old', p.next.age_days) + need('Meaningful days', p.next.meaningful_days) + need('Kinds of time', p.next.kinds);
+      if (!p.next.possible) html += note('This one needs a kind of time together that Mindful can\'t count yet.');
+      else if (!p.next.talked) html += note('It also takes a real conversation.');
+      html += note('A day counts once: when you talk, put its memory right, choose how it talks, keep a new nest plan, look back on a project, or decide about a change it made to itself. Missing days costs nothing.');
+    } else {
+      html += note('Every chapter is reached.');
+    }
+    html += '<div class="cap-list">' + p.milestones.map((m) => {
+      const how = m.earned ? 'Earned' : `From ${m.chapter_label}` + (m.possible ? '' : ', can\'t be earned yet');
+      return `<span class="cap-pill ${m.earned ? '' : 'locked'}" title="${escapeHtml(`${how}. Meant for ${m.about}.`)}">${escapeHtml(m.label)}</span>`;
+    }).join('') + '</div>' + note('Milestones are a record. They switch nothing on and give no permissions.');
+    return card(html);
   }
 
   function renderSkills(data) {
@@ -2080,13 +2280,16 @@
       ${m.values && m.values.length ? '<br><b>Values:</b> ' + escapeHtml(m.values.join(', ')) : ''}
       ${m.goals && m.goals.length ? '<br><b>Working toward:</b> ' + escapeHtml(m.goals.join(', ')) : ''}
       ${m.curiosities && m.curiosities.length ? '<br><b>Curious about:</b> ' + escapeHtml(m.curiosities.join(', ')) : ''}
+      ${m.voice ? '<br><b>Voice:</b> ' + escapeHtml(m.voice) : ''}
       <br><span style="font-size:9px;color:var(--text-muted);">revision ${m.revision || 0}</span>
-    </div>`;
+    </div>` + reviewHtml(sm.review);
+    el.querySelectorAll('[data-keep]').forEach((b) => b.addEventListener('click', () =>
+      ownerDecides(el, '/api/selfmodel/review', { revision: sm.review.revision, keep: b.dataset.keep === 'yes' })));
   }
 
-  function renderAutonomy(au) {
-    const el = document.getElementById('autonomy-view');
-    if (!au || !au.available) { el.innerHTML = '<div class="log-line">Nothing yet.</div>'; return; }
+  function renderAutonomy(au) { document.getElementById('autonomy-view').innerHTML = autonomyHtml(au); }
+  function autonomyHtml(au) {
+    if (!au || !au.available) return '<div class="log-line">Nothing yet.</div>';
     const tlog = (au.tuning_log || []).slice(0, 5);
     const props = (au.proposals || []).slice(0, 5);
     let html = '';
@@ -2097,7 +2300,7 @@
       html += '<div class="sub-h">Proposals for you</div>';
       html += props.map(p => `<div class="log-line">📝 ${escapeHtml(p.title)} <span style="color:var(--text-muted)">(${escapeHtml(p.filename||'')})</span></div>`).join('');
     }
-    el.innerHTML = html || '<div class="log-line">Nothing yet.</div>';
+    return html || '<div class="log-line">Nothing yet.</div>';
   }
 
   // ── Monologue dev panel ────────────────────────────────────────────────────

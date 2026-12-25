@@ -424,6 +424,7 @@ def load(meaning: Meaning, script: Script, clock: Clock) -> SimpleNamespace:
             raise Broken(f"{module.__name__} gets the time in another way now")
         module.datetime = clock.as_datetime()
     embedder.get_embedder = lambda: meaning
+    embedder._embedder_instance = meaning       # Mindful stores nothing while MIND has none (embedding_service.need)
     reflect.call_reflection_model = script
     from mindful.soma import being
     from mindful.memory import mind_calls

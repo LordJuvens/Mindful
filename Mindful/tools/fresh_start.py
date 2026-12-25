@@ -27,15 +27,16 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # Everything not named here is something it learned, noticed or wrote.
 PERMISSIONS = {"skills", "skill_log"}
-COMPANION = {"companion_state", "needs", "tuning"}
+COMPANION = {"companion_state", "companion_progression", "needs", "tuning"}
 
 
 # This utility must fail closed if a newer schema has tables we do not know.
 # Old supported installations may have only a subset of optional tables.
 _OWN_TABLES = frozenset("""
-app_usage companion_state corrected_memories hatch_profile interaction_outcomes
+app_usage companion_progression companion_state corrected_memories erased_marks erasure_memories
+erasure_operations hatch_profile interaction_outcomes
 learning_cleared learning_consent learning_evidence learning_state memory_corrections
-needs preference_questions preference_refusals preferences proposals self_model
+needs nest_plan preference_questions preference_refusals preferences projects proposals reflection_progress self_model
 self_model_revisions session_log skill_log skills soma_follow soma_known soma_life
 soma_meta soma_presence soma_score soma_stats tuning tuning_log
 """.split())
@@ -58,7 +59,26 @@ _REQUIRED = {
         "system_state": {"key", "value", "updated_at"},
     },
 }
-_LOG_HEADER = re.compile(r"^\s*\u2500{64}\r?\n\[\d{4}-\d{2}-\d{2} [^\]\r\n]+\] ")
+# Need not be there (older saves), but if they are, then exactly like this: the
+# columns of mindful/core/progression_store.py, memory/erasure.py,
+# memory/reflection_progress.py and companion/planning.py.
+_EXACT = {
+    "own": {
+        "companion_progression": (
+            "id", "version", "companion", "generation", "origin", "last_day", "legacy_index",
+            "meaningful_days", "day_bits", "category_days", "chapter", "eligible"),
+        "erasure_operations": ("id", "correction_id", "state", "clean", "store", "started_at"),
+        "erasure_memories": ("operation", "memory_id", "stamp", "gone"),
+        "erased_marks": ("memory_id", "mark", "back"),
+        "reflection_progress": ("store", "memory_id", "stamp"),
+        "nest_plan": ("id", "revision", "place", "pinned"),
+        "projects": ("id", "revision", "made_day", "title", "steps", "went", "helped", "closed_day"),
+    },
+    "mind": {},
+}
+# Made in one transaction, so only some of them means that something is wrong.
+_ERASURE_JOURNAL = {"erasure_operations", "erasure_memories", "erased_marks"}
+_LOG_HEADER =re.compile(r"^\s*\u2500{64}\r?\n\[\d{4}-\d{2}-\d{2} [^\]\r\n]+\] ")
 
 
 def _paths_for(kind: str) -> set[Path]:
@@ -130,6 +150,11 @@ def _verify_schema(c: sqlite3.Connection, kind: str) -> None:
         actual = {row[1] for row in c.execute(f'PRAGMA table_info("{table}")')}
         if not columns <= actual:
             raise ValueError(f"Expected {kind} schema is missing columns in {table}")
+    for table, columns in _EXACT[kind].items():
+        if table in tables and tuple(row[1] for row in c.execute(f'PRAGMA table_info("{table}")')) != columns:
+            raise ValueError(f"Unrecognized columns in {table}")
+    if tables & _ERASURE_JOURNAL and not _ERASURE_JOURNAL <= tables:
+        raise ValueError("The erasure journal is incomplete")
 
 
 def _preflight(own: Path, mind: Path, log: Path) -> tuple:
@@ -153,6 +178,31 @@ def _preflight(own: Path, mind: Path, log: Path) -> tuple:
     return tuple(info)
 
 
+def _with_progression(c: sqlite3.Connection, action: str) -> None:
+    """Do "load" (only looks) or "forget" from mindful/core/progression_store.py, with
+    its strict checks. ValueError when the chapters are damaged or of a newer
+    version: then they are not touched. Older saves have none."""
+    if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='companion_progression'").fetchone():
+        return
+    if not c.execute("SELECT 1 FROM companion_progression LIMIT 1").fetchone():
+        return
+    here = str(Path(__file__).resolve().parent.parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from mindful.core import progression_store
+    try:
+        getattr(progression_store, action)(c)
+    except progression_store.Unavailable as e:
+        raise ValueError(f"The companion's chapters can't be kept safely: {e}") from None
+
+
+def _check_keeping(own: Path) -> None:
+    """Before option 1 changes anything, MIND's database included."""
+    with closing(sqlite3.connect(own.as_uri() + "?mode=ro", uri=True, timeout=1)) as c:
+        c.execute("PRAGMA query_only=ON")
+        _with_progression(c, "load")
+
+
 def wipe(path: Path, keep: set[str], *, expected: str | None = None) -> int:
     """Empty every table except `keep`, and leave no readable rest in the file.
     All tables or none. Returns the number of deleted rows."""
@@ -173,6 +223,9 @@ def wipe(path: Path, keep: set[str], *, expected: str | None = None) -> int:
             gone = sum(c.execute(f'DELETE FROM "{t}"').rowcount for t in tables if t not in keep)
             if "skills" in tables and "companion_state" not in keep:
                 c.execute("UPDATE skills SET proficiency=0, practice_count=0, first_practiced=NULL, last_practiced=NULL")
+            if "companion_progression" in keep:
+                # What was earned stays. The counters go back to the erased days, so they go.
+                _with_progression(c, "forget")
             c.execute("COMMIT")
         except BaseException:
             c.execute("ROLLBACK")
@@ -226,6 +279,13 @@ def main() -> int:
     if choice not in ("1", "2") or input("This cannot be undone. Type ERASE to go on: ").strip() != "ERASE":
         print("Nothing was changed.")
         return 0
+
+    if choice == "1" and verified[0][0] is not None:
+        try:
+            _check_keeping(own)
+        except (ValueError, sqlite3.Error, OSError) as e:
+            print(f"Reset refused: {e}\nNothing was changed. Only option 2, a new egg, works without them.")
+            return 1
 
     try:
         # The owner may take time to confirm: revalidate before any write.

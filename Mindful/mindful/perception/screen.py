@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from typing import Optional, TYPE_CHECKING
 
 import requests
-from mindful.core.gpu import llm_post
+from mindful.core.gpu import LLMDeferred, llm_post
 from PIL import ImageGrab, Image
 
 from mindful.core.config import (
@@ -169,7 +169,7 @@ def describe_screen(image: Image.Image, active: bool = False) -> str:
         description = result.get("message", {}).get("content", "").strip()
 
         if description:
-            print(f"[screen] Vision ({mode_label}): {description[:80]}...")
+            print(f"[screen] Vision ({mode_label}): {len(description)} characters.")
             return description
         else:
             print("[screen] Vision returned empty response")
@@ -178,8 +178,10 @@ def describe_screen(image: Image.Image, active: bool = False) -> str:
     except requests.exceptions.Timeout:
         print("[screen] Vision timeout — model may still be loading, will retry next tick")
         return ""
-    except requests.exceptions.ConnectionError:
-        return "[Ollama not reachable — screen description unavailable]"
+    except requests.exceptions.ConnectionError as e:
+        # Also LLMDeferred. Nothing was seen, so there is nothing to remember or to talk about.
+        print("[screen] Look put off: " + (str(e) if isinstance(e, LLMDeferred) else "Ollama not reachable"))
+        return ""
     except Exception as e:
         print(f"[screen] Vision API error: {type(e).__name__}: {e}")
         return ""
@@ -248,6 +250,6 @@ def store_screen_observation(description: str, mind_bridge: "MINDBridge") -> Non
     try:
         mind_bridge.store_observation(tagged)
         _last_stored_visual_description = description
-        print(f"[screen] Observation stored (new/distinct): {description[:60]}...")
+        print("[screen] Observation stored (new/distinct).")
     except Exception as e:
         print(f"[screen] Failed to store observation: {e}")

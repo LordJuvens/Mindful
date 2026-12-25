@@ -123,8 +123,8 @@ def begin_deep_sleep(
     # Stage 1: MIND deep reflection (belief extraction, contradiction detection, pattern mining)
     print("[sleep] Stage 1: MIND deep reflection...")
     try:
-        reflect_result = mind_bridge.deep_reflect()
-        print(f"[sleep] Reflection: {reflect_result}")
+        mind_bridge.deep_reflect()
+        print("[sleep] Reflection ended.")
     except Exception as e:
         print(f"[sleep] Reflection error (continuing): {e}")
 
@@ -190,7 +190,7 @@ def begin_deep_sleep(
         body = _being.get()
         dream = body.sleep(dreaming=_pause()) if body is not None else ""
         if dream:
-            print(f"[sleep] Dream: {dream[:80]}...")
+            print("[sleep] It dreamed.")         # never what: a printed text can't be erased
     except Exception as e:
         print(f"[sleep] body sleep error (continuing): {e}")
 
@@ -210,7 +210,7 @@ def begin_deep_sleep(
             mind_bridge, state, len(screen_obs), may_think=_pause()
         )
 
-    print(f"[sleep] Deep sleep complete. Wake: {wake_message[:80]}...")
+    print("[sleep] Deep sleep complete.")
 
     # Reset in-session conversation buffers so the new session starts clean.
     # Previous-session responses must not influence the dedup pool or context

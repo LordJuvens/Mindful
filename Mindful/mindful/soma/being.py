@@ -78,6 +78,28 @@ class Being:
         self._away_since: float | None = None
         self._mean = {d: [0, 0.0] for d in BORN}
         self.wants: dict[str, float] = self.life.get("wants", {})
+        self._erased = self._let_go = 0         # how often forget() was called, and carried out
+
+    # ── When memories are erased (memory/derived.py) ─────────────────────────
+
+    def forget(self) -> None:
+        """Something is being erased. Never waits for _lock: the caller holds the one
+        that this thread asks for when it remembers something. So what it has at hand
+        goes before the next time anybody looks at it."""
+        self._erased += 1
+        if self._events is not None:
+            with self._events.mutex:            # said, but not shown yet
+                kept = [e for e in self._events.queue if e.get("source") != "body"]
+                self._events.queue.clear()
+                self._events.queue.extend(kept)
+
+    def _settle(self) -> None:
+        """Hold _lock."""
+        if self._let_go != self._erased:
+            self._let_go = self._erased
+            self._moments.clear()
+            self.affect.forget_why()
+            self._ache_since = {ache: (since, "") for ache, (since, _) in self._ache_since.items()}
 
     # ── Running ──────────────────────────────────────────────────────────────
 
@@ -156,6 +178,7 @@ class Being:
             return
         t = self._clock()
         with self._lock:
+            self._settle()
             dt = min(t - self._last, 60.0) if self._last else TICK_S
             if self._last and t - self._last > 180:
                 text = f"The machine slept for {span(t - self._last)}."
@@ -356,6 +379,7 @@ class Being:
 
     def snapshot(self) -> dict:
         with self._lock:
+            self._settle()
             b, n, t = self.body, self.affect.now, self._clock()
             live = bool(b) and t - self._last < 30
             r = lambda v: round(v, 3)
@@ -411,6 +435,7 @@ class Being:
     def prompt_text(self) -> str:
         """Measured facts and the resulting feeling, for the language model."""
         with self._lock:
+            self._settle()
             a, t = self.affect, self._clock()
             if not self.readings():
                 return ""
@@ -459,7 +484,7 @@ class Being:
             fresh = [x for x in self.learned() if " ".join(x.split()[:3]) not in told]
             self.life.put("told", told + [" ".join(x.split()[:3]) for x in fresh])
             since = self.life.get("slept", self.life.get("born") or 0)
-            seeds = self.life.for_dreaming(since)
+            erased, seeds = self.life.for_dreaming(since, lambda: self._erased)
             feeling = self.affect.feeling
             self.life.put("slept", t)
         for lesson in fresh:
@@ -471,8 +496,9 @@ class Being:
         dream = self._dream(seeds, feeling) if seeds and dreaming else ""
         if dream:
             with self._lock:
-                self.life.put("dream", {"t": t, "text": dream})
-                self.life.record("dream", dream, 0.3, 0.0, t)
+                self._settle()                  # first, or it would take this one away as well
+                if not self.life.keep_dream(dream, t, lambda: self._erased == erased):
+                    return ""                   # it may be about what was erased meanwhile
                 self._moment("dream", 0.5, dream, t)
         return dream
 

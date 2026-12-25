@@ -89,6 +89,10 @@ class AnotherStore(Exception):
     """This is not the database the operation was made for."""
 
 
+class Unseen(Exception):
+    """More would go than the owner was shown."""
+
+
 class JournalUnavailable(Exception):
     """It can't be told which memories are being erased, so none may be used."""
 
@@ -202,7 +206,7 @@ class MindStore:
 
 
 class Erasure:
-    def __init__(self, book, store, db_path: str, *, within=None, release=None, exclusive=nullcontext, matches=None,
+    def __init__(self, book, store, db_path: str, *, within=None, derived=None, release=None, exclusive=nullcontext, matches=None,
                  before_scrub=None, protect=None, clock=time.time, wait: float = 10):
         """
         Raises JournalUnavailable when its tables are damaged, or when it can't be
@@ -212,6 +216,9 @@ class Erasure:
         store         MindStore, or something with the same functions
         within        (connection, {memory id: its mark}): void what rests on them, in
                       the first transaction (Preferences.erase_within)
+        derived       (connection, {memory id: when it was stored}, correction id, what
+                      the owner agreed to): void what was made of them, in the first
+                      transaction too (derived.void_within). May raise Unseen
         release       (connection, correction id): that correction goes for good, so
                       what the owner said with it goes on by itself. In the last
                       transaction (Preferences.release_within)
@@ -223,6 +230,8 @@ class Erasure:
         """
         self._book, self._store, self._db, self._clock = book, store, db_path, clock
         self._within = within or (lambda c, marks: None)
+        self._derived = derived or (lambda c, stamps, correction, agreed: None)
+        self._always_clean = derived is not None    # then our file had such texts too, whatever the operation
         self._release = release or (lambda c, correction: None)
         self._exclusive = exclusive
         self._matches = matches or (lambda correction: ())
@@ -296,14 +305,16 @@ class Erasure:
         ids = {int(i) for i in (memory_ids if correction_id is None else self._matches(correction_id))}
         return ids | set(self._store.summaries_of(ids))
 
-    def start(self, operation: str, memory_ids, correction_id: int | None = None, *, restored: bool = False) -> Outcome:
+    def start(self, operation: str, memory_ids, correction_id: int | None = None, *, restored: bool = False, agreed=None) -> Outcome:
         """Erase exactly these memories, and with them the correction that hid
         them. For something the owner saw and agreed to: if it is not what scope()
         gives now, nothing happens. The same call again gives the outcome, and
         goes on with it if it was not finished.
 
         restored: these are the ones that came back. Looked up again first, as
-        their numbers could belong to something else by now."""
+        their numbers could belong to something else by now.
+
+        agreed: passed on to derived. None: the owner was not asked about that."""
         ids = sorted({int(i) for i in memory_ids})
         if not operation or (not ids and correction_id is None):
             raise ValueError("nothing to erase, or no operation id")
@@ -311,7 +322,7 @@ class Erasure:
             with self._alone():
                 row, items = self._load(operation)
                 if row is None:
-                    refused = self._begin(operation, ids, correction_id, restored)
+                    refused = self._begin(operation, ids, correction_id, restored, agreed)
                     if refused:
                         return Outcome("not_started", operation, 0, len(ids), refused)
                 elif (row["correction_id"], [m["memory_id"] for m in items]) != (correction_id, ids):
@@ -322,7 +333,7 @@ class Erasure:
         except Exception as e:
             return self._outcome(operation, type(e).__name__)
 
-    def _begin(self, operation: str, ids: list, correction_id: int | None, restored: bool) -> str:
+    def _begin(self, operation: str, ids: list, correction_id: int | None, restored: bool, agreed) -> str:
         """Step 1. Returns why not, or nothing."""
         if correction_id is not None and correction_id not in {r["id"] for r in self._book.all()}:
             return "no such correction"
@@ -345,6 +356,7 @@ class Erasure:
             c.executemany("INSERT INTO erasure_memories (operation, memory_id, stamp) VALUES (?,?,?)",
                           [(operation, i, stamps[i]) for i in ids])
             self._within(c, {i: _mark(store, i, stamps[i]) for i in ids})
+            self._derived(c, stamps, correction_id, agreed)
             # Before the commit: work in progress is void a moment too early
             # rather than too late.
             self._book.revision += 1
@@ -408,10 +420,12 @@ class Erasure:
                 return self._outcome(operation, "another store")
             self._close(operation, state, correction)
         # From here on nothing is undone or deleted again, whatever fails.
-        own = state != "done" or correction is None or row["clean"] == OWN_CLEAN
+        scrubbed = state == "done" and correction is not None
+        own = not scrubbed and not self._always_clean or row["clean"] == OWN_CLEAN
         try:
             if not own:
-                self._book.reload()         # also after a failure right after closing
+                if scrubbed:
+                    self._book.reload()     # also after a failure right after closing
                 own = self._book.clean_up()
                 if own:                     # MIND's file may take longer; ours isn't rebuilt each time
                     self._note_clean(operation, OWN_CLEAN)

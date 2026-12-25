@@ -10,6 +10,10 @@ Ollama call in the project goes through `llm_post`, which enforces:
     DEFERRED while the GPU is busy — a fullscreen app in the foreground or
     GPU utilisation above a threshold. The caller sees an exception and
     simply tries again on a later tick.
+  * Background thinking also never runs next to another call of Mindful's own.
+    It is refused at once, not queued. A streamed reply counts until it is
+    closed. Calls already sent are not stopped, so a chat can still overlap
+    with one of them. Other programs that use Ollama only show in the load.
   * Foreground calls (the user is talking to the pet) always go through, but
     on the CPU while the GPU is busy, using a tiny fallback model when one is
     installed.
@@ -25,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 
 import requests
 
@@ -47,6 +52,7 @@ _cache = {"at": 0.0, "busy": False, "reason": "", "util": None}
 _stats = {"deferred": 0, "cpu_calls": 0, "gpu_calls": 0}
 _fallback_ok: bool | None = None
 _maybe_on_cpu = True       # also at start: an earlier run may have left the model there
+_this_thread = threading.local()
 
 
 # What thinking costs, per purpose (the name of the function that asked). Only
@@ -87,7 +93,7 @@ def usage() -> dict:
 
 
 class LLMDeferred(requests.exceptions.ConnectionError):
-    """Raised for background calls skipped because the GPU is busy."""
+    """Raised for background calls skipped because the GPU, or Mindful itself, is busy."""
 
 
 def _gpu_utilisation() -> int | None:
@@ -267,9 +273,62 @@ def _back_to_gpu(model: str) -> None:
         pass
 
 
+@contextmanager
+def part_of_chat():
+    """The small calls that belong to a chat (its summary, what to remember of it)
+    are background calls too, but may run next to another one: refusing them would
+    lose something for good. They are still put off during a game. Holds for this
+    thread, so never yield from a generator inside it."""
+    before = getattr(_this_thread, "chatting", False)
+    _this_thread.chatting = True
+    try:
+        yield
+    finally:
+        _this_thread.chatting = before
+
+
+def _admit(foreground: bool, on_cpu: bool):
+    """Count a call as under way, and return what ends that. Looking and counting
+    happen under one lock, so two background calls can't both get in."""
+    global _inflight, _maybe_on_cpu
+    with _lock:
+        if POLITE and _inflight and not foreground and not getattr(_this_thread, "chatting", False):
+            _stats["deferred"] += 1
+            raise LLMDeferred("Mindful itself is busy: background thought deferred")
+        _inflight += 1
+        if on_cpu:
+            _maybe_on_cpu = True
+    ended = False
+
+    def end() -> None:
+        nonlocal ended
+        global _inflight, _last_own_call_end
+        with _lock:
+            if ended:
+                return
+            ended = True
+            _inflight -= 1
+            _last_own_call_end = time.time()
+
+    return end
+
+
+def _end_when_closed(response, end) -> None:
+    close = response.close
+
+    def close_and_end():
+        try:
+            close()
+        finally:
+            end()
+
+    response.close = close_and_end
+
+
 def llm_post(url: str, *, json: dict, foreground: bool = False, **kwargs):
-    """Drop-in replacement for requests.post on Ollama endpoints."""
-    global _inflight, _last_own_call_end, _maybe_on_cpu
+    """Drop-in replacement for requests.post on Ollama endpoints. With stream=True
+    the caller must close the response (use "with"): until then the call counts as
+    under way, and no background call is let in."""
     purpose = sys._getframe(1).f_code.co_name.lstrip("_")
     payload = dict(json)
     payload.setdefault("keep_alive", KEEP_ALIVE)
@@ -284,35 +343,36 @@ def llm_post(url: str, *, json: dict, foreground: bool = False, **kwargs):
     base_opts.setdefault("num_ctx", NUM_CTX)
     payload["options"] = base_opts
     busy = gpu_busy()
-    if busy:
-        if not foreground:
-            _stats["deferred"] += 1
-            raise LLMDeferred(f"GPU busy ({_cache['reason']}) — background thought deferred")
-        opts = dict(payload.get("options") or {})
-        opts["num_gpu"] = 0
-        payload["options"] = opts
-        if not payload.get("images") and _fallback_available():
-            payload["model"] = CPU_FALLBACK_MODEL
-        _stats["cpu_calls"] += 1
-        _maybe_on_cpu = True
-    else:
-        if _maybe_on_cpu:
-            _back_to_gpu(payload.get("model", ""))
-        _stats["gpu_calls"] += 1
-    with _lock:
-        _inflight += 1
+    if busy and not foreground:
+        _stats["deferred"] += 1
+        raise LLMDeferred(f"GPU busy ({_cache['reason']}): background thought deferred")
+    end = _admit(foreground, on_cpu=busy)
+    still_open = False
     try:
+        if busy:
+            opts = dict(payload.get("options") or {})
+            opts["num_gpu"] = 0
+            payload["options"] = opts
+            if not payload.get("images") and _fallback_available():
+                payload["model"] = CPU_FALLBACK_MODEL
+            _stats["cpu_calls"] += 1
+        else:
+            if _maybe_on_cpu:
+                _back_to_gpu(payload.get("model", ""))
+            _stats["gpu_calls"] += 1
         response = requests.post(url, json=payload, **kwargs)
-        if not kwargs.get("stream"):
+        if kwargs.get("stream"):
+            _end_when_closed(response, end)
+            still_open = True
+        else:
             try:
                 note_usage(purpose, response.json())
             except Exception:
                 pass                    # an error page, not a reply
         return response
     finally:
-        with _lock:
-            _inflight -= 1
-            _last_own_call_end = time.time()
+        if not still_open:
+            end()
 
 
 def status() -> dict:
