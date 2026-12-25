@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-12-25: Tolerate known unrelated process churn in opt-in desktop evaluation
+
+- In explicitly enabled normal-desktop mode, permit only known named unrelated churn between two complete native snapshots and readable named process rows. Every observed name is checked against watched games; shared names must agree, transient unreadable or malformed rows fail closed, and the exact foreground identity must be stable across both native snapshots and the intervening inventory. Strict mode is unchanged, with no additional native snapshot.
+- Record a sticky boolean when the safe reconciliation was used, without disclosing names or PIDs. GPU attribution, all resource and transport checks, one-use requests, fixed pilot sizes and immediate owner authorization remain unchanged. An unlisted nonfullscreen game is still not reliably detectable.
+- The previous real evaluation stopped with incomplete_inventory. This fix has not been tested with a real model. The reviewed frozen source passed 1,331 Python tests, one platform-specific skip, 1,655 subtests without warnings, all five JavaScript suites including 716 mask checks, and 118 focused tests with 365 subtests. No model or metadata call was made for this checkpoint.
+
+More: [evaluation safeguards](Mindful/docs/model_quality_live.md).
 ## 2026-12-25: Embedding release diagnostics and guarded desktop evaluation
 
 - Add constructor-only, opt-in embedding release diagnostics. The bounded in-memory ring retains the latest 32 reason, idle-age and confirmation records; it is disabled by default, with no extra clock or native callback when disabled. This does not establish the cause of the earlier observed premature worker release.
