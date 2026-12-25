@@ -191,6 +191,10 @@ class Inventory:
     of all readable processes, or None when the looks don't agree on every PID."""
     names: list
     identities: frozenset | None
+    # In ordinary mode only: exact readable identities shared by both complete
+    # native snapshots, after reconciling all observed process names. This is
+    # NOT a complete process identity set and is never used for GPU attribution.
+    ordinary_identities: frozenset | None = None
 
 
 @dataclass(frozen=True)
@@ -204,7 +208,45 @@ class Foreground:
     later: str = ""      # another name that the same PID had at the end
 
 
-def merge_inventory(before,rows,after):
+def ordinary_inventory_identities(before,rows,after):
+    """Known-name reconciliation despite unrelated PID churn. No snapshot retry.
+    Native readers must have completed; every snapshot must have named entries.
+    A foreground identity must still be readable and shared by all three looks."""
+    if not before or not after or not rows:
+        return None
+    if any(type(pid) is not int or pid<0 or type(name) is not str or not name.strip()
+           for snapshot in (before,after) for pid,name in snapshot.items()):
+        return None
+    shared=before.keys() & after.keys()
+    if any(before[pid].casefold()!=after[pid].casefold() for pid in shared):
+        return None
+    pids=[row[0] for row in rows]
+    if any(type(pid) is not int or pid<0 for pid in pids) or len(set(pids))!=len(pids):
+        return None
+    identities=set()
+    for pid,name,started in rows:
+        native=[snapshot[pid] for snapshot in (before,after) if pid in snapshot]
+        if name is None or (type(name) is str and name==""):
+            # Protected process name can only be supplied by both agreeing native snapshots.
+            if pid not in shared:
+                return None
+            continue
+        if type(name) is not str or not name.strip():
+            return None
+        name=name.casefold()
+        for value in native:
+            pair=(value.casefold(),name)
+            if pair[0]!=pair[1] and pair not in SAME_PROCESS:
+                return None
+        readable_start=type(started) in (int,float) and math.isfinite(started) and started>=0
+        if pid not in shared and not readable_start:
+            return None  # any transient psutil row needs a known readable identity
+        if pid in shared and readable_start:
+            identities.add((pid,started,name))
+    return frozenset(identities)
+
+
+def merge_inventory(before,rows,after,normal_desktop=False):
     """before/after: Toolhelp32 snapshots around rows, the (pid, name, started) of
     psutil, where None or "" is an unreadable name. Such a name comes from Toolhelp32,
     and only when both snapshots give the same. A PID that came, went or changed its
@@ -213,6 +255,8 @@ def merge_inventory(before,rows,after):
     unknown=Inventory(names,None)
     pids=[row[0] for row in rows]
     if not pids or len(set(pids))!=len(pids) or not before.keys()==after.keys()==set(pids):
+        if normal_desktop is True:
+            return Inventory(names,None,ordinary_inventory_identities(before,rows,after))
         return unknown
     identities=set()
     for pid,name,started in rows:
@@ -365,6 +409,7 @@ class WindowsProbe:
         self.normal_desktop=normal_desktop is True
         self.inputs=inputs
         self.reason_code=None  # why the last game_state() was not False
+        self.normal_churn_used=False  # sticky: a successful game check used named PID churn
         if not self.watched:
             raise Stop("at least one watched game process is required")
         if not self.browsers<=BROWSERS.keys():
@@ -390,9 +435,14 @@ class WindowsProbe:
                     self.reason_code="foreground_missing";continue
                 if before.stable is not True or before!=after:
                     self.reason_code="unstable_foreground";continue
-                if seen.identities is None:
-                    self.reason_code="incomplete_inventory";continue
-                if (before.pid,before.started,before.name.casefold()) not in seen.identities:
+                identities=seen.identities
+                named_churn=False
+                if identities is None:
+                    if not self.normal_desktop or seen.ordinary_identities is None:
+                        self.reason_code="incomplete_inventory";continue
+                    identities=seen.ordinary_identities
+                    named_churn=True
+                if (before.pid,before.started,before.name.casefold()) not in identities:
                     self.reason_code="foreground_identity_mismatch";continue
                 if self.normal_desktop:
                     if not isinstance(before.cls,str) or not before.cls.strip():
@@ -401,8 +451,12 @@ class WindowsProbe:
                         self.reason_code="foreground_name_unknown";return None
                     if type(before.fullscreen) is not bool:
                         self.reason_code="fullscreen_state_unknown";return None
+                    if any(type(n) is not str or not n.strip() for n in seen.names):
+                        self.reason_code="incomplete_inventory";return None
                 state,self.reason_code=classify_foreground((before.cls,before.name,before.fullscreen),seen.names,
                                                            self.watched,self.browsers,self.normal_desktop)
+                if state is False and named_churn:
+                    self.normal_churn_used=True
                 return state
         except Exception as exc:
             self.reason_code=closed_reason(exc.reason_code if isinstance(exc,Stop) else None,"native_probe_unavailable")
@@ -420,7 +474,7 @@ class WindowsProbe:
             raise Stop("resource attribution unavailable",code) from None
 
 
-def real_windows_inputs():
+def real_windows_inputs(normal_desktop=False):
     """Only invoked after explicit live-run flags. No imports/probes otherwise."""
     if os.name!="nt":
         raise Stop("Windows resource/game guard unavailable","native_probe_unavailable")
@@ -467,7 +521,7 @@ def real_windows_inputs():
     def inventory():
         # Keep names in memory only, never store them in any report.
         native=lambda:read_toolhelp(kernel,ctypes.get_last_error)
-        return merge_inventory(native(),rows(),native())
+        return merge_inventory(native(),rows(),native(),normal_desktop=normal_desktop)
 
     def command(args):
         result=subprocess.run(args,capture_output=True,text=True,timeout=3,
@@ -1020,10 +1074,10 @@ def write_review(answers,scores,review_format,rows,fields):
         writer.writerows([answer_id,*[""]*len(fields)] for answer_id,_ in rows)
 
 
-def write_results(out,results,expiries,status,reason,browser_allowed=False,normal_desktop_allowed=False,code=None):
+def write_results(out,results,expiries,status,reason,browser_allowed=False,normal_desktop_allowed=False,code=None,normal_churn_used=False):
     data={"schema":1,"status":status,"aborted_reason":reason,
           "reason_code":None if status=="complete" else closed_reason(code),"browser_allowed":browser_allowed,
-          "normal_desktop_allowed":normal_desktop_allowed,
+          "normal_desktop_allowed":normal_desktop_allowed,"normal_churn_used":normal_churn_used,
           "completed_requests":len(results),"results":results,"natural_expiry":expiries,
           "note":"Synthetic responses only; no automatic winner. Review initial vs repeat and cold vs warm separately."}
     with (out/"results.json").open("x",encoding="utf-8") as f:json.dump(data,f,ensure_ascii=False,indent=2)
@@ -1060,7 +1114,7 @@ Nothing here is added up and no winner is chosen for you.
 """
 
 
-def write_production_results(out,report,jobs,results,expiries,status,reason,*,pins,browser_allowed=False,normal_desktop_allowed=False,salt=None,code=None):
+def write_production_results(out,report,jobs,results,expiries,status,reason,*,pins,browser_allowed=False,normal_desktop_allowed=False,salt=None,code=None,normal_churn_used=False):
     """provenance/ says what each answer is, blind/ is all that a reviewer gets.
 
     answer_id can be worked out from the public source, so the blind ids and their
@@ -1085,7 +1139,7 @@ def write_production_results(out,report,jobs,results,expiries,status,reason,*,pi
           "pilot_size":PILOT_SIZES[len(jobs)],"planned_requests":len(jobs),
           "completed_requests":len(results),"status":status,"aborted_reason":reason,
           "reason_code":None if complete else closed_reason(code),"ready_for_review":complete,
-          "browser_allowed":browser_allowed,"normal_desktop_allowed":normal_desktop_allowed,"seeds":report["seeds"],"model_digests":pins,
+          "browser_allowed":browser_allowed,"normal_desktop_allowed":normal_desktop_allowed,"normal_churn_used":normal_churn_used,"seeds":report["seeds"],"model_digests":pins,
           "source_hashes":report["source_hashes"],"covenant_sha256":report["covenant_sha256"],
           "manifest_sha256":q.sha(q.canonical(report)),"blind_salt":salt,"natural_expiry":expiries,
           "cold_blind_ids":[r["blind_id"] for r in rows if r["cold_start"]],
@@ -1143,10 +1197,10 @@ def main(argv=None):
     else:
         jobs=plan(report,args.cached_repeats)
         q.write_artifacts(report,out/"dry-run")
-    completed=[];expiries=[];status="complete";reason=code=None
+    completed=[];expiries=[];status="complete";reason=code=None;probe=None
     started=time.monotonic()
     try:
-        probe=WindowsProbe(args.game_process,real_windows_inputs(),args.allow_browser,args.allow_normal_desktop)
+        probe=WindowsProbe(args.game_process,real_windows_inputs(normal_desktop=args.allow_normal_desktop),args.allow_browser,args.allow_normal_desktop)
         gate=Gate(probe,deadline=started+RUN_SECONDS)
         transport=OllamaHTTP(args.endpoint,gate,allowed_requests(jobs,args.comparison))
         runner=Runner(transport,gate,pins,jobs,**({"comparison":"production"} if production else {}))
@@ -1163,10 +1217,11 @@ def main(argv=None):
         status="aborted";reason=str(exc);code=getattr(exc,"reason_code",None)
     except Exception:
         status="aborted";reason="unexpected evaluation failure; no retry"
+    churn=getattr(probe,"normal_churn_used",False) is True
     if production:
-        write_production_results(out,report,jobs,completed,expiries,status,reason,pins=pins,browser_allowed=bool(args.allow_browser),normal_desktop_allowed=args.allow_normal_desktop,code=code)
+        write_production_results(out,report,jobs,completed,expiries,status,reason,pins=pins,browser_allowed=bool(args.allow_browser),normal_desktop_allowed=args.allow_normal_desktop,code=code,normal_churn_used=churn)
     else:
-        write_results(out,completed,expiries,status,reason,bool(args.allow_browser),args.allow_normal_desktop,code)
+        write_results(out,completed,expiries,status,reason,bool(args.allow_browser),args.allow_normal_desktop,code,churn)
     print(f"{status}: {len(completed)} synthetic requests. Results: {out}")
     return int(status!="complete")
 

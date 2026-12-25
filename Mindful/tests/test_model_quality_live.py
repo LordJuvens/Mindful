@@ -295,6 +295,82 @@ class InventoryTest(unittest.TestCase):
                 for look in (before,after):  # but no name is lost
                     self.assertLessEqual({n for n in look.values() if n},set(seen.names))
 
+    def churn_probe(self,before,rows,after,front=CHROME,normal=True):
+        calls=[]
+        seen=live.merge_inventory(before,rows,after,normal_desktop=True)
+        def inventory():calls.append(1);return seen
+        probe=live.WindowsProbe({"fictionalgame.exe"},live.ProbeInputs(lambda:front,inventory,*[None]*5),["chrome.exe"],normal)
+        return probe,calls,seen
+
+    def test_only_named_unrelated_churn_in_explicit_ordinary_mode(self):
+        before={**self.NATIVE,40:"old.exe"}
+        rows=[*self.ROWS,(41,"transient.exe",5.0)]
+        after={**self.NATIVE,42:"new.exe"}
+        probe,calls,seen=self.churn_probe(before,rows,after)
+        self.assertIsNone(seen.identities)
+        self.assertIsNone(live.merge_inventory(before,rows,after).ordinary_identities)
+        self.assertIn((30,3.0,"chrome.exe"),seen.ordinary_identities)
+        self.assertIs(probe.game_state(),False)
+        self.assertTrue(probe.normal_churn_used)
+        self.assertEqual(len(calls),1)
+        strict,calls,_=self.churn_probe(before,rows,after,normal=False)
+        self.assertIsNone(strict.game_state())
+        self.assertFalse(strict.normal_churn_used)
+        self.assertEqual(len(calls),live.INVENTORY_TRIES)
+
+    def test_every_observed_game_vetoes_even_unreconciled_churn(self):
+        for before,rows,after in (
+                ({**self.NATIVE,40:"fictionalgame.exe"},self.ROWS,self.NATIVE),
+                (self.NATIVE,[*self.ROWS,(41,"fictionalgame.exe",5.0)],self.NATIVE),
+                (self.NATIVE,self.ROWS,{**self.NATIVE,42:"fictionalgame.exe"}),
+                ({**self.NATIVE,40:"fictionalgame.exe"},[*self.ROWS,(41,None,None)],self.NATIVE)):
+            with self.subTest():
+                probe,calls,_=self.churn_probe(before,rows,after)
+                self.assertIs(probe.game_state(),True)
+                self.assertEqual(probe.reason_code,"watched_game")
+                self.assertFalse(probe.normal_churn_used)
+                self.assertEqual(len(calls),1)
+
+    def test_unknown_transient_mismatch_or_missing_snapshot_refuses(self):
+        for before,rows,after in (
+                (self.NATIVE,[*self.ROWS,(41,None,None)],self.NATIVE),
+                ({**self.NATIVE,41:"x.exe"},[*self.ROWS,(41,None,None)],self.NATIVE),
+                (self.NATIVE,[*self.ROWS,(41,"x.exe",None)],self.NATIVE),
+                ({**self.NATIVE,41:"x.exe"},[*self.ROWS,(41,"x.exe",None)],self.NATIVE),
+                (self.NATIVE,[*self.ROWS,(41,"x.exe",float("nan"))],{**self.NATIVE,41:"x.exe"}),
+                ({**self.NATIVE,41:"x.exe"},[*self.ROWS,(41,"x.exe",-1.0)],self.NATIVE),
+                (self.NATIVE,[*self.ROWS,(41,"x.exe",float("inf"))],self.NATIVE),
+                (self.NATIVE,[*self.ROWS,(41," ",5.0)],self.NATIVE),
+                ({**self.NATIVE,40:"old.exe"},[*self.ROWS,(40,"other.exe",5.0)],self.NATIVE),
+                ({**self.NATIVE,40:"old.exe"},self.ROWS,{**self.NATIVE,40:"other.exe"}),
+                (self.NATIVE,[*self.ROWS,(30,"chrome.exe",3.0)],self.NATIVE),
+                ({**self.NATIVE,40:""},self.ROWS,self.NATIVE),
+                ({},self.ROWS,self.NATIVE)):
+            with self.subTest():
+                probe,calls,seen=self.churn_probe(before,rows,after)
+                self.assertIsNone(seen.ordinary_identities)
+                self.assertIsNone(probe.game_state())
+                self.assertFalse(probe.normal_churn_used)
+                self.assertEqual(len(calls),live.INVENTORY_TRIES)
+
+    def test_churn_still_needs_exact_stable_foreground_both_native_and_psutil(self):
+        before={**self.NATIVE,40:"old.exe"}
+        after={**self.NATIVE,42:"new.exe"}
+        for n,r,a,front in (
+                (before,self.ROWS,{p:n for p,n in after.items() if p!=30},CHROME),
+                (before,[row for row in self.ROWS if row[0]!=30],after,CHROME),
+                (before,self.ROWS,after,replace(CHROME,started=9.0)),
+                (before,self.ROWS,after,replace(CHROME,stable=False)),
+                (before,self.ROWS,after,replace(CHROME,cls=""))):
+            with self.subTest():
+                probe,_,_=self.churn_probe(n,r,a,front)
+                self.assertIsNone(probe.game_state())
+                self.assertFalse(probe.normal_churn_used)
+        probe,calls,_=self.churn_probe(before,self.ROWS,after,replace(CHROME,fullscreen=True))
+        self.assertIs(probe.game_state(),True)
+        self.assertEqual(len(calls),1)
+        self.assertFalse(probe.normal_churn_used)
+
     def test_a_short_race_is_looked_at_again_but_not_forever(self):
         less={p:n for p,n in self.NATIVE.items() if p!=20}
         race=live.merge_inventory(self.NATIVE,self.ROWS,less);good=live.merge_inventory(self.NATIVE,self.ROWS,self.NATIVE)

@@ -550,7 +550,7 @@ class CommandTest(Base):
         plain=live.parser().parse_args(FLAGS)
         self.assertEqual((plain.comparison,plain.pilot_size,plain.confirm_72_requests),("style",None,False))
 
-    def trial(self,extra,broken_at=None,foreground=None):
+    def trial(self,extra,broken_at=None,foreground=None,inventory=None):
         """The whole command, with a fake server that can break off at one request."""
         case=self
         class Server:
@@ -562,7 +562,7 @@ class CommandTest(Base):
                 Server.requests+=1
                 yield {"message":{"content":RAW},"done":Server.requests!=broken_at,**END}
         front=fakes.TERMINAL if foreground is None else foreground
-        inputs=live.ProbeInputs(lambda:front,lambda:fakes.programs(front),lambda:12,lambda:8192,lambda:"5,7000",
+        inputs=live.ProbeInputs(lambda:front,lambda:fakes.programs(front) if inventory is None else inventory,lambda:12,lambda:8192,lambda:"5,7000",
             lambda:'[{"Name":"pid_1_gpu","UtilizationPercentage":2}]',lambda pid:front.name)
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
         out=Path(tmp.name)/"trial";out.mkdir()
@@ -610,6 +610,18 @@ class CommandTest(Base):
                 self.assertFalse((out/"blind").exists())
                 saved=(out/"provenance"/"results.json").read_text(encoding="utf-8")
                 for private in ("private.exe","PrivateWindow","fictionalgame.exe"):self.assertNotIn(private,saved+said)
+
+    def test_named_pid_churn_is_recorded_only_in_ordinary_mode_smoke(self):
+        front=live.Foreground("OrdinaryWindow","ordinary.exe",False,30,3.0)
+        seen=live.merge_inventory({30:"ordinary.exe",40:"old.exe"},[(30,"ordinary.exe",3.0),(41,"transient.exe",5.0)],
+                                  {30:"ordinary.exe",42:"new.exe"},normal_desktop=True)
+        for enabled in (False,True):
+            with self.subTest(enabled=enabled):
+                flags=["--pilot-size","smoke"] + (["--allow-normal-desktop"] if enabled else [])
+                code,out,data,requests,_=self.trial(flags,foreground=front,inventory=seen)
+                self.assertEqual((code,data["completed_requests"],requests),(0,8,8) if enabled else (1,0,0))
+                self.assertEqual(data["normal_churn_used"],enabled)
+                self.assertEqual((out/"blind").exists(),enabled)
 
     def test_a_broken_answer_ends_the_run_without_a_retry(self):
         code,out,data,requests,_=self.trial(["--pilot-size","smoke"],broken_at=3)
