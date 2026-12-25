@@ -328,5 +328,60 @@ class WindowShapeTest(unittest.TestCase):
         self.assertEqual(self.plain, [10] * 3)
 
 
+    def test_confirmed_disabled_backdrop_skips_periodic_write_only(self):
+        self.desktop.add(10)
+        values = []
+
+        def read(hwnd, attribute, value, size):
+            self.assertEqual((hwnd.value, attribute, size), (10, 38, 4))
+            value._obj.value = 1
+            values.append(1)
+            return 0
+
+        self.windll.dwmapi.DwmGetWindowAttribute.side_effect = read
+        with patch.object(ct.WindowShaper, "BACKDROP_EVERY", 3):
+            for _ in range(7):
+                self.assertTrue(self.send())
+        self.assertEqual(self.plain, [10])
+        self.assertEqual(values, [1, 1])
+        self.assertEqual(len(self.made), 7)
+        self.assertEqual(len(set(tuple(rects) for _, rects in self.made)), 1)
+
+    def test_backdrop_reappears_or_query_fails_and_is_restored(self):
+        for result, value in ((0, 2), (-1, 1), (OSError(), 1)):
+            with self.subTest(result=result, value=value):
+                self.anew(10)
+                self.plain.clear()
+
+                def read(hwnd, attribute, out, size):
+                    if isinstance(result, Exception):
+                        raise result
+                    out._obj.value = value
+                    return result
+
+                self.windll.dwmapi.DwmGetWindowAttribute.side_effect = read
+                with patch.object(ct.WindowShaper, "BACKDROP_EVERY", 1):
+                    self.assertTrue(self.send())
+                    self.assertTrue(self.send())
+                self.assertEqual(self.plain, [10, 10])
+
+    def test_periodic_query_rechecks_native_binding_before_write_or_shape(self):
+        self.desktop.add(10)
+        self.assertTrue(self.send())
+
+        def read(hwnd, attribute, out, size):
+            self.anew(12)
+            out._obj.value = 2
+            return 0
+
+        self.windll.dwmapi.DwmGetWindowAttribute.side_effect = read
+        with patch.object(ct.WindowShaper, "BACKDROP_EVERY", 1):
+            self.assertFalse(self.send())
+        self.assertEqual(self.plain, [10])
+        self.assertEqual(len(self.made), 1)
+        self.assertTrue(self.send())
+        self.assertEqual(self.plain, [10, 12])
+
+
 if __name__ == "__main__":
     unittest.main()

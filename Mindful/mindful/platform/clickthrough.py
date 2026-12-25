@@ -426,6 +426,20 @@ def disable_system_backdrop(hwnd: int) -> None:
         _log(f"backdrop disable failed: {e}")
 
 
+def _system_backdrop_disabled(hwnd: int) -> bool:
+    """Only skip a periodic backdrop write when Windows confirms DWMSBT_NONE."""
+    if not _is_ours(hwnd):
+        return False
+    try:
+        value = ctypes.c_int()
+        result = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            ctypes.c_void_p(hwnd), 38, ctypes.byref(value), ctypes.sizeof(value)
+        )
+        return result == 0 and value.value == 1
+    except Exception:
+        return False  # preserve the previous setter on unsupported/failed queries
+
+
 def startup_shape(width: int, height: int) -> list:
     """An egg-sized oval at the bottom centre of a ``width`` x ``height`` window.
 
@@ -589,8 +603,14 @@ class WindowShaper:
             known = self._plain[0] is window and self._plain[1] == hwnd and self._has_region(hwnd) is not False
             if not still():                 # last, because looking took a moment too
                 return False
-            if not known or self._calls % self.BACKDROP_EVERY == 0:
+            if not known:
                 disable_system_backdrop(hwnd)
+            elif self._calls % self.BACKDROP_EVERY == 0:
+                disabled = _system_backdrop_disabled(hwnd)
+                if not still():
+                    return False
+                if not disabled:
+                    disable_system_backdrop(hwnd)
             self._calls += 1
             done = set_window_shape(hwnd, rects, scale_x, scale_y, still)
             self._plain = (window, hwnd) if done else (None, None)
