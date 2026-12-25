@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-25: Bound the visible chat and keep one event stream
+
+- Show at most 120 rows and 100,000 UTF-16 units of text in the chat view. Older messages leave the view and one neutral line says that they are not shown. This changes only what is drawn: requests, answers and memories stay the same, nothing extra is stored, and older messages are not loaded again.
+- Mark a single message over 12,000 units, or an answer over 32,000, as shown in part. Normal answers are limited to 460 tokens and stay whole. The message being answered, its answer, a focused control and the two questions that can be rated are not removed. A rating request is cancelled in the page when its question makes room for a newer one, gets too old or leaves the view, or when the page is left. At most two are tracked, older requests are aborted when supported, a late answer changes nothing, and nothing is sent again; the server may already have counted the rating.
+- Keep the place of someone who is reading older messages when new ones arrive. The view still follows the newest message at the end, after sending, and while the chat is closed.
+- Close a failed event stream at once and wait for one retry after 5 seconds, instead of adding to the browser's own retries. Close it when the page is left and open it once if the browser shows that page again.
+- Tests use a made-up page, timers and event streams (`node tests/renderer_retention.test.js`). No CPU, memory or flicker effect in the running app was measured.
+- Independent synthetic verification: all eight JavaScript suites passed, including 19 renderer checks and a separate adversarial pending-rating replay. Across over 20,000 synthetic rows the observed bounds were 120 rows and 97,047 UTF-16 units. Among 110 unsettled ratings in view, at most two signals remained unaborted and late completion caused no focus change. The fake DOM is not proof of actual WebView2 memory, scrolling, or flicker behavior.
+- Full frozen Python regression: 1,466 passed, seven skipped (six explicit native lifecycle opt-ins and one platform-specific skip), no warnings. No live model or app restart.
+
+## 2026-12-25: Qualify native worker lifecycle without a model
+
+- Add a standalone Windows-only, explicitly opt-in lifecycle suite and instructions. The fake worker uses the actual owned subprocess, private pipe protocol, warm reuse, natural idle shutdown, timeout, invalidation and quarantine; it emits deterministic vectors and holds a touched 16 MiB allocation. Both opt-in switches were tested: six passed in 79.069 seconds. Default discovery skips all six without launching a child.
+- The synthetic 60-second policy released at 60.015 seconds (observed 60.031), confirmed the owned job empty and child gone, with child private memory 24.88 MiB and parent private memory 15.63/15.68/15.53 MiB before/warm/after. No model imported, no actual model or full-app RAM claim, no historical vector provenance or default worker activation.
+
 ## 2026-12-25: Let the owner say whether a curiosity question was worth asking
 
 - Add two optional buttons, "Worth asking" and "Not useful", under a curiosity question in the chat. They change a small score of that exact cue, which can only put it before another cue that is already interesting enough. A rating never causes a question, model call, XP or permission change, and all existing limits, game, presence and consent checks stay the same. Curiosity itself remains off by default.
