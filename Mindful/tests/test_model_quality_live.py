@@ -772,6 +772,185 @@ class HttpTest(unittest.TestCase):
         self.assertTrue(conn.closed)
 
 
+PRIVATE="C:/private/secret 4321"
+
+
+class StepResponse(FakeResponse):
+    """lines: (seconds it takes, bytes or an exception)."""
+    def readline(self,n):
+        if not self.lines:return b""
+        seconds,line=self.lines.pop(0)
+        self.now[0]+=seconds
+        if isinstance(line,Exception):raise line
+        return line[:n]
+
+
+class StepConnection(FakeConnection):
+    """Each step takes made-up time, and may fail."""
+    def __init__(self,now,spend=(),errors=(),**response):
+        response=StepResponse(**response);response.now=now
+        super().__init__(response)
+        self.now,self.spend,self.errors=now,dict(spend),dict(errors)
+    def step(self,name):
+        self.now[0]+=self.spend.get(name,0)
+        if name in self.errors:raise self.errors[name]
+    def connect(self):super().connect();self.step("connect")
+    def request(self,*args,**kwargs):super().request(*args,**kwargs);self.step("write")
+    def getresponse(self):self.step("header");return self.response
+    def close(self):
+        self.closed=True
+        if self.sock:self.sock.stopped.set()
+
+
+class TransportDiagnosticTest(unittest.TestCase):
+    LINE=b'{"message":{"content":"SECRET_PARTIAL"},"done":false}\n'
+    PAYLOAD={"model":q.MODELS[0],"synthetic_fixture":True}
+
+    def make(self,resident=False,gate=None,**conn):
+        now=[0.0];conn=StepConnection(now,**conn);gate=gate or FakeGate();gate.resident=resident
+        http=live.OllamaHTTP("http://127.0.0.1:11434",gate,{q.sha(q.canonical(self.PAYLOAD))},
+                             factory=lambda *a,**k:conn,clock=lambda:now[0])
+        return http,conn,gate,now
+
+    def posts(self,conn):return sum(c[0]=="POST" for c in conn.calls)
+
+    def stopped(self,http,conn,text="model stream interrupted or malformed"):
+        """(code, diagnostic) of a stream that has to stop, after at most one request."""
+        with self.assertRaises(live.Stop) as stop:list(http.stream(self.PAYLOAD))
+        self.assertEqual(str(stop.exception),text)
+        self.assertLessEqual(self.posts(conn),1)
+        self.assertEqual(sum(c==("connect",) for c in conn.calls),1)
+        self.assertTrue(conn.closed)
+        saved=json.dumps(live.closed_diagnostic(http.diagnostic))
+        for private in ("private","secret","SECRET","4321"):self.assertNotIn(private,saved)
+        return stop.exception.reason_code,http.diagnostic
+
+    def test_only_a_cold_first_answer_may_wait_longer_and_only_within_the_turn(self):
+        spend={"connect":2,"write":3,"header":40};lines=[(10,self.LINE),(40,self.LINE)]
+        for resident,expected in ((False,[30,115,75,30,25]),(True,[30,30,30,30,25])):
+            with self.subTest(resident=resident):
+                http,conn,_,_=self.make(resident,spend=spend,lines=list(lines))
+                self.assertEqual(list(http.stream(self.PAYLOAD)),[self.LINE]*2)
+                self.assertEqual(conn.sock.timeouts,expected)  # write, header, first line, later reads
+                self.assertEqual(self.posts(conn),1)
+        http,conn,_,_=self.make()  # not even when no time has passed at all
+        list(http.stream(self.PAYLOAD))
+        self.assertTrue(all(0<t<live.TURN_SECONDS for t in conn.sock.timeouts))
+        self.assertEqual(live.TURN_SECONDS,120)
+
+    def test_unknown_residency_waits_like_a_warm_model(self):
+        for resident in (None,0,"no"):
+            http,conn,_,_=self.make(resident)
+            list(http.stream(self.PAYLOAD))
+            self.assertEqual(max(conn.sock.timeouts),live.READ_SECONDS)
+
+    def test_the_turn_deadline_does_not_move(self):
+        http,conn,_,_=self.make(spend={"header":130},lines=[(0,self.LINE)])
+        with self.assertRaises(live.Stop) as stop:list(http.stream(self.PAYLOAD))
+        self.assertEqual((stop.exception.reason_code,http.diagnostic.code),("stream_deadline",)*2)
+        self.assertEqual(self.posts(conn),1);self.assertTrue(conn.closed)
+
+    def test_each_failure_names_its_step_and_nothing_else(self):
+        D=live.StreamDiagnostic
+        slow,broken=TimeoutError(PRIVATE),OSError(PRIVATE)
+        for step,phase,progress in (("connect","connect",(False,False,False)),("write","write",(True,False,False)),
+                                    ("header","header",(True,True,False))):
+            for error,end in ((slow,"timeout"),(broken,"failed"),(live.http.client.BadStatusLine(PRIVATE),"failed")):
+                with self.subTest(step=step,end=end):
+                    http,conn,_,_=self.make(errors={step:error});code=f"stream_{step}_{end}"
+                    self.assertEqual(self.stopped(http,conn),(code,D(phase,code,*progress)))
+        for error,end in ((slow,"timeout"),(broken,"failed")):
+            for lines,phase,name in (([],"first_line","first_line"),([(0,self.LINE)],"body","read")):
+                with self.subTest(phase=phase,end=end):
+                    http,conn,_,_=self.make(lines=[*lines,(0,error)]);code=f"stream_{name}_{end}"
+                    self.assertEqual(self.stopped(http,conn),(code,D(phase,code,True,True,True)))
+                    self.assertTrue(conn.response.closed)
+
+    def test_missing_socket_sends_nothing(self):
+        http,conn,_,_=self.make();conn.sock=None
+        code="stream_socket_unavailable"
+        self.assertEqual(self.stopped(http,conn),(code,live.StreamDiagnostic("connect",code)))
+        self.assertEqual(self.posts(conn),0)
+
+    def test_status_and_size_limits(self):
+        http,conn,_,_=self.make(status=503,raw=PRIVATE.encode(),lines=[(0,PRIVATE.encode())])
+        code="stream_http_status"
+        self.assertEqual(self.stopped(http,conn),(code,live.StreamDiagnostic("header",code,True,True,True)))
+        self.assertEqual(len(conn.response.lines),1)  # its body wasn't read
+        http,conn,_,_=self.make(lines=[(0,b"x"*(live.MAX_STREAM_LINE+1))])
+        self.assertEqual(self.stopped(http,conn)[0],"stream_line_too_large")
+        with patch.object(live,"MAX_STREAM_BYTES",10):
+            http,conn,_,_=self.make(lines=[(0,b"x"*8),(0,b"x"*8)])
+            self.assertEqual(self.stopped(http,conn)[0],"stream_total_too_large")
+
+    def test_end_of_the_connection_is_not_malformed_content(self):
+        for lines,phase in (([],"first_line"),([(0,self.LINE)],"body")):
+            http,conn,_,_=self.make(lines=lines)
+            with self.assertRaises(q.StreamFailure) as stop:
+                q.stream_result(http.stream(self.PAYLOAD),started=0,clock=lambda:1)
+            self.assertEqual(http.diagnostic,live.StreamDiagnostic(phase,"stream_eof",True,True,True))
+            self.assertEqual(live.stream_failure_code(stop.exception,http.diagnostic),"stream_eof")
+        for line,code in ((b"SECRET no json\n","stream_malformed"),(b'{"error":"SECRET"}\n',"stream_malformed"),
+                          (b'{"message":{"content":""},"done":true}\n',"stream_incomplete")):
+            http,conn,_,_=self.make(lines=[(0,line)])
+            with self.subTest(line=line),self.assertRaises(q.StreamFailure) as stop:
+                q.stream_result(http.stream(self.PAYLOAD),started=0,clock=lambda:1)
+            self.assertEqual(live.stream_failure_code(stop.exception,http.diagnostic),code)
+            self.assertIsNone(http.diagnostic.code)
+        self.assertIsNone(live.stream_failure_code(q.StreamFailure(PRIVATE),live.StreamDiagnostic()))
+        self.assertIsNone(live.stream_failure_code(q.StreamFailure("invalid stream JSON"),None))
+
+    def test_socket_that_http_client_closed_after_the_body_is_an_ordinary_end(self):
+        for ended in (True,False):
+            http,conn,_,_=self.make(lines=[(0,self.LINE)])
+            conn.response.isclosed=lambda ended=ended:ended
+            def settimeout(n,sock=conn.sock):
+                if len(sock.timeouts)>=3:raise OSError(PRIVATE)  # write, header and first line went well
+                sock.timeouts.append(n)
+            conn.sock.settimeout=settimeout
+            if ended:
+                self.assertEqual(list(http.stream(self.PAYLOAD)),[self.LINE])
+                self.assertEqual(http.diagnostic.code,"stream_eof")
+            else:
+                self.assertEqual(self.stopped(http,conn)[0],"stream_read_failed")
+
+    def waiting(self,then):
+        """A cold model that never answers. then(gate, now) happens during the wait."""
+        http,conn,gate,now=self.make()
+        def getresponse():
+            then(gate,now);conn.sock.stopped.wait(5)
+            raise OSError(PRIVATE)
+        conn.getresponse=getresponse
+        return http,conn
+
+    def test_gate_and_deadline_still_end_a_long_cold_wait(self):
+        for then,text,code in ((lambda gate,now:setattr(gate,"busy",True),"synthetic busy",None),
+                               (lambda gate,now:now.__setitem__(0,120.0),"stream time limit","stream_deadline")):
+            with self.subTest(text=text):
+                http,conn=self.waiting(then)
+                self.assertEqual(self.stopped(http,conn,text),(code,live.StreamDiagnostic("header",code,True,True,False)))
+                self.assertGreater(conn.sock.timeouts[-1],live.READ_SECONDS)  # and yet it ended at once
+                self.assertTrue(conn.sock.stopped.is_set())
+                self.assertEqual(self.posts(conn),1)
+
+    def test_nothing_is_left_for_the_next_request(self):
+        http,conn,gate,_=self.make(errors={"header":OSError(PRIVATE)})
+        self.stopped(http,conn);self.assertIsNotNone(http.diagnostic)
+        gate.busy=True
+        with self.assertRaises(live.Stop):list(http.stream(self.PAYLOAD))  # stopped before it connects
+        self.assertIsNone(http.diagnostic)
+
+    def test_report_only_has_our_own_words(self):
+        for value in (None,{},PRIVATE,MagicMock(),live.StreamDiagnostic):self.assertIsNone(live.closed_diagnostic(value))
+        self.assertEqual(live.closed_diagnostic(live.StreamDiagnostic(PRIVATE,PRIVATE,PRIVATE,4321,PRIVATE)),
+                         {"phase":"unknown","reason_code":None,"post_attempted":False,"post_sent":False,"response_bytes_observed":False})
+        for phase,codes in live.STREAM_PHASES.items():
+            self.assertEqual(live.closed_diagnostic(live.StreamDiagnostic(phase))["phase"],phase)
+            self.assertLessEqual(set(codes),set(live.REASON_CODES))
+        self.assertLessEqual(set(live.PARSER_CODES.values()),set(live.REASON_CODES))
+        with self.assertRaises(AttributeError):live.StreamDiagnostic().phase="body"
+
+
 class RunnerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1007,6 +1186,28 @@ class RunnerTest(unittest.TestCase):
             data=json.loads((out/"results.json").read_bytes())
             self.assertEqual([r["answer"] for r in data["results"]],[FORMULA]*2)
             self.assertNotIn("winner",data)
+
+    def test_diagnostic_of_a_finished_request_is_not_kept(self):
+        runner,t,gate,clock=self.make();real=t.stream
+        def stream(payload):
+            t.diagnostic=live.StreamDiagnostic("body",None,True,True,True)
+            yield from real(payload)
+        t.stream=stream
+        runner.run_job(*self.jobs[0]);self.assertIsNone(t.diagnostic)
+        with self.assertRaises(live.Stop):runner.wait_expiry()
+        self.assertIsNone(t.diagnostic)
+        t.diagnostic=live.StreamDiagnostic("header","stream_header_timeout",True,True);gate.busy=True
+        with self.assertRaises(live.Stop):runner.run_job(*self.jobs[1])  # stopped before its own request
+        self.assertIsNone(t.diagnostic)
+
+    def test_only_an_aborted_style_report_has_the_diagnostic(self):
+        given=live.StreamDiagnostic("header","stream_header_timeout",True,True)
+        for status,diagnostic,expected in (("aborted",given,{"phase":"header","reason_code":"stream_header_timeout",
+                    "post_attempted":True,"post_sent":True,"response_bytes_observed":False}),("aborted",PRIVATE,None),("complete",given,...)):
+            with self.subTest(status=status,diagnostic=diagnostic),tempfile.TemporaryDirectory() as tmp:
+                live.write_results(Path(tmp),[],[],status,None,diagnostic=diagnostic)
+                data=json.loads((Path(tmp)/"results.json").read_bytes())
+                self.assertEqual(data.get("transport_diagnostic",...),expected)
 
     def test_style_job_can_still_be_sent_again(self):
         runner,t,gate,clock=self.make()

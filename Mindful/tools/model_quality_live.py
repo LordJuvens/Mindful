@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -93,12 +93,51 @@ REASON_CODES = {code:code for code in (
     "shell_identity_mismatch","foreground_not_allowed","native_probe_unavailable","game_state_not_clear",
     "gpu_sample_unknown","gpu_attribution_unknown","cpu_ram_sample_unknown","resource_sample_unknown",
     "cpu_over_limit","ram_below_limit","vram_below_limit","external_gpu_over_limit","gpu_not_idle",
-    "gpu_attribution_mismatch","evaluation_deadline","evaluation_aborted")}
+    "gpu_attribution_mismatch","evaluation_deadline","evaluation_aborted",
+    "stream_socket_unavailable","stream_connect_timeout","stream_connect_failed",
+    "stream_write_timeout","stream_write_failed","stream_header_timeout","stream_header_failed",
+    "stream_http_status","stream_first_line_timeout","stream_first_line_failed",
+    "stream_read_timeout","stream_read_failed","stream_line_too_large","stream_total_too_large",
+    "stream_deadline","stream_eof","stream_incomplete","stream_malformed","stream_cancel_failed")}
+# Where a chat request was, in order: (code of a timeout, code of any other failure).
+STREAM_PHASES = {"connect":("stream_connect_timeout","stream_connect_failed"),
+                 "write":("stream_write_timeout","stream_write_failed"),
+                 "header":("stream_header_timeout","stream_header_failed"),
+                 "first_line":("stream_first_line_timeout","stream_first_line_failed"),
+                 "body":("stream_read_timeout","stream_read_failed")}
+# The parser in model_quality.py only has fixed texts. Those not named here get no code.
+PARSER_CODES = {"incomplete or empty visible answer":"stream_incomplete",
+                **dict.fromkeys(("invalid stream JSON","model error or malformed stream","malformed visible content",
+                                 "malformed stream event","visible content is not valid text"),"stream_malformed")}
 
 
 def closed_reason(value,fallback="evaluation_aborted"):
     """Our own literal, never the object that was given. Anything else is the fallback."""
     return REASON_CODES.get(value,fallback) if type(value) is str else fallback
+
+
+@dataclass(frozen=True)
+class StreamDiagnostic:
+    """How far one chat request came. Fixed words and yes or no, nothing that was received."""
+    phase: str = "connect"
+    code: str | None = None  # only what the transport itself found, not a stop by the gate or parser
+    post_attempted: bool = False
+    post_sent: bool = False
+    response_bytes_observed: bool = False  # a complete response header came
+
+
+def closed_diagnostic(value):
+    """For a report: again our own literals only. None when no chat request was involved."""
+    if type(value) is not StreamDiagnostic:return None
+    phase=next((p for p in STREAM_PHASES if type(value.phase) is str and p==value.phase),"unknown")
+    return {"phase":phase,"reason_code":closed_reason(value.code,None),"post_attempted":value.post_attempted is True,
+            "post_sent":value.post_sent is True,"response_bytes_observed":value.response_bytes_observed is True}
+
+
+def stream_failure_code(exc,diagnostic):
+    """An answer the parser refused: did the connection end first, or was the content wrong?"""
+    if type(diagnostic) is not StreamDiagnostic:return None
+    return closed_reason(diagnostic.code,None) or closed_reason(PARSER_CODES.get(str(exc)),None)
 
 
 class Stop(q.SafetyAbort):
@@ -640,6 +679,7 @@ class OllamaHTTP:
         self.host,self.port=endpoint(address)
         self.gate,self.factory,self.clock=gate,factory,clock
         self.last_request_started=None
+        self.diagnostic=None  # StreamDiagnostic of the last chat request, until the Runner clears it
         self.allowed=frozenset(allowed_payload_hashes)
         if not self.allowed:raise Stop("no validated synthetic requests")
 
@@ -714,6 +754,7 @@ class OllamaHTTP:
 
 
     def stream(self,payload):
+        self.diagnostic=None
         encoded=q.canonical(payload)
         if q.sha(encoded) not in self.allowed:
             raise Stop("request not among validated generated synthetic payloads")
@@ -726,12 +767,30 @@ class OllamaHTTP:
         cancelled=threading.Event()
         sent=threading.Event()
         raw_sockets=[]
+        # The Runner took this from a verified /api/ps just before. Unknown counts as warm.
+        cold=getattr(self.gate,"resident",None) is False
+        progress=[StreamDiagnostic()]  # only the worker replaces it
+        code=None
         deadline=self.clock()+TURN_SECONDS
 
         def send(kind,value=None):
             while not cancelled.is_set():
                 try:buffer.put((kind,value),timeout=POLL_SECONDS);return
                 except queue.Full:continue
+
+        def mark(**change):
+            progress[0]=replace(progress[0],**change)
+
+        def allow(sock,loading):
+            """Bound the next wait on the captured socket. False when the turn is over.
+
+            While a cold model may still be loading, the wait may use what is left of
+            the turn. This never moves the deadline: the loop below also checks that,
+            and the gate, and it shuts this socket down whatever its timeout is."""
+            left=deadline-self.clock()
+            if left<=0:return False
+            sock.settimeout(min(left,TURN_SECONDS-POLL_SECONDS if loading else READ_SECONDS))
+            return True
 
         def worker():
             response=None
@@ -742,30 +801,47 @@ class OllamaHTTP:
                 conn.connect()
                 sock=getattr(conn,"sock",None)
                 if sock is None:
-                    send("error");return
+                    send("error","stream_socket_unavailable");return
                 raw_sockets.append(sock)
                 sock.settimeout(READ_SECONDS)
                 conn.auto_open=0  # cancellation must not trigger reconnect
                 if cancelled.is_set():return
                 self.last_request_started=self.clock()
+                mark(phase="write",post_attempted=True)
                 conn.request("POST","/api/chat",body=encoded,
                              headers={"Content-Type":"application/json","Connection":"close"})
+                mark(phase="header",post_sent=True)
                 sent.set()
+                if not allow(sock,cold):
+                    send("error","stream_deadline");return
                 response=conn.getresponse()
+                mark(response_bytes_observed=True)
                 if response.status!=200:
-                    send("error");return
+                    send("error","stream_http_status");return
+                mark(phase="first_line")
                 used=0
-                while not cancelled.is_set() and self.clock()<deadline:
+                while not cancelled.is_set():
+                    try:
+                        if not allow(sock,cold and not used):break
+                    except OSError:
+                        # http.client closes the socket itself once the whole body was
+                        # read. Then the next readline is the ordinary end, not a failure.
+                        if not response.isclosed():raise
                     line=response.readline(MAX_STREAM_LINE+1)
                     if not line:
                         send("end");return
+                    if not used:mark(phase="body")
                     used+=len(line)
-                    if len(line)>MAX_STREAM_LINE or used>MAX_STREAM_BYTES:
-                        send("error");return
+                    if len(line)>MAX_STREAM_LINE:
+                        send("error","stream_line_too_large");return
+                    if used>MAX_STREAM_BYTES:
+                        send("error","stream_total_too_large");return
                     send("data",line)
-                send("error")
-            except Exception:
-                send("error")  # deliberately no response body or raw exception
+                send("error","stream_deadline")
+            except Exception as exc:
+                # Deliberately no response body or raw exception, only which step it was.
+                timeout,failed=STREAM_PHASES[progress[0].phase]
+                send("error",timeout if isinstance(exc,(TimeoutError,socket.timeout)) else failed)
             finally:
                 try:
                     if response is not None:response.close()
@@ -778,14 +854,20 @@ class OllamaHTTP:
         try:
             while True:
                 if self.clock()>=deadline:
-                    raise Stop("stream time limit")
+                    code="stream_deadline"
+                    raise Stop("stream time limit",code)
                 self.gate.check(sent.is_set())
                 try:kind,data=buffer.get(timeout=POLL_SECONDS)
                 except queue.Empty:continue
-                if kind=="end":return
-                if kind!="data":raise Stop("model stream interrupted or malformed")
+                if kind=="end":
+                    code="stream_eof";return  # after a complete answer the parser doesn't ask any more
+                if kind!="data":
+                    code=closed_reason(data,None)
+                    raise Stop("model stream interrupted or malformed",code)
                 yield data
         finally:
+            # Before cancelling, so that what the cancellation breaks isn't in it.
+            self.diagnostic=replace(progress[0],code=code)
             cancelled.set()
             # Shutdown the captured underlying socket even if HTTPConnection
             # has transferred ownership to its response. No unload request.
@@ -796,7 +878,7 @@ class OllamaHTTP:
             except OSError:pass
             thread.join(JOIN_SECONDS)
             if thread.is_alive():
-                raise Stop("stream worker did not cancel; no retry is safe")
+                raise Stop("stream worker did not cancel; no retry is safe","stream_cancel_failed")
 
 
 def check_production_job(job,case,options):
@@ -963,6 +1045,7 @@ class Runner:
         self.owned_model=None
 
     def run_job(self,job,phase):
+        self.transport.diagnostic=None  # a stop before this job's own request says nothing about a request
         key=(job.get("answer_id"),phase)
         if self.approved.get(key)!=q.canonical(job):
             raise Stop("job not in generated synthetic plan")
@@ -991,6 +1074,7 @@ class Runner:
         started=self.clock()
         rs=q.stream_result(self.transport.stream(payload),started=started,
                            clock=self.clock,busy=lambda:self.gate.check(True),strict=production,preserve_raw=True)
+        self.transport.diagnostic=None  # the answer is complete; a later stop has another reason
         if rs["reply_tokens"] is not None and rs["reply_tokens"]>payload["options"]["num_predict"]:
             raise Stop("provider exceeded output token budget")
         if rs["prompt_tokens"] is not None and rs["prompt_tokens"]+payload["options"]["num_predict"]>q.NUM_CTX:
@@ -1074,9 +1158,10 @@ def write_review(answers,scores,review_format,rows,fields):
         writer.writerows([answer_id,*[""]*len(fields)] for answer_id,_ in rows)
 
 
-def write_results(out,results,expiries,status,reason,browser_allowed=False,normal_desktop_allowed=False,code=None,normal_churn_used=False):
+def write_results(out,results,expiries,status,reason,browser_allowed=False,normal_desktop_allowed=False,code=None,normal_churn_used=False,diagnostic=None):
     data={"schema":1,"status":status,"aborted_reason":reason,
-          "reason_code":None if status=="complete" else closed_reason(code),"browser_allowed":browser_allowed,
+          "reason_code":None if status=="complete" else closed_reason(code),
+          **({} if status=="complete" else {"transport_diagnostic":closed_diagnostic(diagnostic)}),"browser_allowed":browser_allowed,
           "normal_desktop_allowed":normal_desktop_allowed,"normal_churn_used":normal_churn_used,
           "completed_requests":len(results),"results":results,"natural_expiry":expiries,
           "note":"Synthetic responses only; no automatic winner. Review initial vs repeat and cold vs warm separately."}
@@ -1114,7 +1199,7 @@ Nothing here is added up and no winner is chosen for you.
 """
 
 
-def write_production_results(out,report,jobs,results,expiries,status,reason,*,pins,browser_allowed=False,normal_desktop_allowed=False,salt=None,code=None,normal_churn_used=False):
+def write_production_results(out,report,jobs,results,expiries,status,reason,*,pins,browser_allowed=False,normal_desktop_allowed=False,salt=None,code=None,normal_churn_used=False,diagnostic=None):
     """provenance/ says what each answer is, blind/ is all that a reviewer gets.
 
     answer_id can be worked out from the public source, so the blind ids and their
@@ -1138,7 +1223,8 @@ def write_production_results(out,report,jobs,results,expiries,status,reason,*,pi
     data={"format":PRODUCTION_RESULTS,"comparison":q.PRODUCTION_VERSION,
           "pilot_size":PILOT_SIZES[len(jobs)],"planned_requests":len(jobs),
           "completed_requests":len(results),"status":status,"aborted_reason":reason,
-          "reason_code":None if complete else closed_reason(code),"ready_for_review":complete,
+          "reason_code":None if complete else closed_reason(code),
+          **({} if complete else {"transport_diagnostic":closed_diagnostic(diagnostic)}),"ready_for_review":complete,
           "browser_allowed":browser_allowed,"normal_desktop_allowed":normal_desktop_allowed,"normal_churn_used":normal_churn_used,"seeds":report["seeds"],"model_digests":pins,
           "source_hashes":report["source_hashes"],"covenant_sha256":report["covenant_sha256"],
           "manifest_sha256":q.sha(q.canonical(report)),"blind_salt":salt,"natural_expiry":expiries,
@@ -1197,7 +1283,7 @@ def main(argv=None):
     else:
         jobs=plan(report,args.cached_repeats)
         q.write_artifacts(report,out/"dry-run")
-    completed=[];expiries=[];status="complete";reason=code=None;probe=None
+    completed=[];expiries=[];status="complete";reason=code=None;probe=transport=None
     started=time.monotonic()
     try:
         probe=WindowsProbe(args.game_process,real_windows_inputs(normal_desktop=args.allow_normal_desktop),args.allow_browser,args.allow_normal_desktop)
@@ -1215,13 +1301,15 @@ def main(argv=None):
         status="aborted";reason="user stopped evaluation"
     except (Stop,q.SafetyAbort,q.StreamFailure) as exc:
         status="aborted";reason=str(exc);code=getattr(exc,"reason_code",None)
+        if isinstance(exc,q.StreamFailure):code=stream_failure_code(exc,getattr(transport,"diagnostic",None))
     except Exception:
         status="aborted";reason="unexpected evaluation failure; no retry"
     churn=getattr(probe,"normal_churn_used",False) is True
+    diagnostic=getattr(transport,"diagnostic",None)  # only written for an aborted run
     if production:
-        write_production_results(out,report,jobs,completed,expiries,status,reason,pins=pins,browser_allowed=bool(args.allow_browser),normal_desktop_allowed=args.allow_normal_desktop,code=code,normal_churn_used=churn)
+        write_production_results(out,report,jobs,completed,expiries,status,reason,pins=pins,browser_allowed=bool(args.allow_browser),normal_desktop_allowed=args.allow_normal_desktop,code=code,normal_churn_used=churn,diagnostic=diagnostic)
     else:
-        write_results(out,completed,expiries,status,reason,bool(args.allow_browser),args.allow_normal_desktop,code,churn)
+        write_results(out,completed,expiries,status,reason,bool(args.allow_browser),args.allow_normal_desktop,code,churn,diagnostic)
     print(f"{status}: {len(completed)} synthetic requests. Results: {out}")
     return int(status!="complete")
 

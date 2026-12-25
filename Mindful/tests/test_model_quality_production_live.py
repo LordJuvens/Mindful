@@ -550,8 +550,9 @@ class CommandTest(Base):
         plain=live.parser().parse_args(FLAGS)
         self.assertEqual((plain.comparison,plain.pilot_size,plain.confirm_72_requests),("style",None,False))
 
-    def trial(self,extra,broken_at=None,foreground=None,inventory=None):
-        """The whole command, with a fake server that can break off at one request."""
+    def trial(self,extra,broken_at=None,foreground=None,inventory=None,server=None):
+        """The whole command, with a fake server that can break off at one request, or with
+        another one that counts its own requests."""
         case=self
         class Server:
             requests=0
@@ -566,7 +567,7 @@ class CommandTest(Base):
             lambda:'[{"Name":"pid_1_gpu","UtilizationPercentage":2}]',lambda pid:front.name)
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
         out=Path(tmp.name)/"trial";out.mkdir()
-        with patch.object(live,"real_windows_inputs",return_value=inputs),patch.object(live,"OllamaHTTP",Server), \
+        with patch.object(live,"real_windows_inputs",return_value=inputs),patch.object(live,"OllamaHTTP",server or Server), \
              patch.object(live.tempfile,"mkdtemp",return_value=str(out)),self.rebuilt(),redirect_stdout(io.StringIO()) as said:
             code=live.main([*FLAGS,*PRODUCTION,"--source-root",str(self.snapshot),*extra])
         return code,out,json.loads((out/"provenance"/"results.json").read_bytes()),Server.requests,said.getvalue()
@@ -628,6 +629,54 @@ class CommandTest(Base):
         self.assertEqual((code,data["status"],data["completed_requests"],requests),(1,"aborted",2,3))
         self.assertEqual(data["reason_code"],"evaluation_aborted")  # nothing to do with the gate
         self.assertFalse((out/"blind").exists())
+
+    def over_http(self,*answers,tags_until=99):
+        """The real transport over fake connections. Each answer is a list of lines or an
+        exception, the last one stays. /api/tags breaks after tags_until times."""
+        transport=live.OllamaHTTP;count={"/api/chat":0,"/api/tags":0,"/api/ps":0}
+        class Connection(fakes.FakeConnection):
+            def getresponse(self):
+                path=self.calls[-1][1];count[path]+=1
+                if path=="/api/ps":return fakes.FakeResponse()
+                if path=="/api/tags":
+                    if count[path]>tags_until:raise OSError("SECRET_DETAIL")
+                    return fakes.FakeResponse(raw=json.dumps({"models":fakes.GOOD_TAGS}).encode())
+                answer=answers[min(count[path],len(answers))-1]
+                if isinstance(answer,Exception):raise answer
+                return fakes.FakeResponse(lines=answer)
+        def server(address,gate,allowed):
+            return transport(address,gate,allowed,factory=lambda *a,**k:Connection(None))
+        code,out,data,_,said=self.trial(["--pilot-size","smoke"],server=server)
+        saved=(out/"provenance"/"results.json").read_text(encoding="utf-8")
+        self.assertNotIn("SECRET",saved+said)
+        self.assertEqual((out/"blind").exists(),code==0)
+        return code,data,count["/api/chat"]
+
+    GOOD=[json.dumps({"message":{"content":RAW},"done":True,**END}).encode()+b"\n"]
+
+    def test_failed_request_is_explained_in_the_provenance_only(self):
+        interrupted,incomplete="model stream interrupted or malformed","incomplete or empty visible answer"
+        partial=json.dumps({"message":{"content":"SECRET_PARTIAL","thinking":"SECRET_THOUGHT"},"done":False}).encode()+b"\n"
+        for answer,text,code,phase,own,header in (
+                (TimeoutError("SECRET_DETAIL"),interrupted,"stream_header_timeout","header",True,False),
+                (ConnectionResetError("SECRET_DETAIL"),interrupted,"stream_header_failed","header",True,False),
+                ([],incomplete,"stream_eof","first_line",True,True),
+                ([partial],incomplete,"stream_eof","body",True,True),
+                ([b"SECRET no json\n"],"invalid stream JSON","stream_malformed","body",False,True)):
+            with self.subTest(code=code,phase=phase):
+                done,data,posts=self.over_http(answer)
+                self.assertEqual((done,data["status"],data["completed_requests"],data["results"],posts),(1,"aborted",0,[],1))
+                self.assertEqual((data["aborted_reason"],data["reason_code"],data["ready_for_review"]),(text,code,False))
+                self.assertEqual(data["transport_diagnostic"],{"phase":phase,"reason_code":code if own else None,
+                    "post_attempted":True,"post_sent":True,"response_bytes_observed":header})
+
+    def test_diagnostic_is_only_about_the_request_that_failed(self):
+        done,data,posts=self.over_http(self.GOOD,tags_until=1)  # the second job stops before its request
+        self.assertEqual((done,data["completed_requests"],posts),(1,1,1))
+        self.assertEqual((data["reason_code"],data["transport_diagnostic"]),("evaluation_aborted",None))
+        done,data,posts=self.over_http(self.GOOD)
+        self.assertEqual((done,data["completed_requests"],posts),(0,8,8))
+        self.assertNotIn("transport_diagnostic",data)
 
 
 if __name__=="__main__":
