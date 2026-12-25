@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-25: Quiet self-rest without owner reminders
+
+- Replace model-generated fatigue prompts with deterministic quiet rest when the companion's own energy is low. It pauses background activity for five minutes and restores 40 simulated fatigue points only when finished. Owner chat wakes it immediately; a cooldown prevents repeated rest requests. Quiet rest calls no model and earns no consolidation credit or XP.
+- Keep companion fatigue separate from the owner's wellbeing. Legacy rest prompts and proactive rest directives are not surfaced, including wrongly labelled deep-reflect requests. Direct conversation and deliberate deep sleep remain available. Interrupted reflection reports an interrupted outcome, not successful consolidation.
+- Independent review and model-free qualification: 1,536 Python tests passed, seven intentional skips (six explicit native-lifecycle opt-ins and one platform skip), all eight JavaScript suites passed. Synthetic rest, cooldown, chat, legacy and correction tests passed, including existing backoff assertions. Running desktop behavior and actual model replies were not measured.
+
 ## 2026-12-25: Distinguish ordinary maximized windows from fullscreen
 
 - The optional normal-desktop evaluator can now recognize a conventional framed maximized window that covers a monitor due to its resize border, including a secondary monitor whose work area equals the screen. It requires agreeing geometry, client and frame bounds, complete caption/resize/maximize flags, placement, stable native process and window identity, and the existing process inventory and watched-game checks. Borderless, popup, malformed or uncertain covering windows stay blocked. Default strict mode and all existing CPU, RAM, GPU, deadline, transport and model approval rules stay unchanged.
